@@ -11,9 +11,16 @@ ARM-first local inference for GGUF models, written in Rust. Run the engine from 
 | Android 10+ ARM64 | Debug-signed preview APK | Install and select a compatible local GGUF file |
 | Android ARM64 | CLI ZIP | Extract, copy the binary to a writable executable directory and run `./pocketnpu version` |
 | Windows x64 | CLI ZIP | Extract and run `.\pocketnpu.exe version` in PowerShell |
-| Linux x86-64 | [Container build](Dockerfile) | Run `docker build -t pocketnpu .` then `docker run --rm pocketnpu version` |
+| Android SDK | [ARM64 AAR](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0-alpha.7/pocketnpu-engine-0.1.0-alpha.7.aar) | Copy to `app/libs` and add `implementation(files("libs/pocketnpu-engine-0.1.0-alpha.7.aar"))` |
+| Linux x86-64 | [CLI container](https://github.com/Sharmapank-j/pocketnpu/pkgs/container/pocketnpu) | Run `docker run --rm ghcr.io/sharmapank-j/pocketnpu:0.1.0-alpha.7 version` |
 
-Verify downloads against `SHA256SUMS` on the release page. Language model weights are supplied separately.
+Verify the AAR with its companion `.sha256` file and the other downloads with `SHA256SUMS` on the release page. Language model weights are supplied separately.
+
+## GitHub Packages
+
+The Linux image runs as a non-root user. Mount a readable model directory with `-v "$PWD/models:/models:ro"` or [build locally](Dockerfile).
+
+Android projects using GitHub Packages can resolve `com.pocketnpu:pocketnpu-engine:0.1.0-alpha.7` from `https://maven.pkg.github.com/sharmapank-j/pocketnpu` with GitHub package read access. The standalone AAR above includes the same Java and JNI libraries and requires no GitHub login. Choose one integration method to avoid duplicate classes.
 
 ## Release status
 
