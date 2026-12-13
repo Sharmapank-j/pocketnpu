@@ -1,0 +1,43 @@
+name: Publish Android SDK
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Published SDK version without the v prefix
+        required: true
+        type: string
+      sha256:
+        description: Verified SHA-256 of the release AAR
+        required: true
+        type: string
+permissions:
+  contents: read
+  packages: write
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      VERSION: ${{ inputs.version }}
+      CHECKSUM: ${{ inputs.sha256 }}
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify release library
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.]+)?$ ]]
+          [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]]
+          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/pocketnpu-engine-$VERSION.aar" -o engine.aar
+          echo "$CHECKSUM  engine.aar" | sha256sum -c -
+          unzip -t engine.aar
+      - name: Publish to GitHub Packages
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mvn -B -ntp org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file \
+            -DrepositoryId=github -Durl="https://maven.pkg.github.com/${GITHUB_REPOSITORY,,}" \
+            -DgroupId=com.pocketnpu -DartifactId=pocketnpu-engine -Dversion="$VERSION" \
+            -Dpackaging=aar -Dfile=engine.aar -DgeneratePom=true
