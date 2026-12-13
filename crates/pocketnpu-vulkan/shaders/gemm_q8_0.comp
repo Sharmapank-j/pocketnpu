@@ -1,0 +1,96 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufA {
+    float data_a[];
+};
+
+layout(set = 0, binding = 1) readonly buffer BufB {
+    uint words_b[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer BufC {
+    float data_c[];
+};
+
+shared float tile_a[16][32];
+
+uint load_u8(uint byte_off) {
+    uint word = words_b[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+float load_f16(uint byte_off) {
+    uint lo = load_u8(byte_off);
+    uint hi = load_u8(byte_off + 1u);
+    return unpackHalf2x16(lo | (hi << 8u)).x;
+}
+
+vec4 load_i8x4(uint byte_off) {
+    uint w_idx = byte_off >> 2u;
+    uint byte_lane = byte_off & 3u;
+    uint w0 = words_b[w_idx];
+    uint packed4 = w0;
+    if (byte_lane != 0u) {
+        uint w1 = words_b[w_idx + 1u];
+        uint sh = byte_lane * 8u;
+        packed4 = (w0 >> sh) | (w1 << (32u - sh));
+    }
+    int ip = int(packed4);
+    return vec4(
+        float(bitfieldExtract(ip, 0, 8)),
+        float(bitfieldExtract(ip, 8, 8)),
+        float(bitfieldExtract(ip, 16, 8)),
+        float(bitfieldExtract(ip, 24, 8))
+    );
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row = gl_WorkGroupID.y * 16u + ly;
+    uint col = gl_WorkGroupID.x * 16u + lx;
+
+    uint blocks_per_row = pc.K / 32u;
+    uint row_bytes = blocks_per_row * 34u;
+
+    float acc = 0.0;
+    for (uint blk = 0u; blk < blocks_per_row; ++blk) {
+        uint k0 = blk * 32u + lx;
+        uint k1 = k0 + 16u;
+        tile_a[ly][lx] = (row < pc.M && k0 < pc.K) ? data_a[row * pc.K + k0] : 0.0;
+        tile_a[ly][lx + 16u] = (row < pc.M && k1 < pc.K) ? data_a[row * pc.K + k1] : 0.0;
+        memoryBarrierShared();
+        barrier();
+
+        if (row < pc.M && col < pc.N) {
+            uint base = col * row_bytes + blk * 34u;
+            float d = load_f16(base);
+            float blk_sum = 0.0;
+            uint q_base = base + 2u;
+            for (uint q = 0u; q < 32u; q += 4u) {
+                vec4 a4 = vec4(
+                    tile_a[ly][q],
+                    tile_a[ly][q + 1u],
+                    tile_a[ly][q + 2u],
+                    tile_a[ly][q + 3u]
+                );
+                vec4 w4 = load_i8x4(q_base + q);
+                blk_sum += dot(a4, w4);
+            }
+            acc += d * blk_sum;
+        }
+        barrier();
+    }
+
+    if (row < pc.M && col < pc.N) {
+        data_c[row * pc.N + col] = acc;
+    }
+}

@@ -1,0 +1,784 @@
+//! Pre-allocated `F16`/`Q8_0` KV cache and tiled online-softmax GQA attention.
+//!
+//! Avoids any dynamic reallocation during token generation and computes exact causal attention
+//! in fixed `KV_TILE = 64` chunks so attention scratch memory stays constant regardless of context length.
+
+use crate::bench::f32_dot_row;
+use crate::kernels::{f16_to_f32, f32_to_f16, KernelError};
+use crate::loader::{LoaderError, MappedGgufFile, MemoryGatePolicy};
+use crate::memory::KvCacheDtype;
+use crate::pool::ClusterPool;
+use pocketnpu_hw::memory::MemoryProfile;
+
+/// KV tile size for online-softmax FlashAttention-style accumulation.
+pub const KV_TILE: usize = 64;
+/// Query tile size for prefill GQA batching across cached KV tiles.
+pub const PREFILL_TILE_Q: usize = 64;
+
+const MAX_STACK_HEAD_DIM: usize = 256;
+
+/// Errors returned by KV cache allocation, bounds checking, or attention execution.
+#[derive(Debug)]
+pub enum KvCacheError {
+    InvalidShape(String),
+    OutOfCapacity {
+        requested_end: usize,
+        max_seq_len: usize,
+    },
+    MemoryGate(LoaderError),
+    Kernel(KernelError),
+}
+
+impl From<LoaderError> for KvCacheError {
+    fn from(e: LoaderError) -> Self {
+        Self::MemoryGate(e)
+    }
+}
+
+impl From<KernelError> for KvCacheError {
+    fn from(e: KernelError) -> Self {
+        Self::Kernel(e)
+    }
+}
+
+impl std::fmt::Display for KvCacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidShape(msg) => write!(f, "invalid KV cache shape: {msg}"),
+            Self::OutOfCapacity {
+                requested_end,
+                max_seq_len,
+            } => write!(
+                f,
+                "KV cache overflow: sequence end {requested_end} exceeds max_seq_len {max_seq_len}"
+            ),
+            Self::MemoryGate(e) => write!(f, "KV cache budget check failed: {e}"),
+            Self::Kernel(e) => write!(f, "attention kernel error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for KvCacheError {}
+
+/// Fixed-capacity pre-allocated K/V cache across all Transformer layers.
+///
+/// Storage layout `[layer][kv_head][pos][slot_bytes]` keeps sequential KV scans
+/// (`pos = 0..valid_len`) contiguous per head in L1/L2 cache.
+pub struct KvCache {
+    n_layers: usize,
+    max_seq_len: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    dtype: KvCacheDtype,
+    slot_bytes: usize,
+    k_buf: Vec<u8>,
+    v_buf: Vec<u8>,
+    seq_len: usize,
+}
+
+impl KvCache {
+    /// Allocate a fixed-capacity KV cache directly (`F16` or symmetric `Q8_0`).
+    pub fn new(
+        n_layers: usize,
+        max_seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        dtype: KvCacheDtype,
+    ) -> Result<Self, KvCacheError> {
+        let total_half_bytes =
+            validate_and_total_bytes(n_layers, max_seq_len, n_kv_heads, head_dim, dtype)?;
+        let slot_bytes = slot_nbytes(head_dim, dtype);
+        Ok(Self {
+            n_layers,
+            max_seq_len,
+            n_kv_heads,
+            head_dim,
+            dtype,
+            slot_bytes,
+            k_buf: vec![0u8; total_half_bytes],
+            v_buf: vec![0u8; total_half_bytes],
+            seq_len: 0,
+        })
+    }
+
+    /// Allocate a fixed-capacity KV cache after checking total footprint against `MemoryGatePolicy`.
+    pub fn new_checked(
+        n_layers: usize,
+        max_seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        dtype: KvCacheDtype,
+        mem: &MemoryProfile,
+        policy: MemoryGatePolicy,
+    ) -> Result<Self, KvCacheError> {
+        let half_bytes =
+            validate_and_total_bytes(n_layers, max_seq_len, n_kv_heads, head_dim, dtype)?;
+        let total_bytes = (half_bytes as u64).saturating_mul(2);
+        MappedGgufFile::check_budget(total_bytes, mem, policy)?;
+        Self::new(n_layers, max_seq_len, n_kv_heads, head_dim, dtype)
+    }
+
+    pub fn n_layers(&self) -> usize {
+        self.n_layers
+    }
+
+    pub fn max_seq_len(&self) -> usize {
+        self.max_seq_len
+    }
+
+    pub fn n_kv_heads(&self) -> usize {
+        self.n_kv_heads
+    }
+
+    pub fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    pub fn dtype(&self) -> KvCacheDtype {
+        self.dtype
+    }
+
+    pub fn seq_len(&self) -> usize {
+        self.seq_len
+    }
+
+    /// Total heap bytes reserved by K and V buffers combined.
+    pub fn allocated_bytes(&self) -> usize {
+        self.k_buf.len() + self.v_buf.len()
+    }
+
+    /// Reset active sequence length to 0 without freeing or reallocating backing buffers.
+    pub fn reset(&mut self) {
+        self.seq_len = 0;
+    }
+
+    /// Advance committed token count after all layers complete for `tokens_added`.
+    pub fn advance(&mut self, tokens_added: usize) -> Result<(), KvCacheError> {
+        let next = self.seq_len.saturating_add(tokens_added);
+        if next > self.max_seq_len {
+            return Err(KvCacheError::OutOfCapacity {
+                requested_end: next,
+                max_seq_len: self.max_seq_len,
+            });
+        }
+        self.seq_len = next;
+        Ok(())
+    }
+
+    /// Set the active sequence length explicitly (clamped/checked against `max_seq_len`).
+    pub fn set_seq_len(&mut self, len: usize) -> Result<(), KvCacheError> {
+        if len > self.max_seq_len {
+            return Err(KvCacheError::OutOfCapacity {
+                requested_end: len,
+                max_seq_len: self.max_seq_len,
+            });
+        }
+        self.seq_len = len;
+        Ok(())
+    }
+
+    #[inline]
+    fn slot_offset(&self, layer: usize, kv_head: usize, pos: usize) -> usize {
+        ((layer * self.n_kv_heads + kv_head) * self.max_seq_len + pos) * self.slot_bytes
+    }
+
+    /// Append `seq_count` tokens of K and V (`[seq_count, n_kv_heads * head_dim]`) at `start_pos` for `layer`.
+    pub fn append_kv(
+        &mut self,
+        layer: usize,
+        start_pos: usize,
+        seq_count: usize,
+        k: &[f32],
+        v: &[f32],
+    ) -> Result<(), KvCacheError> {
+        if layer >= self.n_layers {
+            return Err(KvCacheError::InvalidShape(format!(
+                "layer index {layer} >= n_layers {}",
+                self.n_layers
+            )));
+        }
+        let end = start_pos.saturating_add(seq_count);
+        if end > self.max_seq_len {
+            return Err(KvCacheError::OutOfCapacity {
+                requested_end: end,
+                max_seq_len: self.max_seq_len,
+            });
+        }
+        let stride = self.n_kv_heads * self.head_dim;
+        let expected = seq_count.saturating_mul(stride);
+        if k.len() != expected || v.len() != expected {
+            return Err(KvCacheError::InvalidShape(format!(
+                "expected k/v len {expected}, got k={} v={}",
+                k.len(),
+                v.len()
+            )));
+        }
+
+        for t in 0..seq_count {
+            let pos = start_pos + t;
+            let row_base = t * stride;
+            for kvh in 0..self.n_kv_heads {
+                let src_start = row_base + kvh * self.head_dim;
+                let k_head = &k[src_start..src_start + self.head_dim];
+                let v_head = &v[src_start..src_start + self.head_dim];
+                let off = self.slot_offset(layer, kvh, pos);
+                encode_kv_slot(
+                    self.dtype,
+                    k_head,
+                    &mut self.k_buf[off..off + self.slot_bytes],
+                );
+                encode_kv_slot(
+                    self.dtype,
+                    v_head,
+                    &mut self.v_buf[off..off + self.slot_bytes],
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Compute scaled dot product `dot(q_head, K[layer, kv_head, pos])`.
+    #[inline]
+    pub fn dot_k(&self, layer: usize, kv_head: usize, pos: usize, q_head: &[f32]) -> f32 {
+        let off = self.slot_offset(layer, kv_head, pos);
+        let slot = &self.k_buf[off..off + self.slot_bytes];
+        dot_kv_slot(self.dtype, slot, q_head, self.head_dim)
+    }
+
+    /// Accumulate `weight * V[layer, kv_head, pos]` into `acc[0..head_dim]`.
+    #[inline]
+    pub fn accum_v(&self, layer: usize, kv_head: usize, pos: usize, weight: f32, acc: &mut [f32]) {
+        let off = self.slot_offset(layer, kv_head, pos);
+        let slot = &self.v_buf[off..off + self.slot_bytes];
+        accum_kv_slot(self.dtype, slot, weight, acc, self.head_dim);
+    }
+
+    /// Read and dequantize one cached K vector into `out[0..head_dim]`.
+    pub fn read_k_f32(&self, layer: usize, kv_head: usize, pos: usize, out: &mut [f32]) {
+        let off = self.slot_offset(layer, kv_head, pos);
+        decode_kv_slot(
+            self.dtype,
+            &self.k_buf[off..off + self.slot_bytes],
+            &mut out[..self.head_dim],
+        );
+    }
+
+    /// Read and dequantize one cached V vector into `out[0..head_dim]`.
+    pub fn read_v_f32(&self, layer: usize, kv_head: usize, pos: usize, out: &mut [f32]) {
+        let off = self.slot_offset(layer, kv_head, pos);
+        decode_kv_slot(
+            self.dtype,
+            &self.v_buf[off..off + self.slot_bytes],
+            &mut out[..self.head_dim],
+        );
+    }
+}
+
+fn slot_nbytes(head_dim: usize, dtype: KvCacheDtype) -> usize {
+    match dtype {
+        KvCacheDtype::F16 => head_dim * 2,
+        KvCacheDtype::Q8_0 => head_dim.div_ceil(32) * 34,
+    }
+}
+
+fn validate_and_total_bytes(
+    n_layers: usize,
+    max_seq_len: usize,
+    n_kv_heads: usize,
+    head_dim: usize,
+    dtype: KvCacheDtype,
+) -> Result<usize, KvCacheError> {
+    if n_layers == 0 || max_seq_len == 0 || n_kv_heads == 0 || head_dim == 0 {
+        return Err(KvCacheError::InvalidShape(
+            "n_layers, max_seq_len, n_kv_heads, and head_dim must all be > 0".to_string(),
+        ));
+    }
+    let slot_bytes = slot_nbytes(head_dim, dtype);
+    n_layers
+        .checked_mul(n_kv_heads)
+        .and_then(|v| v.checked_mul(max_seq_len))
+        .and_then(|v| v.checked_mul(slot_bytes))
+        .ok_or_else(|| KvCacheError::InvalidShape("KV cache byte size overflow".to_string()))
+}
+
+fn encode_kv_slot(dtype: KvCacheDtype, src: &[f32], dst: &mut [u8]) {
+    match dtype {
+        KvCacheDtype::F16 => {
+            for (i, &val) in src.iter().enumerate() {
+                let bits = f32_to_f16(val).to_le_bytes();
+                dst[2 * i] = bits[0];
+                dst[2 * i + 1] = bits[1];
+            }
+        }
+        KvCacheDtype::Q8_0 => {
+            let nblocks = src.len().div_ceil(32);
+            for b in 0..nblocks {
+                let start = b * 32;
+                let end = (start + 32).min(src.len());
+                let mut amax = 0.0f32;
+                for &v in &src[start..end] {
+                    let av = v.abs();
+                    if av > amax {
+                        amax = av;
+                    }
+                }
+                let d = amax / 127.0f32;
+                let id = if d > 0.0 { 1.0f32 / d } else { 0.0 };
+                let out_blk = &mut dst[b * 34..(b + 1) * 34];
+                let d_bits = f32_to_f16(d).to_le_bytes();
+                out_blk[0] = d_bits[0];
+                out_blk[1] = d_bits[1];
+                for j in 0..32 {
+                    let v = if start + j < src.len() {
+                        src[start + j]
+                    } else {
+                        0.0
+                    };
+                    let q = (v * id).round().clamp(-127.0, 127.0) as i8;
+                    out_blk[2 + j] = q as u8;
+                }
+            }
+        }
+    }
+}
+
+fn decode_kv_slot(dtype: KvCacheDtype, src: &[u8], out: &mut [f32]) {
+    let head_dim = out.len();
+    match dtype {
+        KvCacheDtype::F16 => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("neon") {
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        let mut i = 0usize;
+                        while i + 4 <= head_dim {
+                            let bits =
+                                core::ptr::read_unaligned(src.as_ptr().add(2 * i) as *const u64);
+                            let converted: float32x4_t;
+                            core::arch::asm!(
+                                "fcvtl {dst:v}.4s, {src:v}.4h",
+                                dst = out(vreg) converted,
+                                src = in(vreg) f64::from_bits(bits),
+                                options(pure, nomem, nostack)
+                            );
+                            vst1q_f32(out.as_mut_ptr().add(i), converted);
+                            i += 4;
+                        }
+                        while i < head_dim {
+                            let bits = u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
+                            *out.get_unchecked_mut(i) = f16_to_f32(bits);
+                            i += 1;
+                        }
+                    }
+                    return;
+                }
+            }
+            for (i, o) in out.iter_mut().enumerate() {
+                let bits = u16::from_le_bytes([src[2 * i], src[2 * i + 1]]);
+                *o = f16_to_f32(bits);
+            }
+        }
+        KvCacheDtype::Q8_0 => {
+            let nblocks = head_dim.div_ceil(32);
+            #[cfg(target_arch = "aarch64")]
+            {
+                if std::arch::is_aarch64_feature_detected!("neon") && head_dim == nblocks * 32 {
+                    unsafe {
+                        use std::arch::aarch64::*;
+                        for b in 0..nblocks {
+                            let blk = src.as_ptr().add(b * 34);
+                            let d = f16_to_f32(u16::from_le_bytes([*blk, *blk.add(1)]));
+                            let vd = vdupq_n_f32(d);
+                            let qp = blk.add(2).cast::<i8>();
+                            let dst = out.as_mut_ptr().add(b * 32);
+                            for half in 0..2 {
+                                let v8 = vld1q_s8(qp.add(half * 16));
+                                let v16_lo = vmovl_s8(vget_low_s8(v8));
+                                let v16_hi = vmovl_high_s8(v8);
+                                let f0 =
+                                    vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v16_lo))), vd);
+                                let f1 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(v16_lo)), vd);
+                                let f2 =
+                                    vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(v16_hi))), vd);
+                                let f3 = vmulq_f32(vcvtq_f32_s32(vmovl_high_s16(v16_hi)), vd);
+                                vst1q_f32(dst.add(half * 16), f0);
+                                vst1q_f32(dst.add(half * 16 + 4), f1);
+                                vst1q_f32(dst.add(half * 16 + 8), f2);
+                                vst1q_f32(dst.add(half * 16 + 12), f3);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            for b in 0..nblocks {
+                let blk = &src[b * 34..(b + 1) * 34];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let base = b * 32;
+                let take = (head_dim - base).min(32);
+                for j in 0..take {
+                    out[base + j] = d * ((blk[2 + j] as i8) as f32);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn dot_kv_slot(dtype: KvCacheDtype, slot: &[u8], q_head: &[f32], head_dim: usize) -> f32 {
+    if head_dim <= MAX_STACK_HEAD_DIM {
+        let mut scratch = [0.0f32; MAX_STACK_HEAD_DIM];
+        let k_slice = &mut scratch[..head_dim];
+        decode_kv_slot(dtype, slot, k_slice);
+        return f32_dot_row(q_head, k_slice);
+    }
+    let mut sum = 0.0f32;
+    match dtype {
+        KvCacheDtype::F16 => {
+            for i in 0..head_dim {
+                let kv = f16_to_f32(u16::from_le_bytes([slot[2 * i], slot[2 * i + 1]]));
+                sum += q_head[i] * kv;
+            }
+        }
+        KvCacheDtype::Q8_0 => {
+            let nblocks = head_dim.div_ceil(32);
+            for b in 0..nblocks {
+                let blk = &slot[b * 34..(b + 1) * 34];
+                let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let base = b * 32;
+                let take = (head_dim - base).min(32);
+                let mut block_sum = 0.0f32;
+                for j in 0..take {
+                    block_sum += q_head[base + j] * ((blk[2 + j] as i8) as f32);
+                }
+                sum += d * block_sum;
+            }
+        }
+    }
+    sum
+}
+
+#[inline]
+fn accum_kv_slot(dtype: KvCacheDtype, slot: &[u8], weight: f32, acc: &mut [f32], head_dim: usize) {
+    if head_dim <= MAX_STACK_HEAD_DIM {
+        let mut scratch = [0.0f32; MAX_STACK_HEAD_DIM];
+        let v_slice = &mut scratch[..head_dim];
+        decode_kv_slot(dtype, slot, v_slice);
+        accum_weighted_f32(acc, v_slice, weight);
+        return;
+    }
+    match dtype {
+        KvCacheDtype::F16 => {
+            for i in 0..head_dim {
+                let vv = f16_to_f32(u16::from_le_bytes([slot[2 * i], slot[2 * i + 1]]));
+                acc[i] += weight * vv;
+            }
+        }
+        KvCacheDtype::Q8_0 => {
+            let nblocks = head_dim.div_ceil(32);
+            for b in 0..nblocks {
+                let blk = &slot[b * 34..(b + 1) * 34];
+                let wd = weight * f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+                let base = b * 32;
+                let take = (head_dim - base).min(32);
+                for j in 0..take {
+                    acc[base + j] += wd * ((blk[2 + j] as i8) as f32);
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn accum_weighted_f32(acc: &mut [f32], v: &[f32], weight: f32) {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            unsafe {
+                use std::arch::aarch64::*;
+                let n = acc.len();
+                let vw = vdupq_n_f32(weight);
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    let va = vld1q_f32(acc.as_ptr().add(i));
+                    let vv = vld1q_f32(v.as_ptr().add(i));
+                    vst1q_f32(acc.as_mut_ptr().add(i), vfmaq_f32(va, vv, vw));
+                    i += 4;
+                }
+                while i < n {
+                    *acc.get_unchecked_mut(i) += weight * *v.get_unchecked(i);
+                    i += 1;
+                }
+            }
+            return;
+        }
+    }
+    for (a, &vv) in acc.iter_mut().zip(v.iter()) {
+        *a += weight * vv;
+    }
+}
+
+/// Causal Grouped-Query Attention using tiled online softmax over `KV_TILE = 64` chunks.
+///
+/// `q` is `[m_rows, n_heads * head_dim]` corresponding to sequence positions
+/// `start_pos .. start_pos + m_rows`. Query `m` attends causally to `0 ..= start_pos + m`.
+#[allow(clippy::too_many_arguments)]
+pub fn tiled_gqa_attention(
+    kv: &KvCache,
+    layer: usize,
+    q: &[f32],
+    start_pos: usize,
+    m_rows: usize,
+    n_heads: usize,
+    out: &mut [f32],
+    pool: Option<&ClusterPool>,
+) -> Result<(), KvCacheError> {
+    if m_rows == 0 {
+        return Ok(());
+    }
+    if layer >= kv.n_layers {
+        return Err(KvCacheError::InvalidShape(format!(
+            "layer {layer} >= n_layers {}",
+            kv.n_layers
+        )));
+    }
+    let n_kv_heads = kv.n_kv_heads;
+    if n_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+        return Err(KvCacheError::InvalidShape(format!(
+            "n_heads ({n_heads}) must be non-zero multiple of n_kv_heads ({n_kv_heads})"
+        )));
+    }
+    let end_pos = start_pos.saturating_add(m_rows);
+    if end_pos > kv.max_seq_len {
+        return Err(KvCacheError::OutOfCapacity {
+            requested_end: end_pos,
+            max_seq_len: kv.max_seq_len,
+        });
+    }
+    let head_dim = kv.head_dim;
+    let q_stride = n_heads * head_dim;
+    let expected = m_rows * q_stride;
+    if q.len() != expected || out.len() != expected {
+        return Err(KvCacheError::InvalidShape(format!(
+            "expected q/out len {expected}, got q={} out={}",
+            q.len(),
+            out.len()
+        )));
+    }
+
+    let group_size = n_heads / n_kv_heads;
+    let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
+    let total_heads = m_rows * n_heads;
+    let out_addr = out.as_mut_ptr() as usize;
+
+    let run_head_range = |range: std::ops::Range<usize>| {
+        let out_ptr = out_addr as *mut f32;
+        let mut scores = [0.0f32; KV_TILE];
+        let mut acc_heap = if head_dim > MAX_STACK_HEAD_DIM {
+            vec![0.0f32; head_dim]
+        } else {
+            Vec::new()
+        };
+        let mut acc_stack = [0.0f32; MAX_STACK_HEAD_DIM];
+
+        for item in range {
+            let m = item / n_heads;
+            let qh = item % n_heads;
+            let kvh = qh / group_size;
+            let causal_limit = start_pos + m + 1;
+            let q_off = m * q_stride + qh * head_dim;
+            let q_vec = &q[q_off..q_off + head_dim];
+
+            let acc: &mut [f32] = if head_dim <= MAX_STACK_HEAD_DIM {
+                &mut acc_stack[..head_dim]
+            } else {
+                &mut acc_heap[..head_dim]
+            };
+            acc.fill(0.0);
+            let mut running_m = f32::NEG_INFINITY;
+            let mut running_l = 0.0f32;
+
+            let mut t_start = 0usize;
+            while t_start < causal_limit {
+                let tile_len = (causal_limit - t_start).min(KV_TILE);
+                let mut tile_max = f32::NEG_INFINITY;
+                for (offset, slot) in scores[..tile_len].iter_mut().enumerate() {
+                    let s = kv.dot_k(layer, kvh, t_start + offset, q_vec) * attn_scale;
+                    *slot = s;
+                    if s > tile_max {
+                        tile_max = s;
+                    }
+                }
+                let new_m = running_m.max(tile_max);
+                let alpha = if running_l > 0.0 {
+                    (running_m - new_m).exp()
+                } else {
+                    0.0
+                };
+                if alpha != 1.0 {
+                    for a in acc.iter_mut() {
+                        *a *= alpha;
+                    }
+                }
+                let mut tile_l = 0.0f32;
+                for (offset, &s) in scores[..tile_len].iter().enumerate() {
+                    let p = (s - new_m).exp();
+                    tile_l += p;
+                    kv.accum_v(layer, kvh, t_start + offset, p, acc);
+                }
+                running_l = running_l * alpha + tile_l;
+                running_m = new_m;
+                t_start += tile_len;
+            }
+
+            let inv_l = if running_l > 0.0 {
+                1.0f32 / running_l
+            } else {
+                0.0
+            };
+            unsafe {
+                let dst = std::slice::from_raw_parts_mut(out_ptr.add(q_off), head_dim);
+                for (d, &a) in dst.iter_mut().zip(acc.iter()) {
+                    *d = a * inv_l;
+                }
+            }
+        }
+    };
+
+    if let Some(p) = pool {
+        if total_heads >= p.worker_count() * 2 {
+            let uniform = [100u32; 64];
+            let w = &uniform[..p.worker_count().clamp(1, 64)];
+            p.execute_weighted(total_heads, w, |_idx, range| run_head_range(range));
+            return Ok(());
+        }
+    }
+    run_head_range(0..total_heads);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernels::compute_parity_stats;
+    use crate::ops::softmax_inplace;
+
+    #[allow(clippy::too_many_arguments)]
+    fn naive_causal_attention_ref(
+        q: &[f32],
+        k_seq: &[f32],
+        v_seq: &[f32],
+        m_rows: usize,
+        start_pos: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) -> Vec<f32> {
+        let group_size = n_heads / n_kv_heads;
+        let q_stride = n_heads * head_dim;
+        let kv_stride = n_kv_heads * head_dim;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut out = vec![0.0f32; m_rows * q_stride];
+
+        for m in 0..m_rows {
+            let causal = start_pos + m + 1;
+            for qh in 0..n_heads {
+                let kvh = qh / group_size;
+                let qv = &q[m * q_stride + qh * head_dim..m * q_stride + (qh + 1) * head_dim];
+                let mut scores = vec![0.0f32; causal];
+                for (t, sc) in scores.iter_mut().enumerate() {
+                    let kv = &k_seq
+                        [t * kv_stride + kvh * head_dim..t * kv_stride + (kvh + 1) * head_dim];
+                    let dot: f32 = qv.iter().zip(kv.iter()).map(|(&a, &b)| a * b).sum();
+                    *sc = dot * scale;
+                }
+                softmax_inplace(&mut scores);
+                let out_v =
+                    &mut out[m * q_stride + qh * head_dim..m * q_stride + (qh + 1) * head_dim];
+                for (t, &w) in scores.iter().enumerate() {
+                    let vv = &v_seq
+                        [t * kv_stride + kvh * head_dim..t * kv_stride + (kvh + 1) * head_dim];
+                    for d in 0..head_dim {
+                        out_v[d] += w * vv[d];
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tiled_gqa_attention_matches_fp32_across_multiple_tiles_in_f16_and_q8_0() {
+        let n_layers = 2;
+        let seq_len = 140; // spans >2 KV_TILE=64 chunks
+        let n_heads = 12;
+        let n_kv_heads = 2; // 6x GQA ratio (matches Qwen2-1.5B)
+        let head_dim = 64;
+
+        let k_seq: Vec<f32> = (0..seq_len * n_kv_heads * head_dim)
+            .map(|i| (((i * 29) % 53) as f32 - 26.0) * 0.07)
+            .collect();
+        let v_seq: Vec<f32> = (0..seq_len * n_kv_heads * head_dim)
+            .map(|i| (((i * 17) % 47) as f32 - 23.0) * 0.08)
+            .collect();
+        let q_seq: Vec<f32> = (0..seq_len * n_heads * head_dim)
+            .map(|i| (((i * 31) % 59) as f32 - 29.0) * 0.06)
+            .collect();
+
+        let ref_prefill = naive_causal_attention_ref(
+            &q_seq, &k_seq, &v_seq, seq_len, 0, n_heads, n_kv_heads, head_dim,
+        );
+
+        for dtype in [KvCacheDtype::F16, KvCacheDtype::Q8_0] {
+            let mut cache = KvCache::new(n_layers, 256, n_kv_heads, head_dim, dtype).unwrap();
+            cache.append_kv(1, 0, seq_len, &k_seq, &v_seq).unwrap();
+
+            // Multi-token prefill parity
+            let mut out_prefill = vec![0.0f32; q_seq.len()];
+            tiled_gqa_attention(
+                &cache,
+                1,
+                &q_seq,
+                0,
+                seq_len,
+                n_heads,
+                &mut out_prefill,
+                None,
+            )
+            .unwrap();
+            let stats = compute_parity_stats(&ref_prefill, &out_prefill);
+            assert!(
+                stats.cosine_similarity > 0.9999,
+                "prefill {:?} cosine={}",
+                dtype,
+                stats.cosine_similarity
+            );
+
+            // Single-token decode step at final position
+            let last_q = &q_seq[(seq_len - 1) * n_heads * head_dim..];
+            let mut out_decode = vec![0.0f32; n_heads * head_dim];
+            tiled_gqa_attention(
+                &cache,
+                1,
+                last_q,
+                seq_len - 1,
+                1,
+                n_heads,
+                &mut out_decode,
+                None,
+            )
+            .unwrap();
+            let decode_stats = compute_parity_stats(
+                &ref_prefill[(seq_len - 1) * n_heads * head_dim..],
+                &out_decode,
+            );
+            assert!(
+                decode_stats.cosine_similarity > 0.9999,
+                "decode {:?} cosine={}",
+                dtype,
+                decode_stats.cosine_similarity
+            );
+        }
+    }
+}

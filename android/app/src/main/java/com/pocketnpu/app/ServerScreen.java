@@ -1,0 +1,296 @@
+package com.pocketnpu.app;
+
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.widget.Button;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+
+import com.pocketnpu.app.ui.DesignTokens;
+import com.pocketnpu.app.ui.QrCodeView;
+import com.pocketnpu.app.ui.UiKit;
+import com.pocketnpu.engine.LocalOpenAiServer;
+
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+
+/** OpenAI-compatible Local & Authenticated LAN Server management destination. */
+final class ServerScreen {
+    private final MainActivity activity;
+    private DesignTokens t;
+
+    private TextView statusBadge, endpointText, statsText, logsText, codePreview;
+    private QrCodeView qrView;
+    private Button startStopBtn;
+    private EditText portInput, keyInput, rateInput;
+    private Switch lanSwitch;
+    private boolean revealKey = false;
+    private String selectedSnippetLang = "cURL";
+
+    ServerScreen(MainActivity activity, DesignTokens t) {
+        this.activity = activity;
+        this.t = t;
+    }
+
+    View buildView(DesignTokens tokens) {
+        this.t = tokens;
+        ScrollView sv = new ScrollView(activity);
+        sv.setBackgroundColor(t.bgPrimary);
+        LinearLayout page = new LinearLayout(activity);
+        page.setOrientation(LinearLayout.VERTICAL);
+        int p = DesignTokens.dp(activity, 14);
+        page.setPadding(p, p, p, DesignTokens.dp(activity, 24));
+        sv.addView(page);
+
+        LinearLayout hdr = new LinearLayout(activity);
+        hdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = UiKit.label(activity, "OpenAI API Server", 18, t.textPrimary, true);
+        hdr.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
+        statusBadge = UiKit.badge(activity, "STOPPED", t.textSecondary, t.surfaceAlt, t.border);
+        hdr.addView(statusBadge);
+        page.addView(hdr);
+
+        TextView sub = UiKit.label(activity, "Shares active Engine model cleanly with zero duplicate RAM.", 12, t.textSecondary, false);
+        sub.setPadding(0, DesignTokens.dp(activity, 2), 0, DesignTokens.dp(activity, 10));
+        page.addView(sub);
+
+        // Status & Metrics Card
+        LinearLayout statCard = UiKit.card(activity, t);
+        endpointText = UiKit.monoLabel(activity, "http://127.0.0.1:8080/v1", 13, t.accentSecondary);
+        endpointText.setTextIsSelectable(true);
+        statCard.addView(endpointText);
+        statsText = UiKit.monoLabel(activity, "Active clients: 0 | Requests: 0 | Avg: 0 ms", 12, t.textSecondary);
+        statsText.setPadding(0, DesignTokens.dp(activity, 6), 0, DesignTokens.dp(activity, 8));
+        statCard.addView(statsText);
+
+        LinearLayout btnRow = new LinearLayout(activity);
+        startStopBtn = UiKit.primaryButton(activity, t, "Start Server");
+        startStopBtn.setOnClickListener(v -> toggleServer());
+        LinearLayout.LayoutParams s1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        s1.setMarginEnd(DesignTokens.dp(activity, 8));
+        btnRow.addView(startStopBtn, s1);
+
+        Button copyUrlBtn = UiKit.secondaryButton(activity, t, "Copy Endpoint");
+        copyUrlBtn.setOnClickListener(v -> UiKit.copyToClipboard(activity, "API Endpoint", currentEndpointUrl()));
+        btnRow.addView(copyUrlBtn);
+        statCard.addView(btnRow);
+        page.addView(statCard);
+
+        // Configuration & Security Card
+        LinearLayout cfgCard = UiKit.card(activity, t);
+        cfgCard.addView(UiKit.label(activity, "Network & Authentication", 15, t.textPrimary, true));
+
+        String savedKey = activity.preferences().getString("server_api_key", "");
+        if (savedKey.isEmpty()) {
+            savedKey = LocalOpenAiServer.generateApiKey();
+            activity.preferences().edit().putString("server_api_key", savedKey).apply();
+        }
+        lanSwitch = new Switch(activity);
+        lanSwitch.setText("Expose on LAN Wi-Fi (0.0.0.0) · Requires Bearer Key");
+        lanSwitch.setTextColor(t.textPrimary);
+        lanSwitch.setMinHeight(DesignTokens.dp(activity, 48));
+        lanSwitch.setChecked(activity.preferences().getBoolean("server_lan", false));
+        cfgCard.addView(lanSwitch);
+
+        LinearLayout portRow = new LinearLayout(activity);
+        portInput = field("Port (1024-65535)", String.valueOf(activity.preferences().getInt("server_port", 8080)), true);
+        rateInput = field("Rate Limit / min", String.valueOf(activity.preferences().getInt("server_rate_limit", 60)), true);
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
+        plp.setMarginEnd(DesignTokens.dp(activity, 8));
+        portRow.addView(portInput, plp);
+        portRow.addView(rateInput, new LinearLayout.LayoutParams(0, -2, 1f));
+        cfgCard.addView(portRow);
+
+        TextView keyLbl = UiKit.label(activity, "Bearer API Key (masked by default)", 12, t.textSecondary, false);
+        keyLbl.setPadding(0, DesignTokens.dp(activity, 10), 0, DesignTokens.dp(activity, 4));
+        cfgCard.addView(keyLbl);
+
+        keyInput = field("API Key", savedKey, false);
+        keyInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        cfgCard.addView(keyInput);
+
+        LinearLayout keyActs = new LinearLayout(activity);
+        keyActs.setPadding(0, DesignTokens.dp(activity, 8), 0, 0);
+        Button revBtn = UiKit.secondaryButton(activity, t, "Reveal");
+        revBtn.setOnClickListener(v -> {
+            revealKey = !revealKey;
+            keyInput.setInputType(revealKey
+                ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD)
+                : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD));
+            revBtn.setText(revealKey ? "Hide" : "Reveal");
+        });
+        Button copyKeyBtn = UiKit.secondaryButton(activity, t, "Copy Key");
+        copyKeyBtn.setOnClickListener(v -> UiKit.copyToClipboard(activity, "Bearer API Key", keyInput.getText().toString()));
+        Button regenBtn = UiKit.secondaryButton(activity, t, "Rotate");
+        regenBtn.setOnClickListener(v -> {
+            String next = LocalOpenAiServer.generateApiKey();
+            keyInput.setText(next);
+            activity.preferences().edit().putString("server_api_key", next).apply();
+            updateCodePreview();
+        });
+        LinearLayout.LayoutParams k1 = new LinearLayout.LayoutParams(0, -2, 1f);
+        k1.setMarginEnd(DesignTokens.dp(activity, 6));
+        LinearLayout.LayoutParams k2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        k2.setMarginEnd(DesignTokens.dp(activity, 6));
+        keyActs.addView(revBtn, k1);
+        keyActs.addView(copyKeyBtn, k2);
+        keyActs.addView(regenBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+        cfgCard.addView(keyActs);
+        page.addView(cfgCard);
+
+        // QR Code Card (endpoint URL only; never puts raw secret key in visual QR)
+        LinearLayout qrCard = UiKit.card(activity, t);
+        qrCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        qrCard.addView(UiKit.label(activity, "Quick Connect Endpoint QR", 15, t.textPrimary, true));
+        TextView qrNote = UiKit.label(activity, "Encodes endpoint URI only (Bearer key stays masked).", 12, t.textSecondary, false);
+        qrNote.setPadding(0, DesignTokens.dp(activity, 2), 0, DesignTokens.dp(activity, 8));
+        qrCard.addView(qrNote);
+        qrView = new QrCodeView(activity);
+        int qSize = DesignTokens.dp(activity, 152);
+        qrCard.addView(qrView, qSize, qSize);
+        page.addView(qrCard);
+
+        // API Code Examples Card
+        LinearLayout codeCard = UiKit.card(activity, t);
+        LinearLayout tabsRow = new LinearLayout(activity);
+        tabsRow.setGravity(Gravity.CENTER_VERTICAL);
+        tabsRow.addView(UiKit.label(activity, "API Client Examples", 15, t.textPrimary, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        for (String lang : new String[] {"cURL", "Python", "JS"}) {
+            Button b = UiKit.secondaryButton(activity, t, lang);
+            b.setMinimumWidth(0);
+            b.setPadding(DesignTokens.dp(activity, 10), 0, DesignTokens.dp(activity, 10), 0);
+            b.setOnClickListener(v -> {
+                selectedSnippetLang = lang;
+                updateCodePreview();
+            });
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(-2, -2);
+            blp.setMarginStart(DesignTokens.dp(activity, 4));
+            tabsRow.addView(b, blp);
+        }
+        codeCard.addView(tabsRow);
+        codePreview = UiKit.monoLabel(activity, "", 11, t.textPrimary);
+        codePreview.setTextIsSelectable(true);
+        codePreview.setPadding(DesignTokens.dp(activity, 10), DesignTokens.dp(activity, 10), DesignTokens.dp(activity, 10), DesignTokens.dp(activity, 10));
+        codePreview.setBackground(UiKit.shape(activity, t.bgSecondary, 10, t.border, 1));
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(-1, -2);
+        cpLp.topMargin = DesignTokens.dp(activity, 8);
+        codeCard.addView(codePreview, cpLp);
+        Button copyCodeBtn = UiKit.secondaryButton(activity, t, "Copy Code Example");
+        LinearLayout.LayoutParams ccLp = new LinearLayout.LayoutParams(-1, -2);
+        ccLp.topMargin = DesignTokens.dp(activity, 8);
+        copyCodeBtn.setOnClickListener(v -> UiKit.copyToClipboard(activity, selectedSnippetLang + " example", codePreview.getText().toString()));
+        codeCard.addView(copyCodeBtn, ccLp);
+        page.addView(codeCard);
+
+        // Request Log Card
+        LinearLayout logCard = UiKit.card(activity, t);
+        logCard.addView(UiKit.label(activity, "Recent HTTP Requests", 15, t.textPrimary, true));
+        logsText = UiKit.monoLabel(activity, "No requests served yet.", 11, t.textSecondary);
+        logsText.setPadding(0, DesignTokens.dp(activity, 6), 0, 0);
+        logCard.addView(logsText);
+        page.addView(logCard);
+
+        refresh();
+        return sv;
+    }
+
+    private EditText field(String hint, String value, boolean numeric) {
+        EditText et = new EditText(activity);
+        et.setHint(hint);
+        et.setText(value);
+        et.setTextColor(t.textPrimary);
+        et.setHintTextColor(t.textSecondary);
+        et.setTextSize(14);
+        et.setMinHeight(DesignTokens.dp(activity, 48));
+        et.setSingleLine(true);
+        et.setInputType(numeric ? InputType.TYPE_CLASS_NUMBER : InputType.TYPE_CLASS_TEXT);
+        et.setPadding(DesignTokens.dp(activity, 12), 0, DesignTokens.dp(activity, 12), 0);
+        et.setBackground(UiKit.shape(activity, t.bgSecondary, 10, t.border, 1));
+        return et;
+    }
+
+    private void toggleServer() {
+        LocalOpenAiServer srv = activity.engine().server();
+        if (srv.snapshot().running) {
+            srv.stop();
+            refresh();
+            return;
+        }
+        int port = 8080;
+        int rate = 60;
+        try { port = Integer.parseInt(portInput.getText().toString().trim()); } catch (NumberFormatException ignored) {}
+        try { rate = Integer.parseInt(rateInput.getText().toString().trim()); } catch (NumberFormatException ignored) {}
+        boolean lan = lanSwitch.isChecked();
+        String key = keyInput.getText().toString().trim();
+        activity.preferences().edit()
+            .putBoolean("server_lan", lan)
+            .putInt("server_port", port)
+            .putInt("server_rate_limit", rate)
+            .putString("server_api_key", key)
+            .apply();
+        try {
+            srv.start(lan, port, key, rate);
+            activity.showFeedback("API server started.", false);
+        } catch (Exception e) {
+            activity.showFeedback(e.getMessage(), true);
+        }
+        refresh();
+    }
+
+    void refresh() {
+        if (statusBadge == null) return;
+        LocalOpenAiServer.StatusSnapshot s = activity.engine().server().snapshot();
+        statusBadge.setText(s.running ? "LISTENING" : "STOPPED");
+        int c = s.running ? t.success : t.textSecondary;
+        statusBadge.setTextColor(c);
+        statusBadge.setBackground(UiKit.shape(activity, (c & 0x00FFFFFF) | 0x20000000, 99, c, 1));
+        startStopBtn.setText(s.running ? "Stop Server" : "Start Server");
+        String url = currentEndpointUrl();
+        endpointText.setText(url + "\nModel: " + s.activeModel + (s.authEnabled ? " · Auth: Bearer" : ""));
+        statsText.setText(String.format(Locale.US,
+            "Active clients: %d | Total req: %d | Avg latency: %.0f ms | Last decode: %.1f t/s",
+            s.activeClients, s.totalRequests, s.avgLatencyMs, s.lastDecodeTps));
+        qrView.setContent(url);
+        updateCodePreview();
+
+        if (s.logs.isEmpty()) {
+            logsText.setText("No requests served yet.");
+        } else {
+            SimpleDateFormat sdf = new SimpleDateFormat("HH:mm:ss", Locale.US);
+            StringBuilder lb = new StringBuilder();
+            int n = Math.min(12, s.logs.size());
+            for (int i = 0; i < n; i++) {
+                LocalOpenAiServer.RequestLogEntry e = s.logs.get(i);
+                lb.append(sdf.format(new Date(e.timestampMs))).append(' ')
+                  .append(e.method).append(' ').append(e.path)
+                  .append(" -> ").append(e.status).append(" (").append(e.latencyMs).append("ms)\n");
+            }
+            logsText.setText(lb.toString().trim());
+        }
+    }
+
+    private String currentEndpointUrl() {
+        LocalOpenAiServer.StatusSnapshot s = activity.engine().server().snapshot();
+        String host = "0.0.0.0".equals(s.host) ? s.lanIp : "127.0.0.1";
+        return "http://" + host + ":" + s.port + "/v1";
+    }
+
+    private void updateCodePreview() {
+        if (codePreview == null) return;
+        String url = currentEndpointUrl();
+        String model = activity.engine().activeModelLabel();
+        String keyPlaceholder = "$POCKETNPU_API_KEY";
+        if ("Python".equals(selectedSnippetLang)) {
+            codePreview.setText("from openai import OpenAI\nclient = OpenAI(base_url=\"" + url + "\", api_key=\"<YOUR_KEY>\")\nresp = client.chat.completions.create(\n    model=\"" + model + "\",\n    messages=[{\"role\": \"user\", \"content\": \"Hello!\"}]\n)\nprint(resp.choices[0].message.content)");
+        } else if ("JS".equals(selectedSnippetLang)) {
+            codePreview.setText("const res = await fetch(\"" + url + "/chat/completions\", {\n  method: \"POST\",\n  headers: {\"Content-Type\": \"application/json\", \"Authorization\": \"Bearer <YOUR_KEY>\"},\n  body: JSON.stringify({model: \"" + model + "\", messages: [{role: \"user\", content: \"Hello!\"}]})\n});\nconsole.log(await res.json());");
+        } else {
+            codePreview.setText("curl -X POST " + url + "/chat/completions \\\n  -H \"Content-Type: application/json\" \\\n  -H \"Authorization: Bearer " + keyPlaceholder + "\" \\\n  -d '{\"model\":\"" + model + "\",\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}]}'");
+        }
+    }
+}

@@ -1,0 +1,73 @@
+# PocketNPU — Portable, Storage-Aware AI Inference Engine
+
+> **Your models. Your hardware. Your intelligence.**
+
+PocketNPU (`0.1.0-alpha.7`, dual-licensed `Apache-2.0 OR MIT`) is a lightweight, hardware-agnostic, out-of-core LLM/VLM inference engine written in pure Rust (`pocketnpu-hw`, `pocketnpu-core`, `pocketnpu-vulkan`, `pocketnpu-cli`, `pocketnpu-jni`) with C/C++ ([include/pocketnpu.h](include/pocketnpu.h)), Python ([python/pocketnpu.py](python/pocketnpu.py)), and separated Android Engine SDK (`android/engine` -> `pocketnpu-engine.jar`) + Android App (`com.pocketnpu.app`) bindings.
+
+---
+
+## Release status
+
+This is an experimental inference engine. The full 35B checkpoint still needs end-to-end validation. The 8.01 GiB test used a generated 12-layer fixture. The historical benchmark report includes earlier builds and different workloads. A consistent speed advantage over llama.cpp has yet to be demonstrated.
+
+Dense chat uses classifier labels for photos. The experimental hybrid pipeline supports compatible vision projectors. Hardware detection alone does not enable accelerated model execution.
+
+## Core Engine Highlights (`0.1.0-alpha.7`)
+
+- **Cross-Platform Runtime (`pocketnpu-hw`, `backend.rs`, `graph.rs`, `distributed.rs`):**
+  - Probes ARM64 ISA (`neon`, `fp16`, `dotprod`, `i8mm`, `sve`), `x86_64` CPUID (`sse42`, `avx2`, `fma`, `f16c`, `avx512*`), RISC-V (`rvv`), Windows/Linux/macOS memory & mounts, thermals, and dynamic accelerators (`Vulkan`, `OpenCL`, `CUDA`, `ROCm`, `Metal`, `OpenVINO`, `Qualcomm QNN`).
+  - Explicitly distinguishes **`VerifiedExecution`**, **`HardwarePresentProbeOnly`**, and **`Unsupported`** — never faking unavailable GPU/NPU acceleration.
+- **Multi-Target SIMD Kernels (`kernels.rs`, `kernels_iq.rs`, `kernels_x86.rs`):**
+  - **ARM64 DotProd (`vdotq_s32`):** `Q4_0`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`–`Q6_K`, `IQ4_NL`, `IQ4_XS` (`53.41 GFLOPS` `M=32` `Q4_K` on SM6375 big cores).
+  - **`x86_64` AVX2 + FMA:** Runtime-detected `f32`, `rmsnorm`, `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K` (`47.35 GOPS` `M=1`, `49.07 GFLOPS` `M=32` on i5-13450HX).
+- **Multi-Component GGUF & Extensible Format Support (`bundle.rs`, `model_format.rs`, `gguf.rs`):**
+  - Auto-pairs primary models, `split.no`/`split.count` shards, `mmproj`, embedded/external `MTP`, and `PLE`/Engram tables; flags redundant external MTP; inspect SafeTensors & ONNX headers safely without loading weights into RAM.
+- **Out-of-Core `>RAM` Inference & Expert Caching (`storage_provider.rs`, `expert_store.rs`, `tensor_store.rs`, `hybrid_moe.rs`):**
+  - Executes `8.01 GiB` `qwen4exp` + `1.664 GiB mmproj-F32` on a `5.31 GiB` POCO X4 Pro at `241.4–421.0 MiB` `peak_VmHWM` (`0 KiB` ZRAM swap) using 4 KiB-aligned `.pnpu-exp` stores, LRU/LFU `ExpertCachePool`, predictive prefetch, sequential phased ViT unload, and `MtpPolicy::Auto`.
+- **Unified Interfaces (`pocketnpu-cli`, `serve.rs`, `pocketnpu.h`, `pocketnpu.py`, `pocketnpu-engine.jar`):**
+  - CLI (`hw-report`, `backends`, `plan`, `bench`, `inspect`, `run`, `embed`, `image`, `serve`, `version`), Bearer-gated OpenAI HTTP endpoints (including `/v1/embeddings`), stateful streaming/cancellable C ABI & Python SDK, and UI-free Android Engine JAR.
+
+---
+
+## Quick Verification & Build Commands
+
+### Rust Workspace & Python SDK (`Windows` / `Linux` / `macOS`)
+```powershell
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --target aarch64-linux-android -p pocketnpu-hw -p pocketnpu-core -p pocketnpu-jni -p pocketnpu-cli --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release -p pocketnpu-jni -p pocketnpu-cli
+python python/pocketnpu.py
+```
+
+Run a local smoke test with `cargo run --release -p pocketnpu-cli -- run --self-test --max-tokens 8`. For real inference supply `--model model.gguf --prompt "Hello"` in place of `--self-test`. Optional checkpoint tests use `POCKETNPU_TEST_MTP` and `POCKETNPU_TEST_MMPROJ`.
+
+### Android Engine JAR + Signed APK + Regression Tests (`scripts/build_android_apk.ps1`)
+```powershell
+# Windows with JDK 17+, Android SDK platform 35, build-tools 35 or 36 and the Android NDK
+rustup target add aarch64-linux-android
+powershell -ExecutionPolicy Bypass -File scripts/build_android_apk.ps1
+```
+Run `android/tests/PocketNpuAndroidTests.java` against `pocketnpu-engine.jar` (`--host` on desktop JVM and via `d8` + `app_process` on Android).
+
+---
+
+## Core Engine Engineering Deliverables (Section 27)
+
+- [POCKETNPU_ENGINE_AUDIT.md](POCKETNPU_ENGINE_AUDIT.md)
+- [POCKETNPU_ENGINE_ARCHITECTURE.md](POCKETNPU_ENGINE_ARCHITECTURE.md)
+- [POCKETNPU_BACKEND_SPECIFICATION.md](POCKETNPU_BACKEND_SPECIFICATION.md)
+- [POCKETNPU_MEMORY_ARCHITECTURE.md](POCKETNPU_MEMORY_ARCHITECTURE.md)
+- [POCKETNPU_STORAGE_STREAMING.md](POCKETNPU_STORAGE_STREAMING.md)
+- [POCKETNPU_MODEL_COMPATIBILITY.md](POCKETNPU_MODEL_COMPATIBILITY.md)
+- [POCKETNPU_HARDWARE_COMPATIBILITY.md](POCKETNPU_HARDWARE_COMPATIBILITY.md)
+- [POCKETNPU_SECURITY_REPORT.md](POCKETNPU_SECURITY_REPORT.md)
+- [POCKETNPU_BENCHMARK_REPORT.md](POCKETNPU_BENCHMARK_REPORT.md)
+- [POCKETNPU_35B_FEASIBILITY.md](POCKETNPU_35B_FEASIBILITY.md)
+- [POCKETNPU_ENGINE_API.md](POCKETNPU_ENGINE_API.md)
+- [POCKETNPU_DEVELOPMENT_ROADMAP.md](POCKETNPU_DEVELOPMENT_ROADMAP.md)
+
+## Third-Party Notices
+
+The bundled SqueezeNet 1.1 fallback classifier uses TorchVision's ImageNet-1K SqueezeNet 1.1 weights converted to FP16. See [crates/pocketnpu-core/assets/NOTICE.txt](crates/pocketnpu-core/assets/NOTICE.txt) and [android/app/src/main/res/raw/vision_notice.txt](android/app/src/main/res/raw/vision_notice.txt).

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pocketnpu-hw",
+    "crates/pocketnpu-core",
+    "crates/pocketnpu-vulkan",
+    "crates/pocketnpu-cli",
+    "crates/pocketnpu-jni",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.7"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

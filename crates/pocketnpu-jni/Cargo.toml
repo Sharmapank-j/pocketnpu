@@ -1,0 +1,17 @@
+[package]
+name = "pocketnpu-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Android JNI Engine bridge exposing PocketNPU hardware discovery, multi-component bundle inspection, planning, and inference to com.pocketnpu.engine"
+
+[lib]
+name = "pocketnpu_jni"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pocketnpu-hw = { path = "../pocketnpu-hw" }
+pocketnpu-core = { path = "../pocketnpu-core" }
+pocketnpu-vulkan = { path = "../pocketnpu-vulkan" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

@@ -1,0 +1,54 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint K;
+    float eps;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufIn {
+    float data_in[];
+};
+
+layout(set = 0, binding = 1) readonly buffer BufWeight {
+    float weight[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer BufOut {
+    float data_out[];
+};
+
+shared float s_sum[256];
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    if (row >= pc.M) {
+        return;
+    }
+
+    uint base = row * pc.K;
+    float partial = 0.0;
+    for (uint i = tid; i < pc.K; i += 256u) {
+        float v = data_in[base + i];
+        partial += v * v;
+    }
+    s_sum[tid] = partial;
+    memoryBarrierShared();
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        memoryBarrierShared();
+        barrier();
+    }
+
+    float inv_rms = inversesqrt(s_sum[0] / float(max(pc.K, 1u)) + pc.eps);
+    for (uint i = tid; i < pc.K; i += 256u) {
+        data_out[base + i] = data_in[base + i] * inv_rms * weight[i];
+    }
+}

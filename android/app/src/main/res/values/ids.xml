@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="choose_model" type="id" />
+    <item name="new_chat" type="id" />
+    <item name="conversation" type="id" />
+    <item name="chat_input" type="id" />
+    <item name="send_message" type="id" />
+    <item name="chat_history" type="id" />
+    <item name="chat_settings" type="id" />
+    <item name="mcp_endpoint" type="id" />
+    <item name="mcp_arguments" type="id" />
+    <item name="attach_photo" type="id" />
+    <item name="chat_tools" type="id" />
+</resources>

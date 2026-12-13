@@ -1,0 +1,152 @@
+"""Compare PocketNPU and llama.cpp on one Android device using the same local GGUF."""
+import argparse
+import datetime
+import json
+import re
+import shlex
+import statistics
+import subprocess
+import time
+from pathlib import Path
+
+SHORT = "The capital of France is"
+LONG = ("Read the following fictional hospital operations note. At 08:00 each morning, the North Clinic "
+        "counts supplies in three rooms. Room One has 24 unopened boxes, Room Two has 18, and Room Three "
+        "has 31. The team moves 7 boxes from Room Three to Room One, then logs every transfer in a shared "
+        "inventory spreadsheet. No patient records are involved. Summarize the changes in three short "
+        "points, then give the final total.")
+CASES = [("short_32", SHORT, 32), ("short_128", SHORT, 128), ("inventory_16", LONG, 16)]
+
+
+def options():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--serial", required=True, help="ADB device serial")
+    parser.add_argument("--model", required=True, help="GGUF path on the device")
+    parser.add_argument("--pocketnpu", required=True, help="PocketNPU executable on the device")
+    parser.add_argument("--llama", required=True, help="llama-completion executable on the device")
+    parser.add_argument("--threads", type=int, required=True, help="CPU threads used by llama.cpp")
+    parser.add_argument("--cpu-mask", required=True, help="Hex CPU affinity mask used by llama.cpp")
+    parser.add_argument("--pairs", type=int, default=2, help="Number of alternating pairs per case")
+    parser.add_argument("--output", type=Path, required=True, help="New JSON file for raw and aggregate results")
+    opt = parser.parse_args()
+    if opt.pairs < 1 or opt.threads < 1 or not re.fullmatch(r"[0-9a-fA-F]+", opt.cpu_mask):
+        parser.error("Use positive pair and thread counts and a hex CPU mask.")
+    if opt.output.exists():
+        parser.error("Choose a new output path to preserve previous measurements.")
+    return opt
+
+
+def shell(serial, args, timeout=180):
+    cmd = ["adb", "-s", serial, "shell", "-T", shlex.join(args)]
+    result = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                            timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f"{args[0]} exited {result.returncode}: {result.stderr[-1500:]}")
+    return result.stdout, result.stderr
+
+
+def telemetry(serial):
+    values = {}
+    for name, path in (("cpu6_cap_khz", "/sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq"),
+                       ("battery_deci_c", "/sys/class/power_supply/battery/temp")):
+        try:
+            values[name] = int(shell(serial, ["cat", path], 8)[0].strip())
+        except (ValueError, RuntimeError, subprocess.TimeoutExpired):
+            values[name] = None
+    return values
+
+
+def parse_reference(stdout, stderr):
+    log = stderr + "\n" + stdout
+    def perf(label, unit):
+        match = re.search(label + r"\s*=\s*([\d.]+) ms\s*/\s*(\d+) " + unit
+                          + r".*?,\s*([\d.]+) tokens per second", log)
+        if not match:
+            raise ValueError("Missing llama.cpp timing for " + label + "\n" + log[-1400:])
+        return float(match[1]), int(match[2]), float(match[3])
+
+    pp_ms, prompt_tokens, pp_rate = perf(r"prompt eval time", "tokens")
+    tg_ms, steps, tg_rate = perf(r"(?<!prompt )\beval time", "runs?")
+    # adb shell v2 normally separates the generated text and diagnostic streams.
+    # On older setups with merged streams the generated text follows the n_ctx line.
+    reply = stdout
+    if "common_perf_print:" in stdout:
+        started = re.search(r"(?m)^.*\bI generate: n_ctx = [^\n]+\n", stdout)
+        if not started:
+            raise ValueError("Unexpected llama.cpp output framing")
+        reply = stdout[started.end():].split("I common_perf_print:", 1)[0]
+        reply = re.sub(r"(?m)^[\d.]+\s+[IWE]\s*$", "", reply)
+        reply = re.sub(r"(?m)^\d+\.\d+\.\d+\.\d+\s*\Z", "", reply)
+    return dict(prompt_tokens=prompt_tokens, decode_steps=steps, prefill_ms=pp_ms, decode_ms=tg_ms,
+                prefill_tps=pp_rate, decode_tps=tg_rate, text=reply.strip())
+
+
+def trial(opt, engine, prompt, count):
+    if engine == "PocketNPU":
+        args = [opt.pocketnpu, "run", "--model", opt.model, "--raw", "--prompt", prompt,
+                "--max-tokens", str(count), "--ctx", "256", "--temp", "0", "--repeat-penalty", "1",
+                "--kv", "f16", "--json"]
+    else:
+        args = ["taskset", opt.cpu_mask, opt.llama, "-t", str(opt.threads), "-tb", str(opt.threads),
+                "-m", opt.model, "-p", prompt, "-n", str(count), "-c", "256", "-ngl", "0",
+                "--cache-type-k", "f16", "--cache-type-v", "f16", "--flash-attn", "auto",
+                "--temp", "0", "--repeat-penalty", "1", "--no-conversation",
+                "--no-display-prompt", "--no-warmup"]
+    before = telemetry(opt.serial)
+    start = time.perf_counter()
+    stdout, stderr = shell(opt.serial, args)
+    wall = time.perf_counter() - start
+    if engine == "PocketNPU":
+        payload = json.loads(stdout)
+        data = payload.get("generation", payload)
+        result = dict(prompt_tokens=data["prompt_tokens"], generated_tokens=data["generated_tokens"],
+                      stop=data["stop_reason"], ids=data["generated_token_ids"], text=data["text"].strip(),
+                      ttft_ms=data["ttft_ms"], prefill_ms=data["prefill_ms"], prefill_tps=data["prefill_tok_per_sec"],
+                      decode_ms=data["decode_ms"], decode_tps=data["decode_tok_per_sec"])
+    else:
+        result = parse_reference(stdout, stderr)
+    return dict(engine=engine, command=shlex.join(args), wall_s=wall, before=before,
+                after=telemetry(opt.serial), **result)
+
+
+def main():
+    opt = options()
+    engines = ["PocketNPU", "llama.cpp"]
+    device = shell(opt.serial, ["getprop", "ro.product.model"])[0].strip()
+    hashes = shell(opt.serial, ["sha256sum", opt.model, opt.pocketnpu, opt.llama])[0].strip()
+    report = dict(started=datetime.datetime.now(datetime.timezone.utc).isoformat(), device=device, sha256=hashes,
+                  warmup="One fresh process per engine at eight output tokens; new processes for each measured run.",
+                  cases={}, runs=[])
+    # Persist completed runs even if the cable is disconnected partway through.
+    with opt.output.open("x", encoding="utf-8") as f:
+        def checkpoint():
+            f.seek(0)
+            json.dump(report, f, indent=2, ensure_ascii=False)
+            f.truncate()
+            f.flush()
+
+        checkpoint()
+        for engine in engines:
+            trial(opt, engine, SHORT, 8)
+        for i, (name, prompt, tokens) in enumerate(CASES):
+            case_runs = []
+            for pair in range(opt.pairs):
+                order = engines if (pair+i) % 2 == 0 else engines[::-1]
+                for engine in order:
+                    result = trial(opt, engine, prompt, tokens)
+                    result.update(case=name, pair=pair+1, requested_output=tokens)
+                    case_runs.append(result)
+                    report["runs"].append(result)
+                    checkpoint()
+                    print(f'{name} pair {pair+1} {engine}: {result["decode_tps"]:.2f} decode tok/s', flush=True)
+            medians = {engine: {metric: statistics.median(r[metric] for r in case_runs if r["engine"] == engine)
+                                for metric in ("prefill_tps", "decode_tps", "wall_s")} for engine in engines}
+            matches = sum(case_runs[j]["text"] == case_runs[j+1]["text"] for j in range(0,len(case_runs),2))
+            report["cases"][name] = dict(medians=medians, matching_displayed_outputs=matches, pairs=opt.pairs)
+            checkpoint()
+    print(json.dumps(report["cases"], indent=2))
+
+
+if __name__ == "__main__":
+    main()
+

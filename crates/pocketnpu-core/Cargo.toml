@@ -1,0 +1,13 @@
+[package]
+name = "pocketnpu-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core quantization geometry, zRAM-safe memory planning, and cluster execution scheduling for PocketNPU"
+
+[dependencies]
+pocketnpu-hw = { path = "../pocketnpu-hw" }
+serde = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

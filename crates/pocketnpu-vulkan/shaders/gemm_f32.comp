@@ -1,0 +1,51 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufA {
+    float data_a[];
+};
+
+layout(set = 0, binding = 1) readonly buffer BufB {
+    float data_b[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer BufC {
+    float data_c[];
+};
+
+shared float tile_a[16][16];
+shared float tile_b[16][16];
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint row = gl_WorkGroupID.y * 16u + ly;
+    uint col = gl_WorkGroupID.x * 16u + lx;
+    uint b_row = gl_WorkGroupID.x * 16u + ly;
+
+    float acc = 0.0;
+    for (uint t = 0u; t < pc.K; t += 16u) {
+        uint ka = t + lx;
+        uint kb = t + lx;
+        tile_a[ly][lx] = (row < pc.M && ka < pc.K) ? data_a[row * pc.K + ka] : 0.0;
+        tile_b[ly][lx] = (b_row < pc.N && kb < pc.K) ? data_b[b_row * pc.K + kb] : 0.0;
+        memoryBarrierShared();
+        barrier();
+
+        for (uint kk = 0u; kk < 16u; ++kk) {
+            acc += tile_a[ly][kk] * tile_b[lx][kk];
+        }
+        barrier();
+    }
+
+    if (row < pc.M && col < pc.N) {
+        data_c[row * pc.N + col] = acc;
+    }
+}

@@ -1,0 +1,1631 @@
+//! Phase 7 (`Post-v1.0`) Vulkan 1.1 GPU Compute Backend (`pocketnpu-vulkan`).
+//!
+//! Dynamically loads the platform Vulkan ICD (`libvulkan.so` on Android, `libvulkan.so.1` on
+//! Linux, `vulkan-1.dll` on Windows), compiles zero-dependency SPIR-V compute shaders
+//! (`gemm_f32`, `gemm_q8_0`, `rmsnorm`), executes live GPU kernels, verifies numerical parity
+//! against `pocketnpu-core` CPU kernels, and calibrates per-subgraph CPU-vs-Vulkan crossover.
+
+pub mod ffi;
+pub mod opencl;
+
+use std::collections::HashMap;
+use std::os::raw::{c_char, c_void};
+use std::time::Instant;
+
+use ffi::*;
+use pocketnpu_core::bench::f32_dot_row;
+use pocketnpu_core::kernels::{compute_parity_stats, quantize_row_to_gguf_q8_0, quantized_gemm};
+use pocketnpu_core::ops::rmsnorm_into;
+use pocketnpu_core::pool::ClusterPool;
+use pocketnpu_core::quant::QuantType;
+use pocketnpu_core::scheduler::ClusterExecutionPlan;
+use pocketnpu_core::transformer::PrefillGemmBackend;
+use pocketnpu_hw::HardwareProfile;
+use serde::Serialize;
+
+const SPIRV_GEMM_F32: &[u8] = include_bytes!("../shaders/gemm_f32.spv");
+const SPIRV_GEMM_Q8_0: &[u8] = include_bytes!("../shaders/gemm_q8_0.spv");
+const SPIRV_RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GemmPushConstants {
+    m: u32,
+    n: u32,
+    k: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RmsNormPushConstants {
+    m: u32,
+    k: u32,
+    eps: f32,
+}
+
+#[derive(Clone, Copy)]
+enum PipelineKind {
+    GemmF32,
+    GemmQ8_0,
+    RmsNorm,
+}
+
+struct ComputePipeline {
+    shader_module: VkShaderModule,
+    set_layout: VkDescriptorSetLayout,
+    pipeline_layout: VkPipelineLayout,
+    pipeline: VkPipeline,
+}
+
+struct GpuBuffer {
+    device: VkDevice,
+    dev_fns: DeviceFns,
+    buffer: VkBuffer,
+    memory: VkDeviceMemory,
+    byte_len: usize,
+}
+
+impl Drop for GpuBuffer {
+    fn drop(&mut self) {
+        unsafe {
+            if self.buffer != VK_NULL_HANDLE {
+                (self.dev_fns.destroy_buffer)(self.device, self.buffer, std::ptr::null());
+            }
+            if self.memory != VK_NULL_HANDLE {
+                (self.dev_fns.free_memory)(self.device, self.memory, std::ptr::null());
+            }
+        }
+    }
+}
+
+impl GpuBuffer {
+    fn upload_bytes(&self, data: &[u8]) -> Result<(), String> {
+        if data.len() > self.byte_len {
+            return Err(format!(
+                "Upload {} bytes exceeds GpuBuffer capacity {}",
+                data.len(),
+                self.byte_len
+            ));
+        }
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            (self.dev_fns.map_memory)(
+                self.device,
+                self.memory,
+                0,
+                self.byte_len as u64,
+                0,
+                &mut mapped,
+            )
+        };
+        if rc != VK_SUCCESS || mapped.is_null() {
+            return Err(format!("vkMapMemory (upload) failed with VkResult {rc}"));
+        }
+        unsafe {
+            std::ptr::write_bytes(mapped as *mut u8, 0, self.byte_len);
+            std::ptr::copy_nonoverlapping(data.as_ptr(), mapped as *mut u8, data.len());
+            (self.dev_fns.unmap_memory)(self.device, self.memory);
+        }
+        Ok(())
+    }
+
+    fn upload_f32(&self, data: &[f32]) -> Result<(), String> {
+        let bytes = unsafe {
+            std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data))
+        };
+        self.upload_bytes(bytes)
+    }
+
+    fn download_f32(&self, count: usize) -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0f32; count];
+        self.download_into(&mut out)?;
+        Ok(out)
+    }
+
+    fn download_into(&self, out: &mut [f32]) -> Result<(), String> {
+        let byte_size = std::mem::size_of_val(out);
+        if byte_size > self.byte_len {
+            return Err(format!(
+                "Download {byte_size} bytes exceeds GpuBuffer capacity {}",
+                self.byte_len
+            ));
+        }
+        let mut mapped: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe {
+            (self.dev_fns.map_memory)(
+                self.device,
+                self.memory,
+                0,
+                byte_size as u64,
+                0,
+                &mut mapped,
+            )
+        };
+        if rc != VK_SUCCESS || mapped.is_null() {
+            return Err(format!("vkMapMemory (download) failed with VkResult {rc}"));
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                mapped as *const u8,
+                out.as_mut_ptr() as *mut u8,
+                byte_size,
+            );
+            (self.dev_fns.unmap_memory)(self.device, self.memory);
+        }
+        Ok(())
+    }
+}
+
+/// Live Vulkan 1.1 compute device context with precompiled SPIR-V pipelines.
+pub struct VulkanContext {
+    inst: VkInstance,
+    inst_fns: InstanceFns,
+    device: VkDevice,
+    dev_fns: DeviceFns,
+    queue: VkQueue,
+    mem_props: VkPhysicalDeviceMemoryProperties,
+    command_pool: VkCommandPool,
+    command_buffer: VkCommandBuffer,
+    descriptor_pool: VkDescriptorPool,
+    fence: VkFence,
+    pipe_gemm_f32: ComputePipeline,
+    pipe_gemm_q8_0: ComputePipeline,
+    pipe_rmsnorm: ComputePipeline,
+    scratch_a: Option<GpuBuffer>,
+    scratch_c: Option<GpuBuffer>,
+    weight_cache: HashMap<(usize, usize, u64), GpuBuffer>,
+    pub device_name: String,
+    pub device_type: String,
+    pub api_version: String,
+    pub vendor_id: u32,
+}
+
+impl Drop for VulkanContext {
+    fn drop(&mut self) {
+        // Drop GPU buffers before destroying VkDevice.
+        self.scratch_a = None;
+        self.scratch_c = None;
+        self.weight_cache.clear();
+        unsafe {
+            for p in [
+                &self.pipe_gemm_f32,
+                &self.pipe_gemm_q8_0,
+                &self.pipe_rmsnorm,
+            ] {
+                (self.dev_fns.destroy_pipeline)(self.device, p.pipeline, std::ptr::null());
+                (self.dev_fns.destroy_pipeline_layout)(
+                    self.device,
+                    p.pipeline_layout,
+                    std::ptr::null(),
+                );
+                (self.dev_fns.destroy_descriptor_set_layout)(
+                    self.device,
+                    p.set_layout,
+                    std::ptr::null(),
+                );
+                (self.dev_fns.destroy_shader_module)(
+                    self.device,
+                    p.shader_module,
+                    std::ptr::null(),
+                );
+            }
+            if self.fence != VK_NULL_HANDLE {
+                (self.dev_fns.destroy_fence)(self.device, self.fence, std::ptr::null());
+            }
+            if self.descriptor_pool != VK_NULL_HANDLE {
+                (self.dev_fns.destroy_descriptor_pool)(
+                    self.device,
+                    self.descriptor_pool,
+                    std::ptr::null(),
+                );
+            }
+            if self.command_pool != VK_NULL_HANDLE {
+                (self.dev_fns.destroy_command_pool)(
+                    self.device,
+                    self.command_pool,
+                    std::ptr::null(),
+                );
+            }
+            if !self.device.is_null() {
+                (self.dev_fns.destroy_device)(self.device, std::ptr::null());
+            }
+            if !self.inst.is_null() {
+                (self.inst_fns.destroy_instance)(self.inst, std::ptr::null());
+            }
+        }
+    }
+}
+
+fn device_type_label_and_score(dev_type: u32) -> (&'static str, i32) {
+    match dev_type {
+        VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => ("DISCRETE_GPU", 1000),
+        VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => ("INTEGRATED_GPU", 500),
+        VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU => ("VIRTUAL_GPU", 250),
+        VK_PHYSICAL_DEVICE_TYPE_CPU => ("CPU", 100),
+        _ => ("OTHER", 50),
+    }
+}
+
+impl VulkanContext {
+    /// Initialize Vulkan instance, select best compute-capable GPU, and build SPIR-V pipelines.
+    pub fn new() -> Result<Self, String> {
+        let get_proc = load_vk_get_instance_proc_addr()?;
+        let app_name = make_c_string("PocketNPU");
+        let engine_name = make_c_string("PocketNPU-Vulkan");
+
+        let (inst, inst_fns) = unsafe {
+            InstanceFns::load_global_and_instance(get_proc, |create_inst| {
+                let app_info = VkApplicationInfo {
+                    s_type: VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                    p_next: std::ptr::null(),
+                    p_application_name: app_name.as_ptr(),
+                    application_version: 1,
+                    p_engine_name: engine_name.as_ptr(),
+                    engine_version: 1,
+                    api_version: VK_API_VERSION_1_1,
+                };
+                let inst_info = VkInstanceCreateInfo {
+                    s_type: VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                    p_next: std::ptr::null(),
+                    flags: 0,
+                    p_application_info: &app_info,
+                    enabled_layer_count: 0,
+                    pp_enabled_layer_names: std::ptr::null(),
+                    enabled_extension_count: 0,
+                    pp_enabled_extension_names: std::ptr::null(),
+                };
+                let mut instance: VkInstance = std::ptr::null_mut();
+                let rc = create_inst(&inst_info, std::ptr::null(), &mut instance);
+                if rc != VK_SUCCESS || instance.is_null() {
+                    return Err(format!("vkCreateInstance failed with VkResult {rc}"));
+                }
+                Ok(instance)
+            })?
+        };
+
+        let init_res = (|| -> Result<Self, String> {
+            let mut dev_count = 0u32;
+            let rc = unsafe {
+                (inst_fns.enumerate_physical_devices)(inst, &mut dev_count, std::ptr::null_mut())
+            };
+            if rc != VK_SUCCESS || dev_count == 0 {
+                return Err(format!(
+                    "vkEnumeratePhysicalDevices found no devices (rc={rc}, count={dev_count})"
+                ));
+            }
+            let mut devs = vec![std::ptr::null_mut(); dev_count as usize];
+            let rc = unsafe {
+                (inst_fns.enumerate_physical_devices)(inst, &mut dev_count, devs.as_mut_ptr())
+            };
+            if rc != VK_SUCCESS || devs.is_empty() {
+                return Err(format!("vkEnumeratePhysicalDevices list failed (rc={rc})"));
+            }
+
+            let filter_hint = std::env::var("POCKETNPU_VK_DEVICE")
+                .ok()
+                .map(|s| s.to_lowercase());
+
+            let mut chosen: Option<(i32, VkPhysicalDevice, u32, VkPhysicalDeviceProperties)> = None;
+            for &phys in &devs {
+                let mut props: VkPhysicalDeviceProperties = unsafe { std::mem::zeroed() };
+                unsafe { (inst_fns.get_physical_device_properties)(phys, &mut props) };
+
+                let mut q_count = 0u32;
+                unsafe {
+                    (inst_fns.get_physical_device_queue_family_properties)(
+                        phys,
+                        &mut q_count,
+                        std::ptr::null_mut(),
+                    )
+                };
+                let mut q_props: Vec<VkQueueFamilyProperties> =
+                    vec![unsafe { std::mem::zeroed() }; q_count as usize];
+                unsafe {
+                    (inst_fns.get_physical_device_queue_family_properties)(
+                        phys,
+                        &mut q_count,
+                        q_props.as_mut_ptr(),
+                    )
+                };
+                let Some(compute_qf) = q_props
+                    .iter()
+                    .position(|q| q.queue_count > 0 && (q.queue_flags & VK_QUEUE_COMPUTE_BIT) != 0)
+                else {
+                    continue;
+                };
+
+                let name = cstr_bytes(&props.device_name);
+                let (_, mut score) = device_type_label_and_score(props.device_type);
+                if let Some(ref hint) = filter_hint {
+                    if name.to_lowercase().contains(hint) {
+                        score += 10_000;
+                    }
+                }
+                if chosen
+                    .as_ref()
+                    .is_none_or(|(best_score, _, _, _)| score > *best_score)
+                {
+                    chosen = Some((score, phys, compute_qf as u32, props));
+                }
+            }
+
+            let (_, phys_dev, queue_family_index, props) = chosen
+                .ok_or_else(|| "No compute-capable Vulkan physical device found".to_string())?;
+
+            let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
+            unsafe { (inst_fns.get_physical_device_memory_properties)(phys_dev, &mut mem_props) };
+
+            let queue_priority = 1.0f32;
+            let q_info = VkDeviceQueueCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                queue_family_index,
+                queue_count: 1,
+                p_queue_priorities: &queue_priority,
+            };
+            let dev_info = VkDeviceCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+                queue_create_info_count: 1,
+                p_queue_create_infos: &q_info,
+                enabled_layer_count: 0,
+                pp_enabled_layer_names: std::ptr::null(),
+                enabled_extension_count: 0,
+                pp_enabled_extension_names: std::ptr::null(),
+                p_enabled_features: std::ptr::null(),
+            };
+            let mut device: VkDevice = std::ptr::null_mut();
+            let rc = unsafe {
+                (inst_fns.create_device)(phys_dev, &dev_info, std::ptr::null(), &mut device)
+            };
+            if rc != VK_SUCCESS || device.is_null() {
+                return Err(format!("vkCreateDevice failed with VkResult {rc}"));
+            }
+            let dev_fns = unsafe { DeviceFns::load(inst_fns.get_device_proc_addr, device)? };
+            let mut queue: VkQueue = std::ptr::null_mut();
+            unsafe { (dev_fns.get_device_queue)(device, queue_family_index, 0, &mut queue) };
+
+            let cp_info = VkCommandPoolCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+                queue_family_index,
+            };
+            let mut command_pool: VkCommandPool = VK_NULL_HANDLE;
+            let rc = unsafe {
+                (dev_fns.create_command_pool)(device, &cp_info, std::ptr::null(), &mut command_pool)
+            };
+            if rc != VK_SUCCESS {
+                unsafe { (dev_fns.destroy_device)(device, std::ptr::null()) };
+                return Err(format!("vkCreateCommandPool failed (rc={rc})"));
+            }
+
+            let cb_info = VkCommandBufferAllocateInfo {
+                s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                p_next: std::ptr::null(),
+                command_pool,
+                level: VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+                command_buffer_count: 1,
+            };
+            let mut command_buffer: VkCommandBuffer = std::ptr::null_mut();
+            let rc = unsafe {
+                (dev_fns.allocate_command_buffers)(device, &cb_info, &mut command_buffer)
+            };
+            if rc != VK_SUCCESS {
+                unsafe {
+                    (dev_fns.destroy_command_pool)(device, command_pool, std::ptr::null());
+                    (dev_fns.destroy_device)(device, std::ptr::null());
+                }
+                return Err(format!("vkAllocateCommandBuffers failed (rc={rc})"));
+            }
+
+            let pool_size = VkDescriptorPoolSize {
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                descriptor_count: 256,
+            };
+            let dp_info = VkDescriptorPoolCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
+                max_sets: 64,
+                pool_size_count: 1,
+                p_pool_sizes: &pool_size,
+            };
+            let mut descriptor_pool: VkDescriptorPool = VK_NULL_HANDLE;
+            let rc = unsafe {
+                (dev_fns.create_descriptor_pool)(
+                    device,
+                    &dp_info,
+                    std::ptr::null(),
+                    &mut descriptor_pool,
+                )
+            };
+            if rc != VK_SUCCESS {
+                unsafe {
+                    (dev_fns.destroy_command_pool)(device, command_pool, std::ptr::null());
+                    (dev_fns.destroy_device)(device, std::ptr::null());
+                }
+                return Err(format!("vkCreateDescriptorPool failed (rc={rc})"));
+            }
+
+            let fence_info = VkFenceCreateInfo {
+                s_type: VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                p_next: std::ptr::null(),
+                flags: 0,
+            };
+            let mut fence: VkFence = VK_NULL_HANDLE;
+            let rc = unsafe {
+                (dev_fns.create_fence)(device, &fence_info, std::ptr::null(), &mut fence)
+            };
+            if rc != VK_SUCCESS {
+                unsafe {
+                    (dev_fns.destroy_descriptor_pool)(device, descriptor_pool, std::ptr::null());
+                    (dev_fns.destroy_command_pool)(device, command_pool, std::ptr::null());
+                    (dev_fns.destroy_device)(device, std::ptr::null());
+                }
+                return Err(format!("vkCreateFence failed (rc={rc})"));
+            }
+
+            let pipe_gemm_f32 = create_compute_pipeline(
+                device,
+                &dev_fns,
+                SPIRV_GEMM_F32,
+                3,
+                std::mem::size_of::<GemmPushConstants>() as u32,
+            )?;
+            let pipe_gemm_q8_0 = create_compute_pipeline(
+                device,
+                &dev_fns,
+                SPIRV_GEMM_Q8_0,
+                3,
+                std::mem::size_of::<GemmPushConstants>() as u32,
+            )?;
+            let pipe_rmsnorm = create_compute_pipeline(
+                device,
+                &dev_fns,
+                SPIRV_RMSNORM,
+                3,
+                std::mem::size_of::<RmsNormPushConstants>() as u32,
+            )?;
+
+            let major = (props.api_version >> 22) & 0x7f;
+            let minor = (props.api_version >> 12) & 0x3ff;
+            let patch = props.api_version & 0xfff;
+            let (dt_label, _) = device_type_label_and_score(props.device_type);
+
+            Ok(Self {
+                inst,
+                inst_fns,
+                device,
+                dev_fns,
+                queue,
+                mem_props,
+                command_pool,
+                command_buffer,
+                descriptor_pool,
+                fence,
+                pipe_gemm_f32,
+                pipe_gemm_q8_0,
+                pipe_rmsnorm,
+                scratch_a: None,
+                scratch_c: None,
+                weight_cache: HashMap::new(),
+                device_name: cstr_bytes(&props.device_name),
+                device_type: dt_label.to_string(),
+                api_version: format!("{major}.{minor}.{patch}"),
+                vendor_id: props.vendor_id,
+            })
+        })();
+
+        match init_res {
+            Ok(ctx) => Ok(ctx),
+            Err(e) => {
+                unsafe { (inst_fns.destroy_instance)(inst, std::ptr::null()) };
+                Err(e)
+            }
+        }
+    }
+
+    fn find_memory_type(&self, type_filter: u32, required_props: u32) -> Option<u32> {
+        let count = self.mem_props.memory_type_count.min(32) as usize;
+        for (idx, mem_ty) in self.mem_props.memory_types.iter().enumerate().take(count) {
+            let matches_filter = (type_filter & (1u32 << idx)) != 0;
+            let matches_props = (mem_ty.property_flags & required_props) == required_props;
+            if matches_filter && matches_props {
+                return Some(idx as u32);
+            }
+        }
+        None
+    }
+
+    fn create_storage_buffer(&self, requested_bytes: usize) -> Result<GpuBuffer, String> {
+        // +4 bytes tail safety padding for unaligned 32-bit word reads (`load_i8x4`).
+        let byte_len = (requested_bytes + 4).max(16).next_multiple_of(4);
+        let buf_info = VkBufferCreateInfo {
+            s_type: VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+            p_next: std::ptr::null(),
+            flags: 0,
+            size: byte_len as u64,
+            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
+            queue_family_index_count: 0,
+            p_queue_family_indices: std::ptr::null(),
+        };
+        let mut buffer: VkBuffer = VK_NULL_HANDLE;
+        let rc = unsafe {
+            (self.dev_fns.create_buffer)(self.device, &buf_info, std::ptr::null(), &mut buffer)
+        };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkCreateBuffer failed (rc={rc})"));
+        }
+
+        let mut reqs: VkMemoryRequirements = unsafe { std::mem::zeroed() };
+        unsafe { (self.dev_fns.get_buffer_memory_requirements)(self.device, buffer, &mut reqs) };
+
+        let host_coherent =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let preferred_uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host_coherent;
+
+        let try_alloc = |props: u32| -> Option<VkDeviceMemory> {
+            let mem_idx = self.find_memory_type(reqs.memory_type_bits, props)?;
+            let alloc_info = VkMemoryAllocateInfo {
+                s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+                p_next: std::ptr::null(),
+                allocation_size: reqs.size,
+                memory_type_index: mem_idx,
+            };
+            let mut mem: VkDeviceMemory = VK_NULL_HANDLE;
+            let rc = unsafe {
+                (self.dev_fns.allocate_memory)(self.device, &alloc_info, std::ptr::null(), &mut mem)
+            };
+            if rc == VK_SUCCESS {
+                Some(mem)
+            } else {
+                None
+            }
+        };
+
+        let memory = match try_alloc(preferred_uma).or_else(|| try_alloc(host_coherent)) {
+            Some(m) => m,
+            None => {
+                unsafe { (self.dev_fns.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+                return Err(format!(
+                    "vkAllocateMemory failed for host-coherent storage buffer ({byte_len} bytes)"
+                ));
+            }
+        };
+
+        let rc = unsafe { (self.dev_fns.bind_buffer_memory)(self.device, buffer, memory, 0) };
+        if rc != VK_SUCCESS {
+            unsafe {
+                (self.dev_fns.free_memory)(self.device, memory, std::ptr::null());
+                (self.dev_fns.destroy_buffer)(self.device, buffer, std::ptr::null());
+            }
+            return Err(format!("vkBindBufferMemory failed (rc={rc})"));
+        }
+
+        Ok(GpuBuffer {
+            device: self.device,
+            dev_fns: self.dev_fns,
+            buffer,
+            memory,
+            byte_len,
+        })
+    }
+
+    fn pipeline(&self, kind: PipelineKind) -> &ComputePipeline {
+        match kind {
+            PipelineKind::GemmF32 => &self.pipe_gemm_f32,
+            PipelineKind::GemmQ8_0 => &self.pipe_gemm_q8_0,
+            PipelineKind::RmsNorm => &self.pipe_rmsnorm,
+        }
+    }
+
+    fn dispatch_3buf<P: Copy>(
+        &mut self,
+        kind: PipelineKind,
+        buf0: &GpuBuffer,
+        buf1: &GpuBuffer,
+        buf2: &GpuBuffer,
+        push: &P,
+        groups: [u32; 3],
+    ) -> Result<(), String> {
+        self.dispatch_3buf_handles(kind, buf0.buffer, buf1.buffer, buf2.buffer, push, groups)
+    }
+
+    /// Execute RMSNorm over `x[M, K]` and `weight[K]` on the Vulkan compute queue.
+    pub fn dispatch_rmsnorm(
+        &mut self,
+        x: &[f32],
+        weight: &[f32],
+        m: usize,
+        k: usize,
+        eps: f32,
+    ) -> Result<Vec<f32>, String> {
+        if m == 0 || k == 0 || x.len() != m * k || weight.len() != k {
+            return Err("Invalid dispatch_rmsnorm dimensions".to_string());
+        }
+        let buf_x = self.create_storage_buffer(x.len() * 4)?;
+        let buf_w = self.create_storage_buffer(weight.len() * 4)?;
+        let buf_out = self.create_storage_buffer(x.len() * 4)?;
+        buf_x.upload_f32(x)?;
+        buf_w.upload_f32(weight)?;
+        let push = RmsNormPushConstants {
+            m: m as u32,
+            k: k as u32,
+            eps,
+        };
+        self.dispatch_3buf(
+            PipelineKind::RmsNorm,
+            &buf_x,
+            &buf_w,
+            &buf_out,
+            &push,
+            [m as u32, 1, 1],
+        )?;
+        buf_out.download_f32(m * k)
+    }
+
+    /// Execute tiled `f32` GEMM `C[M, N] = A[M, K] * B^T[N, K]` on the Vulkan compute queue.
+    pub fn dispatch_gemm_f32(
+        &mut self,
+        a: &[f32],
+        b: &[f32],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Vec<f32>, String> {
+        if m == 0 || n == 0 || k == 0 || a.len() != m * k || b.len() != n * k {
+            return Err("Invalid dispatch_gemm_f32 dimensions".to_string());
+        }
+        let buf_a = self.create_storage_buffer(a.len() * 4)?;
+        let buf_b = self.create_storage_buffer(b.len() * 4)?;
+        let buf_c = self.create_storage_buffer(m * n * 4)?;
+        buf_a.upload_f32(a)?;
+        buf_b.upload_f32(b)?;
+        let push = GemmPushConstants {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+        };
+        self.dispatch_3buf(
+            PipelineKind::GemmF32,
+            &buf_a,
+            &buf_b,
+            &buf_c,
+            &push,
+            [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
+        )?;
+        buf_c.download_f32(m * n)
+    }
+
+    /// Execute GGUF `Q8_0` quantized GEMM `C[M, N] = A[M, K] * dequant_Q8_0(B)[N, K]` on Vulkan.
+    pub fn dispatch_gemm_q8_0(
+        &mut self,
+        a: &[f32],
+        b_q8: &[u8],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Vec<f32>, String> {
+        if m == 0 || n == 0 || k == 0 || !k.is_multiple_of(32) || a.len() != m * k {
+            return Err("Invalid dispatch_gemm_q8_0 dimensions".to_string());
+        }
+        let expected_bytes = n * (k / 32) * 34;
+        if b_q8.len() != expected_bytes {
+            return Err(format!(
+                "Q8_0 weight buffer length {} != expected {expected_bytes}",
+                b_q8.len()
+            ));
+        }
+        let buf_a = self.create_storage_buffer(a.len() * 4)?;
+        let buf_b = self.create_storage_buffer(b_q8.len())?;
+        let buf_c = self.create_storage_buffer(m * n * 4)?;
+        buf_a.upload_f32(a)?;
+        buf_b.upload_bytes(b_q8)?;
+        let push = GemmPushConstants {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+        };
+        self.dispatch_3buf(
+            PipelineKind::GemmQ8_0,
+            &buf_a,
+            &buf_b,
+            &buf_c,
+            &push,
+            [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
+        )?;
+        buf_c.download_f32(m * n)
+    }
+
+    fn dispatch_resident_gemm(
+        &mut self,
+        kind: PipelineKind,
+        a: &[f32],
+        buf_b: &GpuBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Vec<f32>, String> {
+        let mut out = vec![0.0f32; m * n];
+        self.dispatch_resident_gemm_into(kind, a, buf_b.buffer, m, n, k, &mut out)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_resident_gemm_into(
+        &mut self,
+        kind: PipelineKind,
+        a: &[f32],
+        buf_b_handle: VkBuffer,
+        m: usize,
+        n: usize,
+        k: usize,
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let a_bytes = std::mem::size_of_val(a);
+        let c_bytes = m * n * std::mem::size_of::<f32>();
+
+        if self
+            .scratch_a
+            .as_ref()
+            .is_none_or(|b| b.byte_len < a_bytes + 4)
+        {
+            self.scratch_a = Some(self.create_storage_buffer(a_bytes)?);
+        }
+        if self
+            .scratch_c
+            .as_ref()
+            .is_none_or(|b| b.byte_len < c_bytes + 4)
+        {
+            self.scratch_c = Some(self.create_storage_buffer(c_bytes)?);
+        }
+
+        let buf_a_handle = {
+            let buf_a = self.scratch_a.as_ref().unwrap();
+            buf_a.upload_f32(a)?;
+            buf_a.buffer
+        };
+        let buf_c_handle = self.scratch_c.as_ref().unwrap().buffer;
+
+        let push = GemmPushConstants {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+        };
+        self.dispatch_3buf_handles(
+            kind,
+            buf_a_handle,
+            buf_b_handle,
+            buf_c_handle,
+            &push,
+            [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
+        )?;
+        self.scratch_c
+            .as_ref()
+            .unwrap()
+            .download_into(&mut out[..m * n])
+    }
+
+    fn dispatch_3buf_handles<P: Copy>(
+        &mut self,
+        kind: PipelineKind,
+        b0: VkBuffer,
+        b1: VkBuffer,
+        b2: VkBuffer,
+        push: &P,
+        groups: [u32; 3],
+    ) -> Result<(), String> {
+        let pipe = self.pipeline(kind);
+        let pipe_handle = pipe.pipeline;
+        let pipe_layout = pipe.pipeline_layout;
+        let set_layout = pipe.set_layout;
+
+        let alloc_info = VkDescriptorSetAllocateInfo {
+            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            p_next: std::ptr::null(),
+            descriptor_pool: self.descriptor_pool,
+            descriptor_set_count: 1,
+            p_set_layouts: &set_layout,
+        };
+        let mut set: VkDescriptorSet = VK_NULL_HANDLE;
+        let rc =
+            unsafe { (self.dev_fns.allocate_descriptor_sets)(self.device, &alloc_info, &mut set) };
+        if rc != VK_SUCCESS {
+            return Err(format!("vkAllocateDescriptorSets failed (rc={rc})"));
+        }
+
+        let buf_infos = [
+            VkDescriptorBufferInfo {
+                buffer: b0,
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: b1,
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: b2,
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+        ];
+        let writes: [VkWriteDescriptorSet; 3] = std::array::from_fn(|i| VkWriteDescriptorSet {
+            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: std::ptr::null(),
+            dst_set: set,
+            dst_binding: i as u32,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: std::ptr::null(),
+            p_buffer_info: &buf_infos[i],
+            p_texel_buffer_view: std::ptr::null(),
+        });
+        unsafe {
+            (self.dev_fns.update_descriptor_sets)(
+                self.device,
+                writes.len() as u32,
+                writes.as_ptr(),
+                0,
+                std::ptr::null(),
+            );
+        }
+
+        let begin_info = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: std::ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: std::ptr::null(),
+        };
+        let barrier = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: std::ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+        };
+
+        let dispatch_res = (|| -> Result<(), String> {
+            unsafe {
+                let rc = (self.dev_fns.reset_command_buffer)(self.command_buffer, 0);
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkResetCommandBuffer failed (rc={rc})"));
+                }
+                let rc = (self.dev_fns.begin_command_buffer)(self.command_buffer, &begin_info);
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkBeginCommandBuffer failed (rc={rc})"));
+                }
+                (self.dev_fns.cmd_bind_pipeline)(
+                    self.command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe_handle,
+                );
+                (self.dev_fns.cmd_bind_descriptor_sets)(
+                    self.command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe_layout,
+                    0,
+                    1,
+                    &set,
+                    0,
+                    std::ptr::null(),
+                );
+                (self.dev_fns.cmd_push_constants)(
+                    self.command_buffer,
+                    pipe_layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    std::mem::size_of::<P>() as u32,
+                    push as *const P as *const c_void,
+                );
+                (self.dev_fns.cmd_dispatch)(self.command_buffer, groups[0], groups[1], groups[2]);
+                (self.dev_fns.cmd_pipeline_barrier)(
+                    self.command_buffer,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_HOST_BIT,
+                    0,
+                    1,
+                    &barrier,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                );
+                let rc = (self.dev_fns.end_command_buffer)(self.command_buffer);
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkEndCommandBuffer failed (rc={rc})"));
+                }
+                let rc = (self.dev_fns.reset_fences)(self.device, 1, &self.fence);
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkResetFences failed (rc={rc})"));
+                }
+                let submit_info = VkSubmitInfo {
+                    s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                    p_next: std::ptr::null(),
+                    wait_semaphore_count: 0,
+                    p_wait_semaphores: std::ptr::null(),
+                    p_wait_dst_stage_mask: std::ptr::null(),
+                    command_buffer_count: 1,
+                    p_command_buffers: &self.command_buffer,
+                    signal_semaphore_count: 0,
+                    p_signal_semaphores: std::ptr::null(),
+                };
+                let rc = (self.dev_fns.queue_submit)(self.queue, 1, &submit_info, self.fence);
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkQueueSubmit failed (rc={rc})"));
+                }
+                let rc = (self.dev_fns.wait_for_fences)(self.device, 1, &self.fence, 1, u64::MAX);
+                if rc != VK_SUCCESS {
+                    return Err(format!("vkWaitForFences failed (rc={rc})"));
+                }
+            }
+            Ok(())
+        })();
+
+        unsafe {
+            (self.dev_fns.free_descriptor_sets)(self.device, self.descriptor_pool, 1, &set);
+        }
+        dispatch_res
+    }
+}
+
+fn weight_signature(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
+    let mix = |acc: &mut u64, slice: &[u8]| {
+        for &b in slice {
+            *acc ^= b as u64;
+            *acc = acc.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let head = &bytes[..bytes.len().min(32)];
+    mix(&mut h, head);
+    if bytes.len() > 64 {
+        let mid = bytes.len() / 2;
+        mix(&mut h, &bytes[mid - 16..mid + 16]);
+        mix(&mut h, &bytes[bytes.len() - 32..]);
+    }
+    h
+}
+
+/// Transformer `PrefillGemmBackend` adapter backed by `VulkanContext` + persistent GPU weight cache.
+pub struct VulkanPrefillBackend {
+    pub ctx: VulkanContext,
+    pub min_m: usize,
+    pub dispatches: usize,
+}
+
+impl VulkanPrefillBackend {
+    pub fn new(min_m: usize) -> Result<Self, String> {
+        Ok(Self {
+            ctx: VulkanContext::new()?,
+            min_m: min_m.max(2),
+            dispatches: 0,
+        })
+    }
+}
+
+impl PrefillGemmBackend for VulkanPrefillBackend {
+    fn try_gemm(
+        &mut self,
+        quant: QuantType,
+        weights_raw: &[u8],
+        rows: usize,
+        cols: usize,
+        act_f32_m: &[f32],
+        m_rows: usize,
+        out_m: &mut [f32],
+    ) -> Option<()> {
+        if m_rows < self.min_m || rows == 0 || cols == 0 {
+            return None;
+        }
+        let kind = match quant {
+            QuantType::Q8_0 if cols.is_multiple_of(32) => PipelineKind::GemmQ8_0,
+            QuantType::F32 => PipelineKind::GemmF32,
+            _ => return None,
+        };
+        let key = (
+            weights_raw.as_ptr() as usize,
+            weights_raw.len(),
+            weight_signature(weights_raw),
+        );
+        if !self.ctx.weight_cache.contains_key(&key) {
+            if self.ctx.weight_cache.len() >= 64 {
+                self.ctx.weight_cache.clear();
+            }
+            let buf = self.ctx.create_storage_buffer(weights_raw.len()).ok()?;
+            buf.upload_bytes(weights_raw).ok()?;
+            self.ctx.weight_cache.insert(key, buf);
+        }
+        let buf_b_handle = self.ctx.weight_cache.get(&key)?.buffer;
+        self.ctx
+            .dispatch_resident_gemm_into(
+                kind,
+                &act_f32_m[..m_rows * cols],
+                buf_b_handle,
+                m_rows,
+                rows,
+                cols,
+                out_m,
+            )
+            .ok()?;
+        self.dispatches += 1;
+        Some(())
+    }
+}
+
+fn create_compute_pipeline(
+    device: VkDevice,
+    dev_fns: &DeviceFns,
+    spv_bytes: &[u8],
+    num_storage_buffers: u32,
+    push_constant_size: u32,
+) -> Result<ComputePipeline, String> {
+    if !spv_bytes.len().is_multiple_of(4) || spv_bytes.is_empty() {
+        return Err("Invalid SPIR-V byte alignment".to_string());
+    }
+    let words: Vec<u32> = spv_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| u32::from_le_bytes(c))
+        .collect();
+
+    let sm_info = VkShaderModuleCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        code_size: spv_bytes.len(),
+        p_code: words.as_ptr(),
+    };
+    let mut shader_module: VkShaderModule = VK_NULL_HANDLE;
+    let rc = unsafe {
+        (dev_fns.create_shader_module)(device, &sm_info, std::ptr::null(), &mut shader_module)
+    };
+    if rc != VK_SUCCESS {
+        return Err(format!("vkCreateShaderModule failed (rc={rc})"));
+    }
+
+    let bindings: Vec<VkDescriptorSetLayoutBinding> = (0..num_storage_buffers)
+        .map(|i| VkDescriptorSetLayoutBinding {
+            binding: i,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            descriptor_count: 1,
+            stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+            p_immutable_samplers: std::ptr::null(),
+        })
+        .collect();
+    let dsl_info = VkDescriptorSetLayoutCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        binding_count: bindings.len() as u32,
+        p_bindings: bindings.as_ptr(),
+    };
+    let mut set_layout: VkDescriptorSetLayout = VK_NULL_HANDLE;
+    let rc = unsafe {
+        (dev_fns.create_descriptor_set_layout)(device, &dsl_info, std::ptr::null(), &mut set_layout)
+    };
+    if rc != VK_SUCCESS {
+        unsafe { (dev_fns.destroy_shader_module)(device, shader_module, std::ptr::null()) };
+        return Err(format!("vkCreateDescriptorSetLayout failed (rc={rc})"));
+    }
+
+    let push_range = VkPushConstantRange {
+        stage_flags: VK_SHADER_STAGE_COMPUTE_BIT,
+        offset: 0,
+        size: push_constant_size,
+    };
+    let pl_info = VkPipelineLayoutCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        set_layout_count: 1,
+        p_set_layouts: &set_layout,
+        push_constant_range_count: u32::from(push_constant_size > 0),
+        p_push_constant_ranges: if push_constant_size > 0 {
+            &push_range
+        } else {
+            std::ptr::null()
+        },
+    };
+    let mut pipeline_layout: VkPipelineLayout = VK_NULL_HANDLE;
+    let rc = unsafe {
+        (dev_fns.create_pipeline_layout)(device, &pl_info, std::ptr::null(), &mut pipeline_layout)
+    };
+    if rc != VK_SUCCESS {
+        unsafe {
+            (dev_fns.destroy_descriptor_set_layout)(device, set_layout, std::ptr::null());
+            (dev_fns.destroy_shader_module)(device, shader_module, std::ptr::null());
+        }
+        return Err(format!("vkCreatePipelineLayout failed (rc={rc})"));
+    }
+
+    let entry_main = b"main\0";
+    let stage = VkPipelineShaderStageCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage: VK_SHADER_STAGE_COMPUTE_BIT,
+        module: shader_module,
+        p_name: entry_main.as_ptr() as *const c_char,
+        p_specialization_info: std::ptr::null(),
+    };
+    let cp_info = VkComputePipelineCreateInfo {
+        s_type: VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        p_next: std::ptr::null(),
+        flags: 0,
+        stage,
+        layout: pipeline_layout,
+        base_pipeline_handle: VK_NULL_HANDLE,
+        base_pipeline_index: -1,
+    };
+    let mut pipeline: VkPipeline = VK_NULL_HANDLE;
+    let rc = unsafe {
+        (dev_fns.create_compute_pipelines)(
+            device,
+            VK_NULL_HANDLE,
+            1,
+            &cp_info,
+            std::ptr::null(),
+            &mut pipeline,
+        )
+    };
+    if rc != VK_SUCCESS {
+        unsafe {
+            (dev_fns.destroy_pipeline_layout)(device, pipeline_layout, std::ptr::null());
+            (dev_fns.destroy_descriptor_set_layout)(device, set_layout, std::ptr::null());
+            (dev_fns.destroy_shader_module)(device, shader_module, std::ptr::null());
+        }
+        return Err(format!("vkCreateComputePipelines failed (rc={rc})"));
+    }
+
+    Ok(ComputePipeline {
+        shader_module,
+        set_layout,
+        pipeline_layout,
+        pipeline,
+    })
+}
+
+/// Numerical parity verification record comparing Vulkan compute output against CPU reference.
+#[derive(Debug, Clone, Serialize)]
+pub struct VulkanParityCheck {
+    pub kernel: String,
+    pub cosine_similarity: f64,
+    pub max_abs_err: f32,
+    pub passed: bool,
+}
+
+/// Measured CPU-vs-Vulkan execution row for a concrete `(M, N, K)` GEMM batch size.
+#[derive(Debug, Clone, Serialize)]
+pub struct VulkanSweepRow {
+    pub m: usize,
+    pub n: usize,
+    pub k: usize,
+    pub cpu_q8_ms: f64,
+    pub vulkan_q8_ms: f64,
+    pub vulkan_f32_ms: f64,
+    pub vulkan_gflops_q8: f64,
+    pub vulkan_faster_than_cpu: bool,
+}
+
+/// Complete Phase 7 Vulkan hardware verification and CPU/GPU crossover calibration report.
+#[derive(Debug, Clone, Serialize)]
+pub struct VulkanBenchReport {
+    pub available: bool,
+    pub unavailable_reason: Option<String>,
+    pub device_name: Option<String>,
+    pub device_type: Option<String>,
+    pub api_version: Option<String>,
+    pub parity_checks: Vec<VulkanParityCheck>,
+    pub crossover_m: Option<usize>,
+    pub sweep: Vec<VulkanSweepRow>,
+    pub recommendation: String,
+}
+
+fn deterministic_vec(len: usize, seed: usize) -> Vec<f32> {
+    (0..len)
+        .map(|i| (((i * 17 + seed * 31) % 257) as f32 - 128.0) / 128.0)
+        .collect()
+}
+
+fn verify_vulkan_parity(ctx: &mut VulkanContext) -> Result<Vec<VulkanParityCheck>, String> {
+    let mut checks = Vec::new();
+    let m = 4usize;
+    let n = 64usize;
+    let k = 128usize;
+
+    // 1. RMSNorm parity
+    let x = deterministic_vec(m * k, 1);
+    let w = deterministic_vec(k, 2)
+        .into_iter()
+        .map(|v| v + 1.0)
+        .collect::<Vec<_>>();
+    let mut cpu_rms = vec![0.0f32; m * k];
+    for row in 0..m {
+        rmsnorm_into(
+            &x[row * k..(row + 1) * k],
+            &w,
+            1e-5,
+            &mut cpu_rms[row * k..(row + 1) * k],
+        )
+        .map_err(|e| format!("CPU rmsnorm failed: {e:?}"))?;
+    }
+    let vk_rms = ctx.dispatch_rmsnorm(&x, &w, m, k, 1e-5)?;
+    let stats_rms = compute_parity_stats(&cpu_rms, &vk_rms);
+    checks.push(VulkanParityCheck {
+        kernel: "rmsnorm".to_string(),
+        cosine_similarity: stats_rms.cosine_similarity,
+        max_abs_err: stats_rms.max_abs_err,
+        passed: stats_rms.cosine_similarity >= 0.99999 && stats_rms.max_abs_err <= 1e-4,
+    });
+
+    // 2. GEMM f32 parity
+    let b_f32 = deterministic_vec(n * k, 3);
+    let mut cpu_gemm = vec![0.0f32; m * n];
+    for row in 0..m {
+        for col in 0..n {
+            cpu_gemm[row * n + col] =
+                f32_dot_row(&b_f32[col * k..(col + 1) * k], &x[row * k..(row + 1) * k]);
+        }
+    }
+    let vk_gemm = ctx.dispatch_gemm_f32(&x, &b_f32, m, n, k)?;
+    let stats_f32 = compute_parity_stats(&cpu_gemm, &vk_gemm);
+    checks.push(VulkanParityCheck {
+        kernel: "gemm_f32".to_string(),
+        cosine_similarity: stats_f32.cosine_similarity,
+        max_abs_err: stats_f32.max_abs_err,
+        passed: stats_f32.cosine_similarity >= 0.99999 && stats_f32.max_abs_err <= 1e-3,
+    });
+
+    // 3. GEMM Q8_0 parity
+    let mut b_q8 = Vec::with_capacity(n * (k / 32) * 34);
+    for col in 0..n {
+        b_q8.extend_from_slice(&quantize_row_to_gguf_q8_0(&b_f32[col * k..(col + 1) * k]));
+    }
+    let mut cpu_q8 = vec![0.0f32; m * n];
+    quantized_gemm(QuantType::Q8_0, &b_q8, n, k, &x, m, &mut cpu_q8, None, None)
+        .map_err(|e| format!("CPU Q8_0 parity ref failed: {e:?}"))?;
+    let vk_q8 = ctx.dispatch_gemm_q8_0(&x, &b_q8, m, n, k)?;
+    let stats_q8 = compute_parity_stats(&cpu_q8, &vk_q8);
+    checks.push(VulkanParityCheck {
+        kernel: "gemm_q8_0".to_string(),
+        cosine_similarity: stats_q8.cosine_similarity,
+        max_abs_err: stats_q8.max_abs_err,
+        passed: stats_q8.cosine_similarity >= 0.9999 && stats_q8.max_abs_err <= 0.05,
+    });
+
+    Ok(checks)
+}
+
+/// Run live Vulkan parity checks and sweep `M = 1, 8, 16, 32, 64` against CPU `ClusterPool`
+/// prefill to calibrate whether Vulkan GPU offload beats CPU DotProd/NEON on this hardware.
+pub fn run_vulkan_benchmarks_and_calibrate() -> VulkanBenchReport {
+    let mut ctx = match VulkanContext::new() {
+        Ok(c) => c,
+        Err(reason) => {
+            return VulkanBenchReport {
+                available: false,
+                unavailable_reason: Some(reason),
+                device_name: None,
+                device_type: None,
+                api_version: None,
+                parity_checks: Vec::new(),
+                crossover_m: None,
+                sweep: Vec::new(),
+                recommendation: "Vulkan unavailable; keep CPU asymmetric big+LITTLE prefill."
+                    .to_string(),
+            };
+        }
+    };
+
+    let parity_checks = match verify_vulkan_parity(&mut ctx) {
+        Ok(p) => p,
+        Err(err) => {
+            return VulkanBenchReport {
+                available: false,
+                unavailable_reason: Some(format!("Vulkan parity check failed: {err}")),
+                device_name: Some(ctx.device_name.clone()),
+                device_type: Some(ctx.device_type.clone()),
+                api_version: Some(ctx.api_version.clone()),
+                parity_checks: Vec::new(),
+                crossover_m: None,
+                sweep: Vec::new(),
+                recommendation: "Vulkan compute validation failed; fall back to CPU.".to_string(),
+            };
+        }
+    };
+
+    let hw = HardwareProfile::collect();
+    let plan = ClusterExecutionPlan::from_hardware(&hw);
+    let prefill_cores: Vec<usize> = plan
+        .prefill_shares
+        .iter()
+        .filter(|s| s.weight_permille > 0)
+        .map(|s| s.core_id)
+        .collect();
+    let prefill_weights: Vec<u32> = plan
+        .prefill_shares
+        .iter()
+        .filter(|s| s.weight_permille > 0)
+        .map(|s| s.weight_permille)
+        .collect();
+    let pool = (!prefill_cores.is_empty()).then(|| ClusterPool::new(&prefill_cores));
+
+    let n = 1024usize;
+    let k = 1024usize;
+    let b_f32 = deterministic_vec(n * k, 11);
+    let mut b_q8 = Vec::with_capacity(n * (k / 32) * 34);
+    for col in 0..n {
+        b_q8.extend_from_slice(&quantize_row_to_gguf_q8_0(&b_f32[col * k..(col + 1) * k]));
+    }
+
+    let resident_setup = (|| -> Result<Vec<VulkanSweepRow>, String> {
+        let buf_b_q8 = ctx.create_storage_buffer(b_q8.len())?;
+        buf_b_q8.upload_bytes(&b_q8)?;
+        let buf_b_f32 = ctx.create_storage_buffer(b_f32.len() * 4)?;
+        buf_b_f32.upload_f32(&b_f32)?;
+
+        let mut rows = Vec::new();
+        for m in [1usize, 8, 16, 32, 64, 128, 256] {
+            let a = deterministic_vec(m * k, 20 + m);
+            let mut cpu_out = vec![0.0f32; m * n];
+            let iters = if m <= 8 { 3 } else { 2 };
+
+            // Warmup CPU
+            let _ = quantized_gemm(
+                QuantType::Q8_0,
+                &b_q8,
+                n,
+                k,
+                &a,
+                m,
+                &mut cpu_out,
+                pool.as_ref(),
+                Some(prefill_weights.as_slice()),
+            );
+            let t_cpu = Instant::now();
+            for _ in 0..iters {
+                let _ = quantized_gemm(
+                    QuantType::Q8_0,
+                    &b_q8,
+                    n,
+                    k,
+                    &a,
+                    m,
+                    &mut cpu_out,
+                    pool.as_ref(),
+                    Some(prefill_weights.as_slice()),
+                );
+            }
+            let cpu_q8_ms = t_cpu.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            // Warmup Vulkan Q8_0 & f32 (with weights resident on GPU, measuring activation I/O + dispatch)
+            let _ = ctx.dispatch_resident_gemm(PipelineKind::GemmQ8_0, &a, &buf_b_q8, m, n, k)?;
+            let t_vk_q8 = Instant::now();
+            for _ in 0..iters {
+                let _ =
+                    ctx.dispatch_resident_gemm(PipelineKind::GemmQ8_0, &a, &buf_b_q8, m, n, k)?;
+            }
+            let vulkan_q8_ms = t_vk_q8.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            let _ = ctx.dispatch_resident_gemm(PipelineKind::GemmF32, &a, &buf_b_f32, m, n, k)?;
+            let t_vk_f32 = Instant::now();
+            for _ in 0..iters {
+                let _ =
+                    ctx.dispatch_resident_gemm(PipelineKind::GemmF32, &a, &buf_b_f32, m, n, k)?;
+            }
+            let vulkan_f32_ms = t_vk_f32.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+            let flops = 2.0 * m as f64 * n as f64 * k as f64;
+            let vulkan_gflops_q8 = if vulkan_q8_ms > 0.0 {
+                flops / (vulkan_q8_ms * 1e6)
+            } else {
+                0.0
+            };
+
+            rows.push(VulkanSweepRow {
+                m,
+                n,
+                k,
+                cpu_q8_ms,
+                vulkan_q8_ms,
+                vulkan_f32_ms,
+                vulkan_gflops_q8,
+                vulkan_faster_than_cpu: vulkan_q8_ms < cpu_q8_ms,
+            });
+        }
+        Ok(rows)
+    })();
+
+    let sweep = match resident_setup {
+        Ok(s) => s,
+        Err(err) => {
+            return VulkanBenchReport {
+                available: false,
+                unavailable_reason: Some(format!("Vulkan benchmark sweep failed: {err}")),
+                device_name: Some(ctx.device_name.clone()),
+                device_type: Some(ctx.device_type.clone()),
+                api_version: Some(ctx.api_version.clone()),
+                parity_checks,
+                crossover_m: None,
+                sweep: Vec::new(),
+                recommendation: "Vulkan sweep failed; fall back to CPU.".to_string(),
+            };
+        }
+    };
+
+    let crossover_m = sweep.iter().find(|r| r.vulkan_faster_than_cpu).map(|r| r.m);
+    let recommendation = match crossover_m {
+        Some(1) => format!(
+            "Offload both decode (M=1) and prefill GEMM to Vulkan ({}); parity verified.",
+            ctx.device_name
+        ),
+        Some(m) => format!(
+            "Offload prefill GEMM to Vulkan ({}) for prompt batch M >= {m}; keep M < {m} decode on CPU.",
+            ctx.device_name
+        ),
+        None => format!(
+            "CPU prefill outpaced Vulkan ({}) across M<=256 for 1024x1024 Q8_0; keep decode & short prefill on CPU.",
+            ctx.device_name
+        ),
+    };
+
+    VulkanBenchReport {
+        available: true,
+        unavailable_reason: None,
+        device_name: Some(ctx.device_name.clone()),
+        device_type: Some(ctx.device_type.clone()),
+        api_version: Some(ctx.api_version.clone()),
+        parity_checks,
+        crossover_m,
+        sweep,
+        recommendation,
+    }
+}
+
+/// Format human-readable Phase 7 Vulkan report for CLI & Android UI.
+pub fn format_vulkan_report(r: &VulkanBenchReport) -> String {
+    let mut out = String::from("=== PocketNPU Phase 7 Vulkan Compute ===\n");
+    if !r.available {
+        out.push_str(&format!(
+            "Status         : Unavailable ({})\n",
+            r.unavailable_reason.as_deref().unwrap_or("unknown")
+        ));
+        out.push_str(&format!("Recommendation : {}\n", r.recommendation));
+        return out;
+    }
+    out.push_str(&format!(
+        "Device         : {} [{}] (Vulkan {})\n",
+        r.device_name.as_deref().unwrap_or("unknown"),
+        r.device_type.as_deref().unwrap_or("unknown"),
+        r.api_version.as_deref().unwrap_or("1.1")
+    ));
+    out.push_str("Parity Checks  :\n");
+    for p in &r.parity_checks {
+        out.push_str(&format!(
+            "  - {:10} cos={:.6}, max_err={:.2e} -> {}\n",
+            p.kernel,
+            p.cosine_similarity,
+            p.max_abs_err,
+            if p.passed { "PASS" } else { "FAIL" }
+        ));
+    }
+    out.push_str("CPU vs Vulkan Sweep (N=1024, K=1024, Q8_0 weights resident on GPU):\n");
+    for row in &r.sweep {
+        out.push_str(&format!(
+            "  M={:<2} | CPU_Q8={:6.2} ms | VK_Q8={:6.2} ms ({:6.1} GFLOP/s) | VK_F32={:6.2} ms | winner={}\n",
+            row.m,
+            row.cpu_q8_ms,
+            row.vulkan_q8_ms,
+            row.vulkan_gflops_q8,
+            row.vulkan_f32_ms,
+            if row.vulkan_faster_than_cpu {
+                "VULKAN"
+            } else {
+                "CPU"
+            }
+        ));
+    }
+    out.push_str(&format!(
+        "Crossover M    : {}\n",
+        r.crossover_m
+            .map(|m| m.to_string())
+            .unwrap_or_else(|| "none (CPU faster up to M=256)".to_string())
+    ));
+    out.push_str(&format!("Recommendation : {}\n", r.recommendation));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spirv_shaders_embed_and_align() {
+        for (name, bytes) in [
+            ("gemm_f32", SPIRV_GEMM_F32),
+            ("gemm_q8_0", SPIRV_GEMM_Q8_0),
+            ("rmsnorm", SPIRV_RMSNORM),
+        ] {
+            assert!(!bytes.is_empty(), "{name} SPIR-V empty");
+            assert_eq!(bytes.len() % 4, 0, "{name} SPIR-V length not multiple of 4");
+            let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            assert_eq!(magic, 0x0723_0203, "{name} invalid SPIR-V magic");
+        }
+    }
+
+    #[test]
+    fn vulkan_live_parity_and_crossover_calibration() {
+        let report = run_vulkan_benchmarks_and_calibrate();
+        eprintln!("{}", format_vulkan_report(&report));
+        if report.available {
+            assert_eq!(report.parity_checks.len(), 3);
+            for check in &report.parity_checks {
+                assert!(
+                    check.passed,
+                    "Vulkan kernel {} failed parity: cos={}, max_err={}",
+                    check.kernel, check.cosine_similarity, check.max_abs_err
+                );
+            }
+            assert_eq!(report.sweep.len(), 7);
+        }
+    }
+
+    #[test]
+    fn vulkan_prefill_backend_executes_q8_0_and_f32_with_cpu_parity() {
+        let Ok(mut backend) = VulkanPrefillBackend::new(8) else {
+            return;
+        };
+        let m = 8usize;
+        let n = 64usize;
+        let k = 128usize;
+        let act = deterministic_vec(m * k, 7);
+        let b_f32 = deterministic_vec(n * k, 9);
+        let mut b_q8 = Vec::with_capacity(n * (k / 32) * 34);
+        for col in 0..n {
+            b_q8.extend_from_slice(&quantize_row_to_gguf_q8_0(&b_f32[col * k..(col + 1) * k]));
+        }
+
+        let mut cpu_out = vec![0.0f32; m * n];
+        let mut gpu_out = vec![0.0f32; m * n];
+        quantized_gemm(
+            QuantType::Q8_0,
+            &b_q8,
+            n,
+            k,
+            &act,
+            m,
+            &mut cpu_out,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(backend
+            .try_gemm(QuantType::Q8_0, &b_q8, n, k, &act, m, &mut gpu_out)
+            .is_some());
+        assert_eq!(backend.dispatches, 1);
+        let stats = compute_parity_stats(&cpu_out, &gpu_out);
+        assert!(
+            stats.cosine_similarity >= 0.9999,
+            "VulkanPrefillBackend Q8_0 parity failed: {stats:?}"
+        );
+        // M=1 must cleanly decline offload and stay on CPU.
+        assert!(backend
+            .try_gemm(
+                QuantType::Q8_0,
+                &b_q8,
+                n,
+                k,
+                &act[..k],
+                1,
+                &mut gpu_out[..n]
+            )
+            .is_none());
+    }
+}

@@ -1,0 +1,2492 @@
+//! Unified Llama and Qwen2/2.5 Transformer forward pass (`M=1` decode & `M>=1` prefill).
+//!
+//! Zero-copy weight views bind directly to `MappedGgufFile` (and optional `.pnpu-pack`
+//! SIMD-repacked weights) while fixed `TransformerScratch` buffers eliminate per-token heap churn.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+
+use crate::gguf::{GgufError, RopeStyle, TransformerConfig};
+use crate::kernels::{
+    compute_parity_stats, dequantize_row_to_f32, quantize_row_to_gguf_q4_k,
+    quantize_row_to_gguf_q5_k, quantize_row_to_gguf_q6_k, quantize_row_to_gguf_q8_0,
+    quantized_gemm_batch_shared, ActivationScratch, FusedProjection, KernelError,
+};
+use crate::kv_cache::{tiled_gqa_attention, KvCache, KvCacheError};
+use crate::loader::{LoaderError, MappedGgufFile, MemoryGatePolicy};
+use crate::memory::KvCacheDtype;
+use crate::ops::{
+    add_assign, decode_vec_to_f32, embed_lookup_row, rmsnorm_into, rmsnorm_scalar,
+    rope_apply_batch, silu_mul_inplace, softmax_inplace,
+};
+use crate::pack::{build_pnpu_pack_sidecar, MappedPnpuPack, PackError};
+use crate::pool::ClusterPool;
+use crate::quant::QuantType;
+use pocketnpu_hw::cpu::ArmIsaFeatures;
+use pocketnpu_hw::memory::MemoryProfile;
+
+const DEFAULT_GGUF_ALIGNMENT: usize = 32;
+
+/// Optional hardware-accelerated GEMM backend (e.g. Vulkan compute) for `M > 1` prefill.
+pub trait PrefillGemmBackend {
+    /// Attempt to compute `out_m[M, N] = act_f32_m[M, K] * W^T[N, K]`.
+    /// Returning `None` falls back cleanly to CPU `ClusterPool` execution.
+    #[allow(clippy::too_many_arguments)]
+    fn try_gemm(
+        &mut self,
+        quant: QuantType,
+        weights_raw: &[u8],
+        rows: usize,
+        cols: usize,
+        act_f32_m: &[f32],
+        m_rows: usize,
+        out_m: &mut [f32],
+    ) -> Option<()>;
+}
+
+/// Errors raised while binding GGUF tensors or running Transformer forward passes.
+#[derive(Debug)]
+pub enum TransformerError {
+    Gguf(GgufError),
+    Loader(LoaderError),
+    Kernel(KernelError),
+    KvCache(KvCacheError),
+    Pack(PackError),
+    MissingTensor(String),
+    ShapeMismatch {
+        tensor: String,
+        expected: String,
+        actual: String,
+    },
+}
+
+impl From<GgufError> for TransformerError {
+    fn from(e: GgufError) -> Self {
+        Self::Gguf(e)
+    }
+}
+
+impl From<LoaderError> for TransformerError {
+    fn from(e: LoaderError) -> Self {
+        Self::Loader(e)
+    }
+}
+
+impl From<KernelError> for TransformerError {
+    fn from(e: KernelError) -> Self {
+        Self::Kernel(e)
+    }
+}
+
+impl From<KvCacheError> for TransformerError {
+    fn from(e: KvCacheError) -> Self {
+        Self::KvCache(e)
+    }
+}
+
+impl From<PackError> for TransformerError {
+    fn from(e: PackError) -> Self {
+        Self::Pack(e)
+    }
+}
+
+impl std::fmt::Display for TransformerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Gguf(e) => write!(f, "GGUF metadata error: {e}"),
+            Self::Loader(e) => write!(f, "loader error: {e}"),
+            Self::Kernel(e) => write!(f, "kernel error: {e}"),
+            Self::KvCache(e) => write!(f, "KV cache error: {e}"),
+            Self::Pack(e) => write!(f, "pack error: {e}"),
+            Self::MissingTensor(name) => write!(f, "missing required GGUF tensor '{name}'"),
+            Self::ShapeMismatch {
+                tensor,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "tensor '{tensor}' shape mismatch: expected {expected}, got {actual}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TransformerError {}
+
+struct PackedWeightView<'a> {
+    row_stride: usize,
+    payload: &'a [u8],
+}
+
+struct LinearWeight<'a> {
+    quant: QuantType,
+    raw_bytes: &'a [u8],
+    rows: usize,
+    cols: usize,
+    packed: Option<PackedWeightView<'a>>,
+}
+
+impl<'a> LinearWeight<'a> {
+    fn bind(
+        gguf: &'a MappedGgufFile,
+        pack: Option<&'a MappedPnpuPack>,
+        name: &str,
+        expected_rows: usize,
+        expected_cols: usize,
+    ) -> Result<Self, TransformerError> {
+        let desc = gguf
+            .meta()
+            .tensor(name)
+            .ok_or_else(|| TransformerError::MissingTensor(name.to_string()))?;
+        let view = gguf.weight_view(name)?;
+        if desc.dims.len() != 2
+            || desc.dims[0] as usize != expected_cols
+            || desc.dims[1] as usize != expected_rows
+        {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: name.to_string(),
+                expected: format!("[cols={expected_cols}, rows={expected_rows}]"),
+                actual: format!("{:?}", desc.dims),
+            });
+        }
+        let packed = if let Some(p) = pack {
+            if let Ok((pdesc, payload)) = p.tensor_bytes(name) {
+                if pdesc.rows == expected_rows
+                    && pdesc.cols == expected_cols
+                    && pdesc.quant_type == view.quant_type
+                {
+                    Some(PackedWeightView {
+                        row_stride: pdesc.row_stride,
+                        payload,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(Self {
+            quant: view.quant_type,
+            raw_bytes: view.bytes,
+            rows: expected_rows,
+            cols: expected_cols,
+            packed,
+        })
+    }
+
+    fn as_fused<'s>(&'s self, out_m: &'s mut [f32]) -> FusedProjection<'s> {
+        FusedProjection {
+            quant: self.quant,
+            weights_raw: self.raw_bytes,
+            packed_payload: self.packed.as_ref().map(|p| p.payload),
+            packed_stride: self.packed.as_ref().map_or(0, |p| p.row_stride),
+            rows: self.rows,
+            out_m,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        act_m: &[f32],
+        m_rows: usize,
+        out_m: &mut [f32],
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        backend: Option<&mut B>,
+    ) -> Result<(), TransformerError> {
+        let mut scratch = ActivationScratch::default();
+        self.forward_with_scratch(
+            act_m,
+            m_rows,
+            out_m,
+            &mut scratch,
+            pool,
+            core_weights,
+            backend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_with_scratch<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        act_m: &[f32],
+        m_rows: usize,
+        out_m: &mut [f32],
+        act_scratch: &mut ActivationScratch,
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        backend: Option<&mut B>,
+    ) -> Result<(), TransformerError> {
+        if m_rows > 1 {
+            if let Some(gpu) = backend {
+                if gpu
+                    .try_gemm(
+                        self.quant,
+                        self.raw_bytes,
+                        self.rows,
+                        self.cols,
+                        act_m,
+                        m_rows,
+                        out_m,
+                    )
+                    .is_some()
+                {
+                    return Ok(());
+                }
+            }
+        }
+        let mut fused = [self.as_fused(out_m)];
+        quantized_gemm_batch_shared(
+            act_m,
+            self.cols,
+            m_rows,
+            &mut fused,
+            act_scratch,
+            pool,
+            core_weights,
+        )?;
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_pair_or_triple<B: PrefillGemmBackend + ?Sized>(
+    weights: &[&LinearWeight<'_>],
+    outs: &mut [&mut [f32]],
+    act_m: &[f32],
+    cols: usize,
+    m_rows: usize,
+    act_scratch: &mut ActivationScratch,
+    pool: Option<&ClusterPool>,
+    core_weights: Option<&[u32]>,
+    backend: Option<&mut B>,
+) -> Result<(), TransformerError> {
+    if m_rows > 1 {
+        if let Some(gpu) = backend {
+            for (w, out) in weights.iter().zip(outs.iter_mut()) {
+                if gpu
+                    .try_gemm(w.quant, w.raw_bytes, w.rows, w.cols, act_m, m_rows, out)
+                    .is_none()
+                {
+                    // Fall back cleanly on CPU for any skipped projection.
+                    let mut single = [w.as_fused(out)];
+                    quantized_gemm_batch_shared(
+                        act_m,
+                        cols,
+                        m_rows,
+                        &mut single,
+                        act_scratch,
+                        pool,
+                        core_weights,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+    }
+    match (weights, outs) {
+        ([w0], [o0]) => {
+            let mut fused = [w0.as_fused(o0)];
+            quantized_gemm_batch_shared(
+                act_m,
+                cols,
+                m_rows,
+                &mut fused,
+                act_scratch,
+                pool,
+                core_weights,
+            )?;
+        }
+        ([w0, w1], [o0, o1]) => {
+            let mut fused = [w0.as_fused(o0), w1.as_fused(o1)];
+            quantized_gemm_batch_shared(
+                act_m,
+                cols,
+                m_rows,
+                &mut fused,
+                act_scratch,
+                pool,
+                core_weights,
+            )?;
+        }
+        ([w0, w1, w2], [o0, o1, o2]) => {
+            let mut fused = [w0.as_fused(o0), w1.as_fused(o1), w2.as_fused(o2)];
+            quantized_gemm_batch_shared(
+                act_m,
+                cols,
+                m_rows,
+                &mut fused,
+                act_scratch,
+                pool,
+                core_weights,
+            )?;
+        }
+        (w, o) => {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "fused_projection".to_string(),
+                expected: "1, 2, or 3 projections".to_string(),
+                actual: format!("{} weights / {} outs", w.len(), o.len()),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn load_1d_vec(
+    gguf: &MappedGgufFile,
+    name: &str,
+    expected_len: usize,
+) -> Result<Vec<f32>, TransformerError> {
+    let desc = gguf
+        .meta()
+        .tensor(name)
+        .ok_or_else(|| TransformerError::MissingTensor(name.to_string()))?;
+    if desc.numel as usize != expected_len {
+        return Err(TransformerError::ShapeMismatch {
+            tensor: name.to_string(),
+            expected: format!("[{expected_len}]"),
+            actual: format!("numel={} dims={:?}", desc.numel, desc.dims),
+        });
+    }
+    let view = gguf.weight_view(name)?;
+    let mut out = vec![0.0f32; expected_len];
+    decode_vec_to_f32(view.quant_type, view.bytes, expected_len, &mut out)?;
+    Ok(out)
+}
+
+fn load_optional_1d_vec(
+    gguf: &MappedGgufFile,
+    name: &str,
+    expected_len: usize,
+) -> Result<Option<Vec<f32>>, TransformerError> {
+    if gguf.meta().tensor(name).is_none() {
+        return Ok(None);
+    }
+    Ok(Some(load_1d_vec(gguf, name, expected_len)?))
+}
+
+struct LayerWeights<'a> {
+    qk_norm: Option<(Vec<f32>, Vec<f32>)>,
+    attn_norm: Vec<f32>,
+    wq: LinearWeight<'a>,
+    wk: LinearWeight<'a>,
+    wv: LinearWeight<'a>,
+    bq: Option<Vec<f32>>,
+    bk: Option<Vec<f32>>,
+    bv: Option<Vec<f32>>,
+    wo: LinearWeight<'a>,
+    ffn_norm: Vec<f32>,
+    w_gate: LinearWeight<'a>,
+    w_up: LinearWeight<'a>,
+    w_down: LinearWeight<'a>,
+}
+
+/// Reusable fixed-capacity activation scratch workspace shared across Transformer layers.
+pub struct TransformerScratch {
+    max_batch: usize,
+    q_dim: usize,
+    kv_dim: usize,
+    ffn_dim: usize,
+    x: Vec<f32>,
+    x_norm: Vec<f32>,
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj: Vec<f32>,
+    gate: Vec<f32>,
+    up: Vec<f32>,
+    act_scratch: ActivationScratch,
+}
+
+impl TransformerScratch {
+    /// Allocate activation scratch capable of processing up to `max_batch` tokens per chunk.
+    pub fn new(cfg: &TransformerConfig, max_batch: usize) -> Self {
+        let b = max_batch.max(1);
+        let q_dim = cfg.n_heads * cfg.head_dim;
+        let kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        let max_act_cols = cfg.embed_dim.max(q_dim).max(cfg.ffn_dim);
+        Self {
+            max_batch: b,
+            q_dim,
+            kv_dim,
+            ffn_dim: cfg.ffn_dim,
+            x: vec![0.0f32; b * cfg.embed_dim],
+            x_norm: vec![0.0f32; b * cfg.embed_dim],
+            q: vec![0.0f32; b * q_dim],
+            k: vec![0.0f32; b * kv_dim],
+            v: vec![0.0f32; b * kv_dim],
+            attn_out: vec![0.0f32; b * q_dim],
+            proj: vec![0.0f32; b * cfg.embed_dim],
+            gate: vec![0.0f32; b * cfg.ffn_dim],
+            up: vec![0.0f32; b * cfg.ffn_dim],
+            act_scratch: ActivationScratch::new(b, max_act_cols),
+        }
+    }
+
+    pub fn max_batch(&self) -> usize {
+        self.max_batch
+    }
+
+    pub fn allocated_bytes(&self) -> usize {
+        (self.x.len()
+            + self.x_norm.len()
+            + self.q.len()
+            + self.k.len()
+            + self.v.len()
+            + self.attn_out.len()
+            + self.proj.len()
+            + self.gate.len()
+            + self.up.len())
+            * std::mem::size_of::<f32>()
+    }
+}
+
+/// Zero-copy Transformer execution model over a `MappedGgufFile` and optional `.pnpu-pack`.
+pub struct TransformerModel<'a> {
+    config: TransformerConfig,
+    token_embd_quant: QuantType,
+    token_embd_bytes: &'a [u8],
+    layers: Vec<LayerWeights<'a>>,
+    output_norm: Vec<f32>,
+    lm_head: LinearWeight<'a>,
+    packed_tensors_bound: usize,
+}
+
+impl<'a> TransformerModel<'a> {
+    /// Validate hyperparameters, resolve all layer weights zero-copy, and bind optional `.pnpu-pack`.
+    pub fn bind(
+        gguf: &'a MappedGgufFile,
+        pack: Option<&'a MappedPnpuPack>,
+    ) -> Result<Self, TransformerError> {
+        let config = gguf.meta().transformer_config()?;
+        let active_pack = pack.filter(|p| p.gguf_fingerprint() == gguf.content_fingerprint());
+
+        let token_desc = gguf
+            .meta()
+            .tensor("token_embd.weight")
+            .ok_or_else(|| TransformerError::MissingTensor("token_embd.weight".to_string()))?;
+        if token_desc.dims.len() != 2
+            || token_desc.dims[0] as usize != config.embed_dim
+            || token_desc.dims[1] as usize != config.vocab_size
+        {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "token_embd.weight".to_string(),
+                expected: format!("[cols={}, rows={}]", config.embed_dim, config.vocab_size),
+                actual: format!("{:?}", token_desc.dims),
+            });
+        }
+        let token_view = gguf.weight_view("token_embd.weight")?;
+
+        let q_dim = config.n_heads * config.head_dim;
+        let kv_dim = config.n_kv_heads * config.head_dim;
+        let mut layers = Vec::with_capacity(config.n_layers);
+        let mut packed_count = 0usize;
+
+        for l in 0..config.n_layers {
+            let attn_norm =
+                load_1d_vec(gguf, &format!("blk.{l}.attn_norm.weight"), config.embed_dim)?;
+            let wq = LinearWeight::bind(
+                gguf,
+                active_pack,
+                &format!("blk.{l}.attn_q.weight"),
+                q_dim,
+                config.embed_dim,
+            )?;
+            let wk = LinearWeight::bind(
+                gguf,
+                active_pack,
+                &format!("blk.{l}.attn_k.weight"),
+                kv_dim,
+                config.embed_dim,
+            )?;
+            let wv = LinearWeight::bind(
+                gguf,
+                active_pack,
+                &format!("blk.{l}.attn_v.weight"),
+                kv_dim,
+                config.embed_dim,
+            )?;
+            let wo = LinearWeight::bind(
+                gguf,
+                active_pack,
+                &format!("blk.{l}.attn_output.weight"),
+                config.embed_dim,
+                q_dim,
+            )?;
+            let bq = load_optional_1d_vec(gguf, &format!("blk.{l}.attn_q.bias"), q_dim)?;
+            let bk = load_optional_1d_vec(gguf, &format!("blk.{l}.attn_k.bias"), kv_dim)?;
+            let bv = load_optional_1d_vec(gguf, &format!("blk.{l}.attn_v.bias"), kv_dim)?;
+            let ffn_norm =
+                load_1d_vec(gguf, &format!("blk.{l}.ffn_norm.weight"), config.embed_dim)?;
+            let w_gate = LinearWeight::bind(
+                gguf,
+                active_pack,
+                &format!("blk.{l}.ffn_gate.weight"),
+                config.ffn_dim,
+                config.embed_dim,
+            )?;
+            let w_up = LinearWeight::bind(
+                gguf,
+                active_pack,
+                &format!("blk.{l}.ffn_up.weight"),
+                config.ffn_dim,
+                config.embed_dim,
+            )?;
+            let w_down = LinearWeight::bind(
+                gguf,
+                active_pack,
+                &format!("blk.{l}.ffn_down.weight"),
+                config.embed_dim,
+                config.ffn_dim,
+            )?;
+
+            for w in [&wq, &wk, &wv, &wo, &w_gate, &w_up, &w_down] {
+                if w.packed.is_some() {
+                    packed_count += 1;
+                }
+            }
+
+            let qk_norm = if config.arch == "qwen3" {
+                Some((
+                    load_1d_vec(
+                        gguf,
+                        &format!("blk.{l}.attn_q_norm.weight"),
+                        config.head_dim,
+                    )?,
+                    load_1d_vec(
+                        gguf,
+                        &format!("blk.{l}.attn_k_norm.weight"),
+                        config.head_dim,
+                    )?,
+                ))
+            } else {
+                None
+            };
+            layers.push(LayerWeights {
+                qk_norm,
+                attn_norm,
+                wq,
+                wk,
+                wv,
+                bq,
+                bk,
+                bv,
+                wo,
+                ffn_norm,
+                w_gate,
+                w_up,
+                w_down,
+            });
+        }
+
+        let output_norm = load_1d_vec(gguf, "output_norm.weight", config.embed_dim)?;
+        let lm_name = if gguf.meta().tensor("output.weight").is_some() {
+            "output.weight"
+        } else {
+            "token_embd.weight"
+        };
+        let lm_head = LinearWeight::bind(
+            gguf,
+            active_pack,
+            lm_name,
+            config.vocab_size,
+            config.embed_dim,
+        )?;
+        if lm_head.packed.is_some() {
+            packed_count += 1;
+        }
+
+        Ok(Self {
+            config,
+            token_embd_quant: token_view.quant_type,
+            token_embd_bytes: token_view.bytes,
+            layers,
+            output_norm,
+            lm_head,
+            packed_tensors_bound: packed_count,
+        })
+    }
+
+    pub fn config(&self) -> &TransformerConfig {
+        &self.config
+    }
+
+    pub fn packed_tensors_bound(&self) -> usize {
+        self.packed_tensors_bound
+    }
+
+    pub fn has_qkv_biases(&self) -> bool {
+        self.layers
+            .first()
+            .is_some_and(|l| l.bq.is_some() || l.bk.is_some() || l.bv.is_some())
+    }
+
+    /// Look up one token's embedding into `out[0..embed_dim]`.
+    pub fn lookup_token(&self, token_id: usize, out: &mut [f32]) -> Result<(), TransformerError> {
+        embed_lookup_row(
+            self.token_embd_quant,
+            self.token_embd_bytes,
+            self.config.vocab_size,
+            self.config.embed_dim,
+            token_id,
+            out,
+        )?;
+        Ok(())
+    }
+
+    /// Execute one Transformer decoder block (`layer_idx`) in place on `hidden` `[m_rows, embed_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer(
+        &self,
+        layer_idx: usize,
+        hidden: &mut [f32],
+        m_rows: usize,
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+    ) -> Result<(), TransformerError> {
+        self.forward_layer_with_backend::<dyn PrefillGemmBackend>(
+            layer_idx,
+            hidden,
+            m_rows,
+            start_pos,
+            kv,
+            scratch,
+            pool,
+            core_weights,
+            None,
+        )
+    }
+
+    /// Execute one Transformer decoder block with an optional `PrefillGemmBackend` offload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_layer_with_backend<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        layer_idx: usize,
+        hidden: &mut [f32],
+        m_rows: usize,
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        mut backend: Option<&mut B>,
+    ) -> Result<(), TransformerError> {
+        let layer = &self.layers[layer_idx];
+        let d = self.config.embed_dim;
+        if m_rows == 0 || m_rows > scratch.max_batch {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "hidden".to_string(),
+                expected: format!("1 <= m_rows <= {}", scratch.max_batch),
+                actual: format!("m_rows={m_rows}"),
+            });
+        }
+        if hidden.len() != m_rows * d {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "hidden".to_string(),
+                expected: format!("len={}", m_rows * d),
+                actual: format!("len={}", hidden.len()),
+            });
+        }
+
+        let x_norm = &mut scratch.x_norm[..m_rows * d];
+        for m in 0..m_rows {
+            rmsnorm_into(
+                &hidden[m * d..(m + 1) * d],
+                &layer.attn_norm,
+                self.config.rms_norm_eps,
+                &mut x_norm[m * d..(m + 1) * d],
+            )?;
+        }
+
+        let q_len = m_rows * scratch.q_dim;
+        let kv_len = m_rows * scratch.kv_dim;
+        let q = &mut scratch.q[..q_len];
+        let k = &mut scratch.k[..kv_len];
+        let v = &mut scratch.v[..kv_len];
+
+        forward_pair_or_triple(
+            &[&layer.wq, &layer.wk, &layer.wv],
+            &mut [q, k, v],
+            x_norm,
+            d,
+            m_rows,
+            &mut scratch.act_scratch,
+            pool,
+            core_weights,
+            backend.as_deref_mut(),
+        )?;
+
+        if let Some(bq) = &layer.bq {
+            for m in 0..m_rows {
+                add_assign(&mut q[m * scratch.q_dim..(m + 1) * scratch.q_dim], bq)?;
+            }
+        }
+        if let Some(bk) = &layer.bk {
+            for m in 0..m_rows {
+                add_assign(&mut k[m * scratch.kv_dim..(m + 1) * scratch.kv_dim], bk)?;
+            }
+        }
+        if let Some(bv) = &layer.bv {
+            for m in 0..m_rows {
+                add_assign(&mut v[m * scratch.kv_dim..(m + 1) * scratch.kv_dim], bv)?;
+            }
+        }
+
+        if let Some((qw, kw)) = &layer.qk_norm {
+            for head in q.chunks_exact_mut(self.config.head_dim) {
+                crate::ops::rmsnorm_inplace(head, qw, self.config.rms_norm_eps)?;
+            }
+            for head in k.chunks_exact_mut(self.config.head_dim) {
+                crate::ops::rmsnorm_inplace(head, kw, self.config.rms_norm_eps)?;
+            }
+        }
+        rope_apply_batch(
+            q,
+            m_rows,
+            self.config.n_heads,
+            self.config.head_dim,
+            self.config.rope_dim,
+            start_pos,
+            self.config.rope_freq_base,
+            self.config.rope_style,
+        )?;
+        rope_apply_batch(
+            k,
+            m_rows,
+            self.config.n_kv_heads,
+            self.config.head_dim,
+            self.config.rope_dim,
+            start_pos,
+            self.config.rope_freq_base,
+            self.config.rope_style,
+        )?;
+
+        kv.append_kv(layer_idx, start_pos, m_rows, k, v)?;
+        let attn_out = &mut scratch.attn_out[..q_len];
+        tiled_gqa_attention(
+            kv,
+            layer_idx,
+            q,
+            start_pos,
+            m_rows,
+            self.config.n_heads,
+            attn_out,
+            pool,
+        )?;
+
+        let proj = &mut scratch.proj[..m_rows * d];
+        layer.wo.forward_with_scratch(
+            attn_out,
+            m_rows,
+            proj,
+            &mut scratch.act_scratch,
+            pool,
+            core_weights,
+            backend.as_deref_mut(),
+        )?;
+        add_assign(hidden, proj)?;
+
+        for m in 0..m_rows {
+            rmsnorm_into(
+                &hidden[m * d..(m + 1) * d],
+                &layer.ffn_norm,
+                self.config.rms_norm_eps,
+                &mut x_norm[m * d..(m + 1) * d],
+            )?;
+        }
+
+        let ffn_len = m_rows * scratch.ffn_dim;
+        let gate = &mut scratch.gate[..ffn_len];
+        let up = &mut scratch.up[..ffn_len];
+        forward_pair_or_triple(
+            &[&layer.w_gate, &layer.w_up],
+            &mut [gate, up],
+            x_norm,
+            d,
+            m_rows,
+            &mut scratch.act_scratch,
+            pool,
+            core_weights,
+            backend.as_deref_mut(),
+        )?;
+        silu_mul_inplace(gate, up)?;
+        layer.w_down.forward_with_scratch(
+            gate,
+            m_rows,
+            proj,
+            &mut scratch.act_scratch,
+            pool,
+            core_weights,
+            backend,
+        )?;
+        add_assign(hidden, proj)?;
+        Ok(())
+    }
+
+    /// Run prefill or decode for `token_ids` starting at `start_pos` and project the final token's
+    /// hidden state into `logits_out[0..vocab_size]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_logits(
+        &self,
+        token_ids: &[usize],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        logits_out: &mut [f32],
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+    ) -> Result<(), TransformerError> {
+        self.forward_tokens_logits_with_backend::<dyn PrefillGemmBackend>(
+            token_ids,
+            start_pos,
+            kv,
+            scratch,
+            logits_out,
+            pool,
+            core_weights,
+            None,
+        )
+    }
+
+    /// Run prefill or decode with an optional hardware `PrefillGemmBackend` offload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_logits_with_backend<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        token_ids: &[usize],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        logits_out: &mut [f32],
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        backend: Option<&mut B>,
+    ) -> Result<(), TransformerError> {
+        self.forward_tokens_cancellable(
+            token_ids,
+            start_pos,
+            kv,
+            scratch,
+            logits_out,
+            pool,
+            core_weights,
+            backend,
+            || false,
+        )
+        .map(|_| ())
+    }
+
+    /// Returns true when final-token logits are ready. On cancellation, seq_len
+    /// includes only chunks that completed every layer. Partial writes beyond
+    /// that boundary will be overwritten by the next prefill.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_tokens_cancellable<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        token_ids: &[usize],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        logits_out: &mut [f32],
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        mut backend: Option<&mut B>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, TransformerError> {
+        if token_ids.is_empty() {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "token_ids".to_string(),
+                expected: ">= 1 token".to_string(),
+                actual: "0 tokens".to_string(),
+            });
+        }
+        if logits_out.len() < self.config.vocab_size {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "logits_out".to_string(),
+                expected: format!("len >= {}", self.config.vocab_size),
+                actual: format!("len={}", logits_out.len()),
+            });
+        }
+
+        let d = self.config.embed_dim;
+        let chunk_cap = scratch.max_batch.max(1);
+        let mut processed = 0usize;
+        let mut last_chunk_m = 0usize;
+
+        while processed < token_ids.len() {
+            let chunk = &token_ids[processed..(processed + chunk_cap).min(token_ids.len())];
+            let m_rows = chunk.len();
+            let chunk_start = start_pos + processed;
+
+            for (m, &tok) in chunk.iter().enumerate() {
+                self.lookup_token(tok, &mut scratch.x[m * d..(m + 1) * d])?;
+            }
+
+            let mut x_chunk = std::mem::take(&mut scratch.x);
+            let mut run_res = Ok(true);
+            for l in 0..self.layers.len() {
+                if cancelled() {
+                    run_res = Ok(false);
+                    break;
+                }
+                if let Err(e) = self.forward_layer_with_backend(
+                    l,
+                    &mut x_chunk[..m_rows * d],
+                    m_rows,
+                    chunk_start,
+                    kv,
+                    scratch,
+                    pool,
+                    core_weights,
+                    backend.as_deref_mut(),
+                ) {
+                    run_res = Err(e);
+                    break;
+                }
+            }
+            scratch.x = x_chunk;
+            if !run_res? {
+                kv.set_seq_len(chunk_start)?;
+                return Ok(false);
+            }
+
+            processed += m_rows;
+            last_chunk_m = m_rows;
+        }
+
+        kv.set_seq_len(start_pos + token_ids.len())?;
+        if cancelled() {
+            return Ok(false);
+        }
+
+        let last_off = (last_chunk_m - 1) * d;
+        rmsnorm_into(
+            &scratch.x[last_off..last_off + d],
+            &self.output_norm,
+            self.config.rms_norm_eps,
+            &mut scratch.x_norm[..d],
+        )?;
+        self.lm_head
+            .forward_with_scratch::<dyn PrefillGemmBackend>(
+                &scratch.x_norm[..d],
+                1,
+                &mut logits_out[..self.config.vocab_size],
+                &mut scratch.act_scratch,
+                pool,
+                core_weights,
+                None,
+            )?;
+        Ok(true)
+    }
+
+    /// Run trunk layers on `token_ids` and extract the final normalized `[embed_dim]` hidden state
+    /// without computing the full vocab projection (optionally L2-normalizing the vector).
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_tokens_embedding_with_backend<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        token_ids: &[usize],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        emb_out: &mut [f32],
+        normalize: bool,
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        mut backend: Option<&mut B>,
+    ) -> Result<(), TransformerError> {
+        let d = self.config.embed_dim;
+        if token_ids.is_empty() {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "token_ids".to_string(),
+                expected: ">= 1 token".to_string(),
+                actual: "0 tokens".to_string(),
+            });
+        }
+        if emb_out.len() < d {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "emb_out".to_string(),
+                expected: format!("len >= {d}"),
+                actual: format!("len={}", emb_out.len()),
+            });
+        }
+
+        let chunk_cap = scratch.max_batch.max(1);
+        let mut processed = 0usize;
+        let mut last_chunk_m = 0usize;
+
+        while processed < token_ids.len() {
+            let chunk = &token_ids[processed..(processed + chunk_cap).min(token_ids.len())];
+            let m_rows = chunk.len();
+            let chunk_start = start_pos + processed;
+            for (m, &tok) in chunk.iter().enumerate() {
+                self.lookup_token(tok, &mut scratch.x[m * d..(m + 1) * d])?;
+            }
+            let mut x_chunk = std::mem::take(&mut scratch.x);
+            let mut run_res = Ok(());
+            for l in 0..self.layers.len() {
+                if let Err(e) = self.forward_layer_with_backend(
+                    l,
+                    &mut x_chunk[..m_rows * d],
+                    m_rows,
+                    chunk_start,
+                    kv,
+                    scratch,
+                    pool,
+                    core_weights,
+                    backend.as_deref_mut(),
+                ) {
+                    run_res = Err(e);
+                    break;
+                }
+            }
+            scratch.x = x_chunk;
+            run_res?;
+            processed += m_rows;
+            last_chunk_m = m_rows;
+        }
+        kv.set_seq_len(start_pos + token_ids.len())?;
+
+        let last_off = (last_chunk_m - 1) * d;
+        rmsnorm_into(
+            &scratch.x[last_off..last_off + d],
+            &self.output_norm,
+            self.config.rms_norm_eps,
+            &mut emb_out[..d],
+        )?;
+        if normalize {
+            let mut norm2 = 0.0f64;
+            for &v in &emb_out[..d] {
+                norm2 += (v as f64) * (v as f64);
+            }
+            let inv = if norm2 > 1e-12 {
+                (1.0 / norm2.sqrt()) as f32
+            } else {
+                0.0
+            };
+            for v in &mut emb_out[..d] {
+                *v *= inv;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reference pure-FP32 forward pass of layer `layer_idx` computed from dequantized GGUF
+    /// weights with scalar RMSNorm, scalar RoPE, plain `Vec<f32>` KV, and non-tiled causal softmax.
+    pub fn reference_layer_fp32(
+        &self,
+        layer_idx: usize,
+        hidden: &mut [f32],
+        m_rows: usize,
+        start_pos: usize,
+        kv_ref: &mut Fp32RefKv,
+    ) -> Result<(), TransformerError> {
+        let layer = &self.layers[layer_idx];
+        let d = self.config.embed_dim;
+        let mut x_norm = vec![0.0f32; m_rows * d];
+        for m in 0..m_rows {
+            rmsnorm_scalar(
+                &hidden[m * d..(m + 1) * d],
+                &layer.attn_norm,
+                self.config.rms_norm_eps,
+                &mut x_norm[m * d..(m + 1) * d],
+            );
+        }
+
+        let mut q = dequant_linear_ref(&layer.wq, &x_norm, m_rows)?;
+        let mut k = dequant_linear_ref(&layer.wk, &x_norm, m_rows)?;
+        let mut v = dequant_linear_ref(&layer.wv, &x_norm, m_rows)?;
+
+        let q_dim = self.config.n_heads * self.config.head_dim;
+        let kv_dim = self.config.n_kv_heads * self.config.head_dim;
+        if let Some(bq) = &layer.bq {
+            for m in 0..m_rows {
+                add_assign(&mut q[m * q_dim..(m + 1) * q_dim], bq)?;
+            }
+        }
+        if let Some(bk) = &layer.bk {
+            for m in 0..m_rows {
+                add_assign(&mut k[m * kv_dim..(m + 1) * kv_dim], bk)?;
+            }
+        }
+        if let Some(bv) = &layer.bv {
+            for m in 0..m_rows {
+                add_assign(&mut v[m * kv_dim..(m + 1) * kv_dim], bv)?;
+            }
+        }
+
+        if let Some((qw, kw)) = &layer.qk_norm {
+            for head in q.chunks_exact_mut(self.config.head_dim) {
+                crate::ops::rmsnorm_inplace(head, qw, self.config.rms_norm_eps)?;
+            }
+            for head in k.chunks_exact_mut(self.config.head_dim) {
+                crate::ops::rmsnorm_inplace(head, kw, self.config.rms_norm_eps)?;
+            }
+        }
+        rope_apply_batch(
+            &mut q,
+            m_rows,
+            self.config.n_heads,
+            self.config.head_dim,
+            self.config.rope_dim,
+            start_pos,
+            self.config.rope_freq_base,
+            self.config.rope_style,
+        )?;
+        rope_apply_batch(
+            &mut k,
+            m_rows,
+            self.config.n_kv_heads,
+            self.config.head_dim,
+            self.config.rope_dim,
+            start_pos,
+            self.config.rope_freq_base,
+            self.config.rope_style,
+        )?;
+
+        kv_ref.append(layer_idx, start_pos, m_rows, &k, &v);
+        let attn_out = kv_ref.naive_causal_gqa(
+            layer_idx,
+            &q,
+            start_pos,
+            m_rows,
+            self.config.n_heads,
+            self.config.n_kv_heads,
+            self.config.head_dim,
+        );
+
+        let proj = dequant_linear_ref(&layer.wo, &attn_out, m_rows)?;
+        add_assign(hidden, &proj)?;
+
+        for m in 0..m_rows {
+            rmsnorm_scalar(
+                &hidden[m * d..(m + 1) * d],
+                &layer.ffn_norm,
+                self.config.rms_norm_eps,
+                &mut x_norm[m * d..(m + 1) * d],
+            );
+        }
+        let mut gate = dequant_linear_ref(&layer.w_gate, &x_norm, m_rows)?;
+        let up = dequant_linear_ref(&layer.w_up, &x_norm, m_rows)?;
+        silu_mul_inplace(&mut gate, &up)?;
+        let ffn_proj = dequant_linear_ref(&layer.w_down, &gate, m_rows)?;
+        add_assign(hidden, &ffn_proj)?;
+        Ok(())
+    }
+
+    /// Project a hidden vector (`[embed_dim]`) via scalar RMSNorm + dequantized LM head.
+    pub fn reference_project_logits_fp32(
+        &self,
+        last_hidden: &[f32],
+    ) -> Result<Vec<f32>, TransformerError> {
+        let d = self.config.embed_dim;
+        let mut norm = vec![0.0f32; d];
+        rmsnorm_scalar(
+            last_hidden,
+            &self.output_norm,
+            self.config.rms_norm_eps,
+            &mut norm,
+        );
+        dequant_linear_ref(&self.lm_head, &norm, 1)
+    }
+
+    /// Reference end-to-end pure-FP32 forward pass from quantized GGUF weights.
+    pub fn reference_tokens_logits_fp32(
+        &self,
+        token_ids: &[usize],
+        start_pos: usize,
+        kv_ref: &mut Fp32RefKv,
+    ) -> Result<Vec<f32>, TransformerError> {
+        let m_rows = token_ids.len();
+        let d = self.config.embed_dim;
+        let mut hidden = vec![0.0f32; m_rows * d];
+        for (m, &tok) in token_ids.iter().enumerate() {
+            self.lookup_token(tok, &mut hidden[m * d..(m + 1) * d])?;
+        }
+        for l in 0..self.layers.len() {
+            self.reference_layer_fp32(l, &mut hidden, m_rows, start_pos, kv_ref)?;
+        }
+        let last_off = (m_rows - 1) * d;
+        self.reference_project_logits_fp32(&hidden[last_off..])
+    }
+}
+
+/// Independent pure-FP32 non-tiled KV buffer used strictly for verification parity checks.
+pub struct Fp32RefKv {
+    k_layers: Vec<Vec<f32>>,
+    v_layers: Vec<Vec<f32>>,
+    kv_stride: usize,
+}
+
+impl Fp32RefKv {
+    pub fn new(n_layers: usize, max_seq: usize, n_kv_heads: usize, head_dim: usize) -> Self {
+        let kv_stride = n_kv_heads * head_dim;
+        let cap = max_seq * kv_stride;
+        Self {
+            k_layers: vec![vec![0.0f32; cap]; n_layers],
+            v_layers: vec![vec![0.0f32; cap]; n_layers],
+            kv_stride,
+        }
+    }
+
+    fn append(&mut self, layer: usize, start_pos: usize, m_rows: usize, k: &[f32], v: &[f32]) {
+        let off = start_pos * self.kv_stride;
+        let len = m_rows * self.kv_stride;
+        self.k_layers[layer][off..off + len].copy_from_slice(k);
+        self.v_layers[layer][off..off + len].copy_from_slice(v);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn naive_causal_gqa(
+        &self,
+        layer: usize,
+        q: &[f32],
+        start_pos: usize,
+        m_rows: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+    ) -> Vec<f32> {
+        let group = n_heads / n_kv_heads;
+        let q_stride = n_heads * head_dim;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut out = vec![0.0f32; m_rows * q_stride];
+        for m in 0..m_rows {
+            let causal = start_pos + m + 1;
+            for qh in 0..n_heads {
+                let kvh = qh / group;
+                let qv = &q[m * q_stride + qh * head_dim..m * q_stride + (qh + 1) * head_dim];
+                let mut scores = vec![0.0f32; causal];
+                for (t, sc) in scores.iter_mut().enumerate() {
+                    let kv = &self.k_layers[layer][t * self.kv_stride + kvh * head_dim
+                        ..t * self.kv_stride + (kvh + 1) * head_dim];
+                    *sc = scalar_dot(qv, kv) * scale;
+                }
+                softmax_inplace(&mut scores);
+                let dst =
+                    &mut out[m * q_stride + qh * head_dim..m * q_stride + (qh + 1) * head_dim];
+                for (t, &w) in scores.iter().enumerate() {
+                    let vv = &self.v_layers[layer][t * self.kv_stride + kvh * head_dim
+                        ..t * self.kv_stride + (kvh + 1) * head_dim];
+                    for d in 0..head_dim {
+                        dst[d] += w * vv[d];
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+#[inline]
+fn scalar_dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = 0.0f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        sum += (x as f64) * (y as f64);
+    }
+    sum as f32
+}
+
+fn dequant_linear_ref(
+    w: &LinearWeight<'_>,
+    act_m: &[f32],
+    m_rows: usize,
+) -> Result<Vec<f32>, TransformerError> {
+    let row_bytes = w
+        .quant
+        .tensor_nbytes(w.cols as u64)
+        .ok_or(KernelError::UnsupportedQuant(w.quant))? as usize;
+    let mut row_f32 = vec![0.0f32; w.cols];
+    let mut out = vec![0.0f32; m_rows * w.rows];
+    for r in 0..w.rows {
+        let slice = &w.raw_bytes[r * row_bytes..(r + 1) * row_bytes];
+        dequantize_row_to_f32(w.quant, slice, w.cols, &mut row_f32)?;
+        for m in 0..m_rows {
+            let act_row = &act_m[m * w.cols..(m + 1) * w.cols];
+            out[m * w.rows + r] = scalar_dot(&row_f32, act_row);
+        }
+    }
+    Ok(out)
+}
+
+/// Phase 5 parity check result comparing PocketNPU Transformer output against FP32 reference.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransformerParityCase {
+    pub name: String,
+    pub arch: String,
+    pub rope_style: String,
+    pub kv_dtype: String,
+    pub used_pack: bool,
+    pub layer0_cosine: f64,
+    pub layer1_cosine: f64,
+    pub logits_cosine: f64,
+    pub decode_logits_cosine: f64,
+    pub max_abs_err: f32,
+    pub passed: bool,
+    pub elapsed_ms: f64,
+}
+
+/// Combined Phase 5 Transformer verification report for CLI, JNI, and Android UI.
+#[derive(Debug, Clone, Serialize)]
+pub struct TransformerVerificationReport {
+    pub cases: Vec<TransformerParityCase>,
+    pub all_passed: bool,
+}
+
+/// Real mapped-GGUF Transformer readiness and layer-0 live execution report.
+#[derive(Debug, Clone, Serialize)]
+pub struct MappedTransformerProbe {
+    pub arch: String,
+    pub rope_style: String,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub head_dim: usize,
+    pub embed_dim: usize,
+    pub ffn_dim: usize,
+    pub vocab_size: usize,
+    pub tie_word_embeddings: bool,
+    pub has_qkv_biases: bool,
+    pub packed_tensors_bound: usize,
+    pub scratch_kib: usize,
+    pub kv_cache_kib: usize,
+    pub layer0_cosine_vs_fp32_dequant: f64,
+    pub layer0_max_abs_err: f32,
+    pub layer0_ms: f64,
+    pub layer0_passed: bool,
+}
+
+/// Probe a real mapped GGUF (and optional `.pnpu-pack`), bind all layers, and run `blk.0` decode
+/// against an exact dequantized FP32 reference of `blk.0`.
+pub fn probe_mapped_gguf_transformer(
+    gguf: &MappedGgufFile,
+    pack: Option<&MappedPnpuPack>,
+    kv_dtype: KvCacheDtype,
+    probe_seq_len: usize,
+    pool: Option<&ClusterPool>,
+    core_weights: Option<&[u32]>,
+) -> Result<MappedTransformerProbe, TransformerError> {
+    let model = TransformerModel::bind(gguf, pack)?;
+    let cfg = model.config().clone();
+    let seq_cap = probe_seq_len.clamp(8, cfg.max_seq_len.max(8));
+
+    let mut kv_act = KvCache::new(
+        cfg.n_layers,
+        seq_cap,
+        cfg.n_kv_heads,
+        cfg.head_dim,
+        kv_dtype,
+    )?;
+    let mut kv_ref = Fp32RefKv::new(1, seq_cap, cfg.n_kv_heads, cfg.head_dim);
+    let mut scratch = TransformerScratch::new(&cfg, 1);
+
+    let mut x_act = vec![0.0f32; cfg.embed_dim];
+    model.lookup_token(1.min(cfg.vocab_size - 1), &mut x_act)?;
+    let mut x_ref = x_act.clone();
+
+    let t0 = Instant::now();
+    model.forward_layer(
+        0,
+        &mut x_act,
+        1,
+        0,
+        &mut kv_act,
+        &mut scratch,
+        pool,
+        core_weights,
+    )?;
+    let layer0_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    model.reference_layer_fp32(0, &mut x_ref, 1, 0, &mut kv_ref)?;
+    let stats = compute_parity_stats(&x_ref, &x_act);
+    let finite_ok = x_act.iter().all(|v| v.is_finite());
+
+    Ok(MappedTransformerProbe {
+        arch: cfg.arch.clone(),
+        rope_style: format!("{:?}", cfg.rope_style),
+        n_layers: cfg.n_layers,
+        n_heads: cfg.n_heads,
+        n_kv_heads: cfg.n_kv_heads,
+        head_dim: cfg.head_dim,
+        embed_dim: cfg.embed_dim,
+        ffn_dim: cfg.ffn_dim,
+        vocab_size: cfg.vocab_size,
+        tie_word_embeddings: cfg.tie_word_embeddings,
+        has_qkv_biases: model.has_qkv_biases(),
+        packed_tensors_bound: model.packed_tensors_bound(),
+        scratch_kib: scratch.allocated_bytes().div_ceil(1024),
+        kv_cache_kib: kv_act.allocated_bytes().div_ceil(1024),
+        layer0_cosine_vs_fp32_dequant: stats.cosine_similarity,
+        layer0_max_abs_err: stats.max_abs_err,
+        layer0_ms,
+        layer0_passed: finite_ok && stats.cosine_similarity > 0.999,
+    })
+}
+
+/// Run end-to-end Phase 5 parity checks for both Llama (interleaved RoPE) and Qwen2 (NeoX RoPE +
+/// QKV biases + mixed `Q5_K`/`Q6_K`/`Q4_K`/`Q8_0` + `.pnpu-pack`) against a pure FP32 reference.
+pub fn run_transformer_parity_suite(
+    work_dir: Option<&Path>,
+    isa: &ArmIsaFeatures,
+    mem: &MemoryProfile,
+    pool: Option<&ClusterPool>,
+    core_weights: Option<&[u32]>,
+) -> Result<TransformerVerificationReport, TransformerError> {
+    struct CaseSpec {
+        name: &'static str,
+        arch: &'static str,
+        with_biases: bool,
+        preset: SynthPreset,
+        kv_dtype: KvCacheDtype,
+        use_pack: bool,
+        compare_analytic_ref: bool,
+    }
+
+    let specs = [
+        CaseSpec {
+            name: "Llama-2L Exact (F32 GGUF vs Analytic Ref)",
+            arch: "llama",
+            with_biases: false,
+            preset: SynthPreset::F32Exact,
+            kv_dtype: KvCacheDtype::F16,
+            use_pack: false,
+            compare_analytic_ref: true,
+        },
+        CaseSpec {
+            name: "Llama-2L (Q4_K/Q8_0 + F16 KV vs FP32 Ref)",
+            arch: "llama",
+            with_biases: false,
+            preset: SynthPreset::FastQ4KQ80,
+            kv_dtype: KvCacheDtype::F16,
+            use_pack: false,
+            compare_analytic_ref: false,
+        },
+        CaseSpec {
+            name: "Qwen2-2L (NeoX + Bias + Q5_K/Q6_K + Q8_0 KV)",
+            arch: "qwen2",
+            with_biases: true,
+            preset: SynthPreset::HighQ5KQ6K,
+            kv_dtype: KvCacheDtype::Q8_0,
+            use_pack: false,
+            compare_analytic_ref: false,
+        },
+        CaseSpec {
+            name: "Qwen2-2L + .pnpu-pack (Q4_K/Q8_0 + Q8_0 KV)",
+            arch: "qwen2",
+            with_biases: true,
+            preset: SynthPreset::FastQ4KQ80,
+            kv_dtype: KvCacheDtype::Q8_0,
+            use_pack: true,
+            compare_analytic_ref: false,
+        },
+    ];
+
+    let mut cases = Vec::with_capacity(specs.len());
+    let mut all_passed = true;
+
+    for (idx, spec) in specs.iter().enumerate() {
+        let t0 = Instant::now();
+        let synth = build_synthetic_transformer_gguf(
+            spec.arch,
+            spec.with_biases,
+            spec.preset,
+            (idx as u64) + 1,
+        );
+        let guard = TempFileGuard::write_temp(
+            work_dir,
+            &format!("phase5_test_{idx}.gguf"),
+            &synth.gguf_bytes,
+        )
+        .map_err(LoaderError::Io)?;
+        let pack_guard = if spec.use_pack {
+            Some(TempFileGuard::path_only(
+                work_dir,
+                &format!("phase5_test_{idx}.pnpu-pack"),
+            ))
+        } else {
+            None
+        };
+
+        let guard_str = guard.path.to_string_lossy();
+        let mapped = MappedGgufFile::open(&guard_str, mem, MemoryGatePolicy::Safe)?;
+        let packed = if let Some(pg) = &pack_guard {
+            let _ = build_pnpu_pack_sidecar(&mapped, &pg.path, isa, mem, MemoryGatePolicy::Safe)?;
+            let pg_str = pg.path.to_string_lossy();
+            Some(MappedPnpuPack::open(&pg_str, mem, MemoryGatePolicy::Safe)?)
+        } else {
+            None
+        };
+
+        let model = TransformerModel::bind(&mapped, packed.as_ref())?;
+        let cfg = model.config().clone();
+        let mut kv_act = KvCache::new(
+            cfg.n_layers,
+            16,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            spec.kv_dtype,
+        )?;
+        let mut scratch = TransformerScratch::new(&cfg, 4);
+
+        let prompt = [1usize, 5, 19];
+        let mut layer_cos = [0.0f64; 2];
+
+        let mut hidden_act = vec![0.0f32; prompt.len() * cfg.embed_dim];
+        let mut hidden_ref = vec![0.0f32; prompt.len() * cfg.embed_dim];
+        for (m, &tok) in prompt.iter().enumerate() {
+            let row_slice = &mut hidden_act[m * cfg.embed_dim..(m + 1) * cfg.embed_dim];
+            model.lookup_token(tok, row_slice)?;
+            if spec.compare_analytic_ref {
+                hidden_ref[m * cfg.embed_dim..(m + 1) * cfg.embed_dim].copy_from_slice(
+                    &synth.ref_model.token_embd[tok * cfg.embed_dim..(tok + 1) * cfg.embed_dim],
+                );
+            } else {
+                hidden_ref[m * cfg.embed_dim..(m + 1) * cfg.embed_dim].copy_from_slice(row_slice);
+            }
+        }
+        let mut kv_ref = Fp32RefKv::new(cfg.n_layers, 16, cfg.n_kv_heads, cfg.head_dim);
+        let mut kv_ref_legacy = KvCache::new(
+            cfg.n_layers,
+            16,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            KvCacheDtype::F16,
+        )?;
+
+        for (l, cos_slot) in layer_cos.iter_mut().enumerate().take(cfg.n_layers) {
+            model.forward_layer(
+                l,
+                &mut hidden_act,
+                prompt.len(),
+                0,
+                &mut kv_act,
+                &mut scratch,
+                pool,
+                core_weights,
+            )?;
+            if spec.compare_analytic_ref {
+                synth.ref_model.forward_layer_fp32(
+                    l,
+                    &mut hidden_ref,
+                    prompt.len(),
+                    0,
+                    &mut kv_ref_legacy,
+                )?;
+            } else {
+                model.reference_layer_fp32(l, &mut hidden_ref, prompt.len(), 0, &mut kv_ref)?;
+            }
+            let st = compute_parity_stats(&hidden_ref, &hidden_act);
+            *cos_slot = st.cosine_similarity;
+        }
+        kv_act.set_seq_len(prompt.len())?;
+        kv_ref_legacy.set_seq_len(prompt.len())?;
+
+        // Project prefill last-token logits
+        let last_off = (prompt.len() - 1) * cfg.embed_dim;
+        let mut prefill_norm_act = vec![0.0f32; cfg.embed_dim];
+        rmsnorm_into(
+            &hidden_act[last_off..],
+            &model.output_norm,
+            cfg.rms_norm_eps,
+            &mut prefill_norm_act,
+        )?;
+        let mut prefill_logits_act = vec![0.0f32; cfg.vocab_size];
+        model.lm_head.forward::<dyn PrefillGemmBackend>(
+            &prefill_norm_act,
+            1,
+            &mut prefill_logits_act,
+            pool,
+            core_weights,
+            None,
+        )?;
+
+        let prefill_logits_ref = if spec.compare_analytic_ref {
+            synth.ref_model.project_logits(&hidden_ref[last_off..])?
+        } else {
+            model.reference_project_logits_fp32(&hidden_ref[last_off..])?
+        };
+        let prefill_stats = compute_parity_stats(&prefill_logits_ref, &prefill_logits_act);
+
+        // Single-token decode step at position 3
+        let next_tok = 7usize;
+        let mut decode_logits_act = vec![0.0f32; cfg.vocab_size];
+        model.forward_tokens_logits(
+            &[next_tok],
+            prompt.len(),
+            &mut kv_act,
+            &mut scratch,
+            &mut decode_logits_act,
+            pool,
+            core_weights,
+        )?;
+        let decode_logits_ref = if spec.compare_analytic_ref {
+            synth
+                .ref_model
+                .forward_token_decode(next_tok, prompt.len(), &mut kv_ref_legacy)?
+        } else {
+            model.reference_tokens_logits_fp32(&[next_tok], prompt.len(), &mut kv_ref)?
+        };
+        let decode_stats = compute_parity_stats(&decode_logits_ref, &decode_logits_act);
+
+        let passed = layer_cos[0] > 0.999
+            && layer_cos[1] > 0.999
+            && prefill_stats.cosine_similarity > 0.999
+            && decode_stats.cosine_similarity > 0.999;
+        if !passed {
+            all_passed = false;
+        }
+
+        cases.push(TransformerParityCase {
+            name: spec.name.to_string(),
+            arch: cfg.arch.clone(),
+            rope_style: format!("{:?}", cfg.rope_style),
+            kv_dtype: spec.kv_dtype.as_str().to_string(),
+            used_pack: model.packed_tensors_bound() > 0,
+            layer0_cosine: layer_cos[0],
+            layer1_cosine: layer_cos[1],
+            logits_cosine: prefill_stats.cosine_similarity,
+            decode_logits_cosine: decode_stats.cosine_similarity,
+            max_abs_err: decode_stats.max_abs_err.max(prefill_stats.max_abs_err),
+            passed,
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        });
+    }
+
+    Ok(TransformerVerificationReport { cases, all_passed })
+}
+
+/// Format a concise human-readable report for CLI and Android display.
+pub fn format_transformer_report(report: &TransformerVerificationReport) -> String {
+    let mut out = String::new();
+    out.push_str("=== PocketNPU Phase 5 Transformer Parity ===\n");
+    for c in &report.cases {
+        out.push_str(&format!(
+            "{} | arch={} rope={} kv={} pack={}\n",
+            c.name, c.arch, c.rope_style, c.kv_dtype, c.used_pack
+        ));
+        out.push_str(&format!(
+            "  L0={:.6} L1={:.6} PrefillLogits={:.6} DecodeLogits={:.6} max_err={:.4} ({:.1} ms) -> {}\n",
+            c.layer0_cosine,
+            c.layer1_cosine,
+            c.logits_cosine,
+            c.decode_logits_cosine,
+            c.max_abs_err,
+            c.elapsed_ms,
+            if c.passed { "PASS" } else { "FAIL" }
+        ));
+    }
+    out.push_str(&format!(
+        "Verdict        : {}\n",
+        if report.all_passed {
+            "ALL PASS (> 0.999 cosine parity)"
+        } else {
+            "FAILED PARITY"
+        }
+    ));
+    out
+}
+
+/// Format a concise real-GGUF Transformer layer-0 verification report.
+pub fn format_mapped_probe_text(p: &MappedTransformerProbe) -> String {
+    let mut out = String::new();
+    out.push_str("=== PocketNPU Phase 5 Mapped Model Probe ===\n");
+    out.push_str(&format!(
+        "Model          : {} ({}) layers={} q_heads={} kv_heads={} head_dim={}\n",
+        p.arch, p.rope_style, p.n_layers, p.n_heads, p.n_kv_heads, p.head_dim
+    ));
+    out.push_str(&format!(
+        "Dimensions     : embed={} ffn={} vocab={} tied={} qkv_bias={} packed_tensors={}\n",
+        p.embed_dim,
+        p.ffn_dim,
+        p.vocab_size,
+        p.tie_word_embeddings,
+        p.has_qkv_biases,
+        p.packed_tensors_bound
+    ));
+    out.push_str(&format!(
+        "Workspaces     : scratch={} KiB, probe_kv={} KiB\n",
+        p.scratch_kib, p.kv_cache_kib
+    ));
+    out.push_str(&format!(
+        "Layer 0 Parity : cos={:.6}, max_err={:.5}, elapsed={:.2} ms -> {}\n",
+        p.layer0_cosine_vs_fp32_dequant,
+        p.layer0_max_abs_err,
+        p.layer0_ms,
+        if p.layer0_passed { "PASS" } else { "FAIL" }
+    ));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Clean deterministic FP32 reference model + synthetic multi-quant GGUF writer
+// ---------------------------------------------------------------------------
+
+struct RefLayerFp32 {
+    attn_norm: Vec<f32>,
+    wq: Vec<f32>,
+    wk: Vec<f32>,
+    wv: Vec<f32>,
+    bq: Option<Vec<f32>>,
+    bk: Option<Vec<f32>>,
+    bv: Option<Vec<f32>>,
+    wo: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    w_gate: Vec<f32>,
+    w_up: Vec<f32>,
+    w_down: Vec<f32>,
+}
+
+struct RefTransformerFp32 {
+    cfg: TransformerConfig,
+    token_embd: Vec<f32>,
+    layers: Vec<RefLayerFp32>,
+    output_norm: Vec<f32>,
+}
+
+impl RefTransformerFp32 {
+    fn forward_layer_fp32(
+        &self,
+        layer_idx: usize,
+        hidden: &mut [f32],
+        m_rows: usize,
+        start_pos: usize,
+        kv: &mut KvCache,
+    ) -> Result<(), TransformerError> {
+        let l = &self.layers[layer_idx];
+        let d = self.cfg.embed_dim;
+        let q_dim = self.cfg.n_heads * self.cfg.head_dim;
+        let kv_dim = self.cfg.n_kv_heads * self.cfg.head_dim;
+
+        let mut x_norm = vec![0.0f32; m_rows * d];
+        for m in 0..m_rows {
+            rmsnorm_into(
+                &hidden[m * d..(m + 1) * d],
+                &l.attn_norm,
+                self.cfg.rms_norm_eps,
+                &mut x_norm[m * d..(m + 1) * d],
+            )?;
+        }
+
+        let mut q = fp32_matmul(&l.wq, q_dim, d, &x_norm, m_rows);
+        let mut k = fp32_matmul(&l.wk, kv_dim, d, &x_norm, m_rows);
+        let mut v = fp32_matmul(&l.wv, kv_dim, d, &x_norm, m_rows);
+
+        if let Some(bq) = &l.bq {
+            for m in 0..m_rows {
+                add_assign(&mut q[m * q_dim..(m + 1) * q_dim], bq)?;
+            }
+        }
+        if let Some(bk) = &l.bk {
+            for m in 0..m_rows {
+                add_assign(&mut k[m * kv_dim..(m + 1) * kv_dim], bk)?;
+            }
+        }
+        if let Some(bv) = &l.bv {
+            for m in 0..m_rows {
+                add_assign(&mut v[m * kv_dim..(m + 1) * kv_dim], bv)?;
+            }
+        }
+
+        rope_apply_batch(
+            &mut q,
+            m_rows,
+            self.cfg.n_heads,
+            self.cfg.head_dim,
+            self.cfg.rope_dim,
+            start_pos,
+            self.cfg.rope_freq_base,
+            self.cfg.rope_style,
+        )?;
+        rope_apply_batch(
+            &mut k,
+            m_rows,
+            self.cfg.n_kv_heads,
+            self.cfg.head_dim,
+            self.cfg.rope_dim,
+            start_pos,
+            self.cfg.rope_freq_base,
+            self.cfg.rope_style,
+        )?;
+
+        kv.append_kv(layer_idx, start_pos, m_rows, &k, &v)?;
+        let mut attn_out = vec![0.0f32; m_rows * q_dim];
+        tiled_gqa_attention(
+            kv,
+            layer_idx,
+            &q,
+            start_pos,
+            m_rows,
+            self.cfg.n_heads,
+            &mut attn_out,
+            None,
+        )?;
+        let proj = fp32_matmul(&l.wo, d, q_dim, &attn_out, m_rows);
+        add_assign(hidden, &proj)?;
+
+        for m in 0..m_rows {
+            rmsnorm_into(
+                &hidden[m * d..(m + 1) * d],
+                &l.ffn_norm,
+                self.cfg.rms_norm_eps,
+                &mut x_norm[m * d..(m + 1) * d],
+            )?;
+        }
+        let mut gate = fp32_matmul(&l.w_gate, self.cfg.ffn_dim, d, &x_norm, m_rows);
+        let up = fp32_matmul(&l.w_up, self.cfg.ffn_dim, d, &x_norm, m_rows);
+        silu_mul_inplace(&mut gate, &up)?;
+        let ffn_proj = fp32_matmul(&l.w_down, d, self.cfg.ffn_dim, &gate, m_rows);
+        add_assign(hidden, &ffn_proj)?;
+        Ok(())
+    }
+
+    fn project_logits(&self, last_hidden: &[f32]) -> Result<Vec<f32>, TransformerError> {
+        let d = self.cfg.embed_dim;
+        let mut norm = vec![0.0f32; d];
+        rmsnorm_into(
+            last_hidden,
+            &self.output_norm,
+            self.cfg.rms_norm_eps,
+            &mut norm,
+        )?;
+        Ok(fp32_matmul(
+            &self.token_embd,
+            self.cfg.vocab_size,
+            d,
+            &norm,
+            1,
+        ))
+    }
+
+    fn forward_token_decode(
+        &self,
+        token_id: usize,
+        pos: usize,
+        kv: &mut KvCache,
+    ) -> Result<Vec<f32>, TransformerError> {
+        let d = self.cfg.embed_dim;
+        let mut h = self.token_embd[token_id * d..(token_id + 1) * d].to_vec();
+        for l in 0..self.layers.len() {
+            self.forward_layer_fp32(l, &mut h, 1, pos, kv)?;
+        }
+        kv.set_seq_len(pos + 1)?;
+        self.project_logits(&h)
+    }
+}
+
+fn fp32_matmul(w: &[f32], rows: usize, cols: usize, act_m: &[f32], m_rows: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; m_rows * rows];
+    for r in 0..rows {
+        let w_row = &w[r * cols..(r + 1) * cols];
+        for m in 0..m_rows {
+            out[m * rows + r] = scalar_dot(w_row, &act_m[m * cols..(m + 1) * cols]);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+pub enum SynthPreset {
+    F32Exact,
+    FastQ4KQ80,
+    HighQ5KQ6K,
+}
+
+pub struct SyntheticTransformerFixture {
+    pub gguf_bytes: Vec<u8>,
+    ref_model: RefTransformerFp32,
+}
+
+pub fn build_synthetic_transformer_gguf(
+    arch: &str,
+    with_biases: bool,
+    preset: SynthPreset,
+    seed_salt: u64,
+) -> SyntheticTransformerFixture {
+    let n_layers = 2usize;
+    let n_heads = 4usize;
+    let n_kv_heads = 2usize;
+    let head_dim = 64usize;
+    let embed_dim = 256usize;
+    let ffn_dim = 512usize;
+    let vocab_size = 64usize;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = n_kv_heads * head_dim;
+
+    fn rng_vec(rng: &mut u64, len: usize, scale: f32) -> Vec<f32> {
+        let mut v = Vec::with_capacity(len);
+        for _ in 0..len {
+            *rng ^= *rng << 13;
+            *rng ^= *rng >> 7;
+            *rng ^= *rng << 17;
+            let u = ((*rng & 0xFFFF) as f32 / 32767.5) - 1.0;
+            v.push(u * scale);
+        }
+        v
+    }
+    fn rng_norm(rng: &mut u64, len: usize) -> Vec<f32> {
+        rng_vec(rng, len, 0.25)
+            .into_iter()
+            .map(|v| 1.0 + v)
+            .collect()
+    }
+
+    let mut rng_state = 0x9E37_79B9_7F4A_7C15u64 ^ seed_salt.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let token_embd = rng_vec(&mut rng_state, vocab_size * embed_dim, 0.2);
+    let output_norm = rng_norm(&mut rng_state, embed_dim);
+    let mut ref_layers = Vec::with_capacity(n_layers);
+
+    struct TensorEntry {
+        name: String,
+        dims: Vec<u64>,
+        ggml_type: u32,
+        bytes: Vec<u8>,
+    }
+
+    let quantize_matrix =
+        |data: &[f32], rows: usize, cols: usize, quant: QuantType| -> (u32, Vec<u8>) {
+            let mut bytes = Vec::new();
+            for r in 0..rows {
+                let row = &data[r * cols..(r + 1) * cols];
+                match quant {
+                    QuantType::Q4_K => bytes.extend_from_slice(&quantize_row_to_gguf_q4_k(row)),
+                    QuantType::Q5_K => bytes.extend_from_slice(&quantize_row_to_gguf_q5_k(row)),
+                    QuantType::Q6_K => bytes.extend_from_slice(&quantize_row_to_gguf_q6_k(row)),
+                    QuantType::Q8_0 => bytes.extend_from_slice(&quantize_row_to_gguf_q8_0(row)),
+                    _ => {
+                        for &v in row {
+                            bytes.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
+                }
+            }
+            let ggml_id = match quant {
+                QuantType::Q8_0 => 8,
+                QuantType::Q4_K => 12,
+                QuantType::Q5_K => 13,
+                QuantType::Q6_K => 14,
+                _ => 0,
+            };
+            (ggml_id, bytes)
+        };
+    let f32_bytes = |data: &[f32]| -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() * 4);
+        for &v in data {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    };
+
+    let mut entries = Vec::new();
+    let embd_q = match preset {
+        SynthPreset::F32Exact => QuantType::F32,
+        SynthPreset::FastQ4KQ80 => QuantType::Q8_0,
+        SynthPreset::HighQ5KQ6K => QuantType::Q6_K,
+    };
+    let (embd_tid, embd_raw) = quantize_matrix(&token_embd, vocab_size, embed_dim, embd_q);
+    entries.push(TensorEntry {
+        name: "token_embd.weight".to_string(),
+        dims: vec![embed_dim as u64, vocab_size as u64],
+        ggml_type: embd_tid,
+        bytes: embd_raw,
+    });
+
+    for l in 0..n_layers {
+        let attn_norm = rng_norm(&mut rng_state, embed_dim);
+        let wq = rng_vec(&mut rng_state, q_dim * embed_dim, 0.12);
+        let wk = rng_vec(&mut rng_state, kv_dim * embed_dim, 0.12);
+        let wv = rng_vec(&mut rng_state, kv_dim * embed_dim, 0.12);
+        let wo = rng_vec(&mut rng_state, embed_dim * q_dim, 0.12);
+        let ffn_norm = rng_norm(&mut rng_state, embed_dim);
+        let w_gate = rng_vec(&mut rng_state, ffn_dim * embed_dim, 0.10);
+        let w_up = rng_vec(&mut rng_state, ffn_dim * embed_dim, 0.10);
+        let w_down = rng_vec(&mut rng_state, embed_dim * ffn_dim, 0.10);
+
+        let bq = with_biases.then(|| rng_vec(&mut rng_state, q_dim, 0.04));
+        let bk = with_biases.then(|| rng_vec(&mut rng_state, kv_dim, 0.04));
+        let bv = with_biases.then(|| rng_vec(&mut rng_state, kv_dim, 0.04));
+
+        let (q_fast, q_hi) = match preset {
+            SynthPreset::F32Exact => (QuantType::F32, QuantType::F32),
+            SynthPreset::FastQ4KQ80 => (QuantType::Q4_K, QuantType::Q8_0),
+            SynthPreset::HighQ5KQ6K => (QuantType::Q5_K, QuantType::Q6_K),
+        };
+
+        entries.push(TensorEntry {
+            name: format!("blk.{l}.attn_norm.weight"),
+            dims: vec![embed_dim as u64],
+            ggml_type: 0,
+            bytes: f32_bytes(&attn_norm),
+        });
+        for (suffix, mat, rows, cols, qtype) in [
+            ("attn_q.weight", &wq, q_dim, embed_dim, q_fast),
+            ("attn_k.weight", &wk, kv_dim, embed_dim, q_hi),
+            ("attn_v.weight", &wv, kv_dim, embed_dim, q_hi),
+            ("attn_output.weight", &wo, embed_dim, q_dim, q_fast),
+            ("ffn_gate.weight", &w_gate, ffn_dim, embed_dim, q_fast),
+            ("ffn_up.weight", &w_up, ffn_dim, embed_dim, q_fast),
+            ("ffn_down.weight", &w_down, embed_dim, ffn_dim, q_hi),
+        ] {
+            let (gid, raw) = quantize_matrix(mat, rows, cols, qtype);
+            entries.push(TensorEntry {
+                name: format!("blk.{l}.{suffix}"),
+                dims: vec![cols as u64, rows as u64],
+                ggml_type: gid,
+                bytes: raw,
+            });
+        }
+        if let Some(b) = &bq {
+            entries.push(TensorEntry {
+                name: format!("blk.{l}.attn_q.bias"),
+                dims: vec![q_dim as u64],
+                ggml_type: 0,
+                bytes: f32_bytes(b),
+            });
+        }
+        if let Some(b) = &bk {
+            entries.push(TensorEntry {
+                name: format!("blk.{l}.attn_k.bias"),
+                dims: vec![kv_dim as u64],
+                ggml_type: 0,
+                bytes: f32_bytes(b),
+            });
+        }
+        if let Some(b) = &bv {
+            entries.push(TensorEntry {
+                name: format!("blk.{l}.attn_v.bias"),
+                dims: vec![kv_dim as u64],
+                ggml_type: 0,
+                bytes: f32_bytes(b),
+            });
+        }
+        entries.push(TensorEntry {
+            name: format!("blk.{l}.ffn_norm.weight"),
+            dims: vec![embed_dim as u64],
+            ggml_type: 0,
+            bytes: f32_bytes(&ffn_norm),
+        });
+
+        ref_layers.push(RefLayerFp32 {
+            attn_norm,
+            wq,
+            wk,
+            wv,
+            bq,
+            bk,
+            bv,
+            wo,
+            ffn_norm,
+            w_gate,
+            w_up,
+            w_down,
+        });
+    }
+
+    entries.push(TensorEntry {
+        name: "output_norm.weight".to_string(),
+        dims: vec![embed_dim as u64],
+        ggml_type: 0,
+        bytes: f32_bytes(&output_norm),
+    });
+
+    // Serialize GGUF v3 header + KV + tensor descriptors + aligned payloads.
+    let rope_base = if arch == "qwen2" {
+        1_000_000.0f32
+    } else {
+        10_000.0f32
+    };
+    let eps = if arch == "qwen2" { 1e-6f32 } else { 1e-5f32 };
+
+    let mut hdr = Vec::new();
+    let push_s = |out: &mut Vec<u8>, s: &str| {
+        out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    };
+    let push_kv_u32 = |out: &mut Vec<u8>, k: &str, v: u32| {
+        push_s(out, k);
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    };
+    let push_kv_f32 = |out: &mut Vec<u8>, k: &str, v: f32| {
+        push_s(out, k);
+        out.extend_from_slice(&6u32.to_le_bytes());
+        out.extend_from_slice(&v.to_le_bytes());
+    };
+
+    hdr.extend_from_slice(&0x4655_4747u32.to_le_bytes()); // "GGUF"
+    hdr.extend_from_slice(&3u32.to_le_bytes());
+    hdr.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+    hdr.extend_from_slice(&15u64.to_le_bytes());
+
+    push_s(&mut hdr, "general.architecture");
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    push_s(&mut hdr, arch);
+    push_kv_u32(&mut hdr, &format!("{arch}.block_count"), n_layers as u32);
+    push_kv_u32(
+        &mut hdr,
+        &format!("{arch}.attention.head_count"),
+        n_heads as u32,
+    );
+    push_kv_u32(
+        &mut hdr,
+        &format!("{arch}.attention.head_count_kv"),
+        n_kv_heads as u32,
+    );
+    push_kv_u32(
+        &mut hdr,
+        &format!("{arch}.attention.key_length"),
+        head_dim as u32,
+    );
+    push_kv_u32(
+        &mut hdr,
+        &format!("{arch}.embedding_length"),
+        embed_dim as u32,
+    );
+    push_kv_u32(
+        &mut hdr,
+        &format!("{arch}.feed_forward_length"),
+        ffn_dim as u32,
+    );
+    push_kv_u32(&mut hdr, &format!("{arch}.vocab_size"), vocab_size as u32);
+    push_kv_f32(
+        &mut hdr,
+        &format!("{arch}.attention.layer_norm_rms_epsilon"),
+        eps,
+    );
+    push_kv_f32(&mut hdr, &format!("{arch}.rope.freq_base"), rope_base);
+
+    push_s(&mut hdr, "tokenizer.ggml.model");
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    push_s(&mut hdr, "llama");
+
+    let mut vocab_tokens: Vec<String> = vec![
+        "<s>".into(),
+        "</s>".into(),
+        "\u{2581}".into(),
+        "\u{2581}hello".into(),
+        "\u{2581}world".into(),
+        "\u{2581}pocket".into(),
+        "\u{2581}npu".into(),
+        "\u{2581}test".into(),
+        ".".into(),
+        ",".into(),
+        "!".into(),
+        "?".into(),
+        "\n".into(),
+        "<0x20>".into(),
+    ];
+    for ch in 'a'..='z' {
+        vocab_tokens.push(ch.to_string());
+    }
+    for ch in '0'..='9' {
+        vocab_tokens.push(ch.to_string());
+    }
+    for word in [
+        "\u{2581}a",
+        "\u{2581}the",
+        "\u{2581}is",
+        "\u{2581}ok",
+        "ing",
+        "ed",
+        "er",
+        "s",
+    ] {
+        vocab_tokens.push(word.into());
+    }
+    while vocab_tokens.len() < vocab_size {
+        vocab_tokens.push(format!("tok{}", vocab_tokens.len()));
+    }
+    vocab_tokens.truncate(vocab_size);
+
+    push_s(&mut hdr, "tokenizer.ggml.tokens");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&8u32.to_le_bytes());
+    hdr.extend_from_slice(&(vocab_size as u64).to_le_bytes());
+    for t in &vocab_tokens {
+        push_s(&mut hdr, t);
+    }
+
+    push_s(&mut hdr, "tokenizer.ggml.scores");
+    hdr.extend_from_slice(&9u32.to_le_bytes());
+    hdr.extend_from_slice(&6u32.to_le_bytes());
+    hdr.extend_from_slice(&(vocab_size as u64).to_le_bytes());
+    for i in 0..vocab_size {
+        let sc = if (3..=7).contains(&i) { 4.0f32 } else { 0.0f32 };
+        hdr.extend_from_slice(&sc.to_le_bytes());
+    }
+
+    push_kv_u32(&mut hdr, "tokenizer.ggml.bos_token_id", 0);
+    push_kv_u32(&mut hdr, "tokenizer.ggml.eos_token_id", 1);
+
+    let mut rel_offset = 0usize;
+    for entry in &entries {
+        push_s(&mut hdr, &entry.name);
+        hdr.extend_from_slice(&(entry.dims.len() as u32).to_le_bytes());
+        for &d in &entry.dims {
+            hdr.extend_from_slice(&d.to_le_bytes());
+        }
+        hdr.extend_from_slice(&entry.ggml_type.to_le_bytes());
+        hdr.extend_from_slice(&(rel_offset as u64).to_le_bytes());
+        let rem = entry.bytes.len() % DEFAULT_GGUF_ALIGNMENT;
+        let aligned_len = if rem == 0 {
+            entry.bytes.len()
+        } else {
+            entry.bytes.len() + (DEFAULT_GGUF_ALIGNMENT - rem)
+        };
+        rel_offset += aligned_len;
+    }
+
+    let hdr_rem = hdr.len() % DEFAULT_GGUF_ALIGNMENT;
+    if hdr_rem != 0 {
+        hdr.resize(hdr.len() + (DEFAULT_GGUF_ALIGNMENT - hdr_rem), 0);
+    }
+
+    for entry in &entries {
+        hdr.extend_from_slice(&entry.bytes);
+        let rem = entry.bytes.len() % DEFAULT_GGUF_ALIGNMENT;
+        if rem != 0 {
+            hdr.resize(hdr.len() + (DEFAULT_GGUF_ALIGNMENT - rem), 0);
+        }
+    }
+
+    let cfg = TransformerConfig {
+        arch: arch.to_string(),
+        rope_style: RopeStyle::from_arch(arch),
+        n_layers,
+        n_heads,
+        n_kv_heads,
+        head_dim,
+        embed_dim,
+        ffn_dim,
+        vocab_size,
+        max_seq_len: 16,
+        rms_norm_eps: eps,
+        rope_freq_base: rope_base,
+        rope_dim: head_dim,
+        tie_word_embeddings: true,
+    };
+
+    SyntheticTransformerFixture {
+        gguf_bytes: hdr,
+        ref_model: RefTransformerFp32 {
+            cfg,
+            token_embd,
+            layers: ref_layers,
+            output_norm,
+        },
+    }
+}
+
+pub struct TempFileGuard {
+    pub path: PathBuf,
+}
+
+impl TempFileGuard {
+    pub fn unique_path(dir: Option<&Path>, suffix: &str) -> PathBuf {
+        let base = dir.map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        base.join(format!("pocketnpu_{}_{nanos}_{suffix}", std::process::id()))
+    }
+
+    pub fn write_temp(dir: Option<&Path>, suffix: &str, bytes: &[u8]) -> std::io::Result<Self> {
+        let path = Self::unique_path(dir, suffix);
+        fs::write(&path, bytes)?;
+        Ok(Self { path })
+    }
+
+    pub fn path_only(dir: Option<&Path>, suffix: &str) -> Self {
+        Self {
+            path: Self::unique_path(dir, suffix),
+        }
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pocketnpu_hw::HardwareProfile;
+
+    #[test]
+    fn transformer_parity_passes_for_llama_qwen2_and_pnpu_pack() {
+        let hw = HardwareProfile::collect();
+        let report = run_transformer_parity_suite(None, &hw.cpu.isa, &hw.memory, None, None)
+            .expect("phase 5 parity suite");
+        assert!(report.all_passed, "{}", format_transformer_report(&report));
+        assert_eq!(report.cases.len(), 4);
+        assert!(report.cases[3].used_pack);
+
+        // Also test single-layer real-probe wrapper directly on the Qwen2 synthetic GGUF.
+        let synth = build_synthetic_transformer_gguf("qwen2", true, SynthPreset::HighQ5KQ6K, 99);
+        let guard = TempFileGuard::write_temp(None, "probe.gguf", &synth.gguf_bytes).unwrap();
+        let guard_str = guard.path.to_string_lossy();
+        let mapped = MappedGgufFile::open(&guard_str, &hw.memory, MemoryGatePolicy::Safe).unwrap();
+        let probe =
+            probe_mapped_gguf_transformer(&mapped, None, KvCacheDtype::Q8_0, 16, None, None)
+                .unwrap();
+        assert!(probe.layer0_passed);
+        assert!(probe.has_qkv_biases);
+        assert!(probe.tie_word_embeddings);
+        assert!(probe.layer0_cosine_vs_fp32_dequant > 0.9999);
+    }
+
+    #[test]
+    fn pack_from_same_layout_different_weights_falls_back_to_raw() {
+        let hw = HardwareProfile::collect();
+        let fixture = |seed| {
+            let model =
+                build_synthetic_transformer_gguf("qwen2", true, SynthPreset::FastQ4KQ80, seed);
+            TempFileGuard::write_temp(None, "identity.gguf", &model.gguf_bytes).unwrap()
+        };
+        let a = fixture(11);
+        let b = fixture(22);
+        let open = |f: &TempFileGuard| {
+            MappedGgufFile::open(
+                &f.path.to_string_lossy(),
+                &hw.memory,
+                MemoryGatePolicy::Safe,
+            )
+            .unwrap()
+        };
+        let source = open(&a);
+        let other = open(&b);
+        assert_eq!(source.file_len(), other.file_len());
+        let file = TempFileGuard::write_temp(None, "identity.pnpu-pack", &[]).unwrap();
+        build_pnpu_pack_sidecar(
+            &source,
+            &file.path,
+            &hw.cpu.isa,
+            &hw.memory,
+            MemoryGatePolicy::Safe,
+        )
+        .unwrap();
+        let pack = MappedPnpuPack::open(
+            &file.path.to_string_lossy(),
+            &hw.memory,
+            MemoryGatePolicy::Safe,
+        )
+        .unwrap();
+        assert!(
+            TransformerModel::bind(&source, Some(&pack))
+                .unwrap()
+                .packed_tensors_bound()
+                > 0
+        );
+        assert_eq!(
+            TransformerModel::bind(&other, Some(&pack))
+                .unwrap()
+                .packed_tensors_bound(),
+            0
+        );
+    }
+
+    #[test]
+    fn chunked_prefill_matches_full_prefill_and_sequential_decode() {
+        let hw = HardwareProfile::collect();
+        let synth = build_synthetic_transformer_gguf("qwen2", true, SynthPreset::FastQ4KQ80, 77);
+        let guard =
+            TempFileGuard::write_temp(None, "chunked_prefill.gguf", &synth.gguf_bytes).unwrap();
+        let guard_str = guard.path.to_string_lossy();
+        let mapped = MappedGgufFile::open(&guard_str, &hw.memory, MemoryGatePolicy::Safe).unwrap();
+        let model = TransformerModel::bind(&mapped, None).unwrap();
+        let cfg = model.config().clone();
+        let tokens = [2usize, 11, 23, 37, 41];
+
+        let mut kv_full = KvCache::new(
+            cfg.n_layers,
+            16,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            KvCacheDtype::Q8_0,
+        )
+        .unwrap();
+        let mut scratch_full = TransformerScratch::new(&cfg, 8);
+        let mut logits_full = vec![0.0f32; cfg.vocab_size];
+        model
+            .forward_tokens_logits(
+                &tokens,
+                0,
+                &mut kv_full,
+                &mut scratch_full,
+                &mut logits_full,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let mut kv_chunk = KvCache::new(
+            cfg.n_layers,
+            16,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            KvCacheDtype::Q8_0,
+        )
+        .unwrap();
+        let mut scratch_chunk = TransformerScratch::new(&cfg, 2); // Forces 2 + 2 + 1 chunked prefill
+        let mut logits_chunk = vec![0.0f32; cfg.vocab_size];
+        model
+            .forward_tokens_logits(
+                &tokens,
+                0,
+                &mut kv_chunk,
+                &mut scratch_chunk,
+                &mut logits_chunk,
+                None,
+                None,
+            )
+            .unwrap();
+
+        let chunk_stats = compute_parity_stats(&logits_full, &logits_chunk);
+        assert!(
+            chunk_stats.cosine_similarity > 0.99999 && chunk_stats.max_abs_err < 1e-3,
+            "chunked vs full prefill mismatch: {:?}",
+            chunk_stats
+        );
+        assert_eq!(kv_chunk.seq_len(), tokens.len());
+
+        let mut kv_seq = KvCache::new(
+            cfg.n_layers,
+            16,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            KvCacheDtype::Q8_0,
+        )
+        .unwrap();
+        let mut scratch_seq = TransformerScratch::new(&cfg, 1);
+        let mut logits_seq = vec![0.0f32; cfg.vocab_size];
+        for (pos, &tok) in tokens.iter().enumerate() {
+            model
+                .forward_tokens_logits(
+                    &[tok],
+                    pos,
+                    &mut kv_seq,
+                    &mut scratch_seq,
+                    &mut logits_seq,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let seq_stats = compute_parity_stats(&logits_full, &logits_seq);
+        assert!(
+            seq_stats.cosine_similarity > 0.9999 && seq_stats.max_abs_err < 2e-3,
+            "sequential decode vs prefill mismatch: {:?}",
+            seq_stats
+        );
+    }
+}
