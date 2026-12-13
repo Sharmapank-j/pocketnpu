@@ -12,6 +12,26 @@ This is an experimental inference engine. The full 35B checkpoint still needs en
 
 Dense chat uses classifier labels for photos. The experimental hybrid pipeline supports compatible vision projectors. Hardware detection alone does not enable accelerated model execution.
 
+## Alpha.7 Android measurements
+
+On 13 December 2026 the POCO X4 Pro ran the same Medimind v2 Q5_K_M GGUF with both engines. Each row shows the median of two runs per engine, alternating execution order after warm-up. Both used greedy sampling, raw prompts, F16 KV and a 256-token context. PocketNPU used its scheduler. llama.cpp used two performance cores and automatic Flash Attention.
+
+| Input → requested output tokens | PocketNPU decode (tok/s) | llama.cpp decode (tok/s) | PocketNPU / llama.cpp wall time (s) | Matching text |
+|---|---:|---:|---:|---:|
+| 5 → 32 | 7.64 | 9.55 | 5.33 / 6.51 | 2/2 |
+| 5 → 128 | 6.98 | 8.53 | 19.47 / 18.48 | 0/2 |
+| 97 → 16 | 6.67 | 8.77 | 8.71 / 9.12 | 0/2 |
+
+Wall time includes process startup, model loading and ADB. CPU frequency limits varied from 1.52 to 2.21 GHz. The longer cases generated different text, so these timings do not establish numerical parity. The [comparison script](scripts/android_compare.py) records commands, hashes, output and device conditions.
+
+Model SHA-256, PocketNPU CLI SHA-256 and llama-completion SHA-256, respectively.
+
+```
+c9d54f3d91224aa2390cc9cb1ac4a9a76c63b7717841128fed689fe33248a84e
+2d9d70ba0d315fe1b5014380b18ef40df11993764bbdb358bd64d2cc16bddb8b
+dadf6f1e0bff4b72621878cd1a966addb843cb7952cd9a4fc83f0ed4341ad296
+```
+
 ## Core Engine Highlights (`0.1.0-alpha.7`)
 
 - **Cross-Platform Runtime (`pocketnpu-hw`, `backend.rs`, `graph.rs`, `distributed.rs`):**
