@@ -1,0 +1,9 @@
+*
+!Cargo.lock
+!Cargo.toml
+!LICENSE-APACHE
+!LICENSE-MIT
+!crates/
+**/*.gguf
+**/*.safetensors
+**/.env*

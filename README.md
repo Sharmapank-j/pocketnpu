@@ -1,10 +1,19 @@
-# PocketNPU — Portable, Storage-Aware AI Inference Engine
+# PocketNPU
 
-> **Your models. Your hardware. Your intelligence.**
+ARM-first local inference for GGUF models, written in Rust. Run the engine from the command line, try it in the Android chat app, or integrate it through the [Android SDK](android/engine), [C API](include/pocketnpu.h) or [Python bindings](python/pocketnpu.py).
 
-PocketNPU (`0.1.0-alpha.7`, dual-licensed `Apache-2.0 OR MIT`) is a lightweight, hardware-agnostic, out-of-core LLM/VLM inference engine written in pure Rust (`pocketnpu-hw`, `pocketnpu-core`, `pocketnpu-vulkan`, `pocketnpu-cli`, `pocketnpu-jni`) with C/C++ ([include/pocketnpu.h](include/pocketnpu.h)), Python ([python/pocketnpu.py](python/pocketnpu.py)), and separated Android Engine SDK (`android/engine` -> `pocketnpu-engine.jar`) + Android App (`com.pocketnpu.app`) bindings.
+[Download alpha.7](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.0-alpha.7) · [Device benchmarks](#alpha7-android-measurements) · [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) · [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
 
----
+## Downloads
+
+| Platform | Artifact | First step |
+| --- | --- | --- |
+| Android 10+ ARM64 | Debug-signed preview APK | Install and select a compatible local GGUF file |
+| Android ARM64 | CLI ZIP | Extract, copy the binary to a writable executable directory and run `./pocketnpu version` |
+| Windows x64 | CLI ZIP | Extract and run `.\pocketnpu.exe version` in PowerShell |
+| Linux x86-64 | [Container build](Dockerfile) | Run `docker build -t pocketnpu .` then `docker run --rm pocketnpu version` |
+
+Verify downloads against `SHA256SUMS` on the release page. Language model weights are supplied separately.
 
 ## Release status
 
