@@ -102,9 +102,9 @@ public final class EngineTurnResult {
 
             return new EngineTurnResult(
                 null,
-                rep.optString("text", ""),
-                rep.optString("stop_reason", ""),
-                rep.optString("arch", ""),
+                optStr(rep, "text", ""),
+                optStr(rep, "stop_reason", ""),
+                optStr(rep, "arch", ""),
                 value.optInt("omitted_turns", 0),
                 rep.optInt("prompt_tokens", 0),
                 rep.optInt("generated_tokens", 0),
@@ -113,9 +113,9 @@ public final class EngineTurnResult {
                 rep.optDouble("ttft_ms", 0.0),
                 rep.optDouble("prefill_tok_per_sec", 0.0),
                 rep.optDouble("decode_tok_per_sec", 0.0),
-                tele.optString("profile", ""),
-                tele.optString("memory_mode", ""),
-                tele.optString("thermal_regime", rep.optString("thermal_regime", "normal")),
+                optStr(tele, "profile", ""),
+                optStr(tele, "memory_mode", ""),
+                optStr(tele, "thermal_regime", optStr(rep, "thermal_regime", "normal")),
                 ts.optLong("expert_requests", 0),
                 ts.optLong("expert_cache_hits", 0),
                 ts.optLong("expert_cache_misses", 0),
@@ -127,8 +127,8 @@ public final class EngineTurnResult {
                 ts.optLong("cache_capacity_bytes", 0),
                 ts.optLong("cache_resident_bytes", 0),
                 tele.optInt("multimodal_tokens_used", 0),
-                tele.optString("mmproj_fallback_note", ""),
-                tele.optString("mtp_disabled_reason", ""),
+                optStr(tele, "mmproj_fallback_note", ""),
+                optStr(tele, "mtp_disabled_reason", ""),
                 tele.optLong("mtp_drafted", 0),
                 tele.optLong("mtp_accepted", 0),
                 tele.optLong("low_memory_reclaimed_bytes", 0),
@@ -142,6 +142,11 @@ public final class EngineTurnResult {
                 "", "", 0, 0, 0, payload
             );
         }
+    }
+
+    private static String optStr(JSONObject obj, String key, String fallback) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return fallback;
+        return obj.optString(key, fallback);
     }
 
     public boolean hasError() {

@@ -87,6 +87,8 @@ public final class MainActivity extends Activity implements EngineCallbacks {
     private SettingsScreen settingsScreen;
 
     private FrameLayout contentHost;
+    private View navBarView;
+    private View navDividerView;
     private final View[] tabViews = new View[Tab.values().length];
     private final LinearLayout[] navItems = new LinearLayout[Tab.values().length];
     private Tab activeTab = Tab.CHAT;
@@ -167,6 +169,13 @@ public final class MainActivity extends Activity implements EngineCallbacks {
                     | WindowInsets.Type.displayCutout());
                 android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 root.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
+                if (!rail && navBarView != null) {
+                    boolean imeOpen = ime.bottom > bars.bottom + dp(80) && activeTab == Tab.CHAT;
+                    navBarView.setVisibility(imeOpen ? View.GONE : View.VISIBLE);
+                    if (navDividerView != null) {
+                        navDividerView.setVisibility(imeOpen ? View.GONE : View.VISIBLE);
+                    }
+                }
                 return WindowInsets.CONSUMED;
             });
         }
@@ -200,18 +209,30 @@ public final class MainActivity extends Activity implements EngineCallbacks {
         }
 
         if (rail) {
+            navBarView = nav;
+            navDividerView = null;
             root.addView(nav, new LinearLayout.LayoutParams(-2, -1));
             View div = new View(this);
             div.setBackgroundColor(tokens.border);
             root.addView(div, new LinearLayout.LayoutParams(Math.max(1, dp(1)), -1));
             root.addView(contentHost, new LinearLayout.LayoutParams(0, -1, 1f));
         } else {
+            navBarView = nav;
+            navDividerView = UiKit.divider(this, tokens);
             root.addView(contentHost, new LinearLayout.LayoutParams(-1, 0, 1f));
-            root.addView(UiKit.divider(this, tokens));
+            root.addView(navDividerView);
             root.addView(nav, new LinearLayout.LayoutParams(-1, -2));
         }
 
         setContentView(root);
+        if (Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController wic = getWindow().getInsetsController();
+            if (wic != null) {
+                int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                    | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                wic.setSystemBarsAppearance(tokens.isDark ? 0 : mask, mask);
+            }
+        }
         updateNavHighlight();
     }
 
@@ -227,9 +248,10 @@ public final class MainActivity extends Activity implements EngineCallbacks {
         iv.setImageDrawable(UiKit.tintedIcon(this, tab.icon, 20, tokens.textSecondary));
         TextView tv = UiKit.label(this, tab.title, 11, tokens.textSecondary, true);
         tv.setSingleLine(true);
+        tv.setGravity(Gravity.CENTER);
         tv.setPadding(0, dp(2), 0, 0);
         item.addView(iv, dp(22), dp(22));
-        item.addView(tv);
+        item.addView(tv, new LinearLayout.LayoutParams(-2, -2));
         return item;
     }
 
@@ -240,8 +262,11 @@ public final class MainActivity extends Activity implements EngineCallbacks {
             if (v != null) v.setVisibility(tab == next ? View.VISIBLE : View.GONE);
         }
         engineScreen.setVisibleMonitoring(next == Tab.ENGINE);
+        serverScreen.setVisibleMonitoring(next == Tab.SERVER);
         if (next == Tab.MODELS) modelsScreen.refreshCatalog();
+        if (next == Tab.ENGINE) engineScreen.syncFromPreferences();
         if (next == Tab.SERVER) serverScreen.refresh();
+        if (next == Tab.SETTINGS) settingsScreen.refresh();
         updateNavHighlight();
     }
 
@@ -320,10 +345,30 @@ public final class MainActivity extends Activity implements EngineCallbacks {
         engine.openSession(spec, this);
     }
 
+    void unloadActiveModel() {
+        preferences.edit().remove("active_bundle_json").apply();
+        engine.unloadModel(this);
+        modelsScreen.refreshCatalog();
+        chatScreen.refreshHeaderAndTelemetry();
+        engineScreen.refreshInferenceStats();
+        serverScreen.refresh();
+    }
+
+    void onOnboardingProfileRecommended(String prevProfile) {
+        engineScreen.syncFromPreferences();
+        String nextProfile = preferences.getString("operating_profile", "balanced");
+        if (engine.activeSpec() != null && !nextProfile.equals(prevProfile)) {
+            reloadSavedModel();
+        }
+    }
+
     @Override
     public void onSessionState(SessionState state, String message) {
         postIfActive(() -> {
             chatScreen.onEngineState(state, message);
+            if (state == SessionState.READY || state == SessionState.ERROR || state == SessionState.IDLE) {
+                modelsScreen.refreshCatalog();
+            }
             if (activeTab == Tab.SERVER) serverScreen.refresh();
             if (activeTab == Tab.ENGINE) engineScreen.refreshInferenceStats();
         });
@@ -386,14 +431,16 @@ public final class MainActivity extends Activity implements EngineCallbacks {
         if (uris.isEmpty()) return;
 
         ArrayList<String> names = new ArrayList<>(uris.size());
+        long[] sizes = new long[uris.size()];
         for (int i = 0; i < uris.size(); i++) {
             Uri u = uris.get(i);
             names.add(fileName(u, "component_" + i + ".gguf"));
+            sizes[i] = fileSize(u);
             try {
                 getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             } catch (SecurityException ignored) {}
         }
-        modelsScreen.handlePickedUris(uris, names);
+        modelsScreen.handlePickedUris(uris, names, sizes);
     }
 
     @Override
@@ -413,6 +460,7 @@ public final class MainActivity extends Activity implements EngineCallbacks {
     @Override
     protected void onPause() {
         engineScreen.setVisibleMonitoring(false);
+        serverScreen.setVisibleMonitoring(false);
         super.onPause();
     }
 
@@ -420,6 +468,7 @@ public final class MainActivity extends Activity implements EngineCallbacks {
     protected void onResume() {
         super.onResume();
         if (activeTab == Tab.ENGINE) engineScreen.setVisibleMonitoring(true);
+        if (activeTab == Tab.SERVER) serverScreen.setVisibleMonitoring(true);
     }
 
     @Override
@@ -442,6 +491,7 @@ public final class MainActivity extends Activity implements EngineCallbacks {
 
     // Accessors and compatibility helpers for existing ChatSettings / PhoneActions
     PocketNpuEngine engine() { return engine; }
+    DesignTokens tokens() { return tokens; }
     SharedPreferences preferences() { return preferences; }
     ChatStorage storage() { return storage; }
     PhoneActions phoneActions() { return phoneActions; }
@@ -457,6 +507,16 @@ public final class MainActivity extends Activity implements EngineCallbacks {
             }
         } catch (RuntimeException ignored) {}
         return fallback;
+    }
+
+    long fileSize(Uri uri) {
+        try (Cursor cursor = getContentResolver().query(
+                uri, new String[] { OpenableColumns.SIZE }, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) {
+                return Math.max(0L, cursor.getLong(0));
+            }
+        } catch (RuntimeException ignored) {}
+        return 0L;
     }
 
     String modelDescription() { return engine.activeModelLabel(); }
@@ -482,7 +542,9 @@ public final class MainActivity extends Activity implements EngineCallbacks {
     }
 
     void showFeedback(String text, boolean error) {
-        if (chatScreen != null) chatScreen.setStatus(text, error);
+        if (chatScreen != null && (activeTab == Tab.CHAT || error)) {
+            chatScreen.setStatus(text, error);
+        }
         Toast.makeText(this, text, Toast.LENGTH_SHORT).show();
     }
 

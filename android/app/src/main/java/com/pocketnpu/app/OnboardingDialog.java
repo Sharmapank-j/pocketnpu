@@ -76,8 +76,10 @@ final class OnboardingDialog {
                 + "NPU: " + hw.npuStatusReason);
 
             OperatingProfile rec = hw.totalRamMiB <= 6500 ? OperatingProfile.LOW_RAM : OperatingProfile.BALANCED;
+            String prev = activity.preferences().getString("operating_profile", "");
             activity.preferences().edit().putString("operating_profile", rec.wireName).apply();
             recBody.setText(rec.title + " selected automatically for " + hw.totalRamMiB + " MiB device RAM.\n" + rec.summary);
+            activity.onOnboardingProfileRecommended(prev);
         }));
 
         importBtn.setOnClickListener(v -> {

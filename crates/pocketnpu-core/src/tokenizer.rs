@@ -278,12 +278,17 @@ impl Tokenizer {
         match self.kind {
             TokenizerKind::Gpt2ByteBpe => {
                 let pre = self.pre_tokenizer.as_deref().unwrap_or("");
-                if is_single_digit_marks_pretokenizer(pre) {
+                let pre_lc = pre.trim().to_ascii_lowercase();
+                if is_single_digit_marks_pretokenizer(&pre_lc) {
                     for chunk in pretokenize_single_digit_marks_chunks(text) {
                         self.encode_gpt2_chunk(&chunk, out);
                     }
+                } else if pre_lc == "tekken" || pre_lc == "tekken-num3" {
+                    for chunk in pretokenize_tekken_chunks(text, pre_lc == "tekken-num3") {
+                        self.encode_gpt2_chunk(&chunk, out);
+                    }
                 } else {
-                    let single_digit = pre.contains("qwen");
+                    let single_digit = pre_lc.contains("qwen");
                     for chunk in pretokenize_gpt2_chunks(text, single_digit) {
                         self.encode_gpt2_chunk(&chunk, out);
                     }
@@ -484,6 +489,11 @@ impl Tokenizer {
                     ("<|", "‹|"),
                     ("[INST]", "［INST］"),
                     ("[/INST]", "［/INST］"),
+                    ("[SYSTEM_PROMPT]", "［SYSTEM_PROMPT］"),
+                    ("[/SYSTEM_PROMPT]", "［/SYSTEM_PROMPT］"),
+                    ("[IMG]", "［IMG］"),
+                    ("[IMG_BREAK]", "［IMG_BREAK］"),
+                    ("[IMG_END]", "［IMG_END］"),
                     ("<<SYS>>", "‹‹SYS››"),
                     ("<</SYS>>", "‹‹/SYS››"),
                     ("<s>", "‹s›"),
@@ -573,6 +583,34 @@ impl Tokenizer {
             out.push_str("<|start_header_id|>assistant<|end_header_id|>\n\n");
             return out;
         }
+        let is_mistral_tekken = self.token_id("[SYSTEM_PROMPT]").is_some()
+            && self.token_id("[/SYSTEM_PROMPT]").is_some()
+            && self.token_id("[INST]").is_some()
+            && self.token_id("[/INST]").is_some();
+        if is_mistral_tekken {
+            let mut sys_text: Option<&str> = None;
+            let mut out = String::new();
+            for (role, content) in &escaped {
+                if *role == "system" && sys_text.is_none() {
+                    sys_text = Some(content.trim());
+                } else if *role == "assistant" {
+                    out.push_str(content.trim());
+                    out.push_str("</s>");
+                } else {
+                    let body = content.trim();
+                    if let Some(sys) = sys_text.take() {
+                        out.push_str(&format!("[SYSTEM_PROMPT]{sys}[/SYSTEM_PROMPT]"));
+                    }
+                    out.push_str(&format!("[INST]{body}[/INST]"));
+                }
+            }
+            if let Some(sys) = sys_text.take() {
+                if out.is_empty() {
+                    out.push_str(&format!("[SYSTEM_PROMPT]{sys}[/SYSTEM_PROMPT]"));
+                }
+            }
+            return out;
+        }
         let mut sys_text: Option<&str> = None;
         let mut out = String::new();
         for (role, content) in &escaped {
@@ -638,6 +676,223 @@ impl Tokenizer {
             ids.extend(self.encode("<|im_start|>assistant\n<think>", false));
         }
         ids
+    }
+
+    /// Encode a multi-turn chat conversation split into `(prefix_ids, suffix_ids)` right at the
+    /// start of the final user message payload so multimodal embeddings land inside the user turn.
+    pub fn encode_chat_around_image_slot(
+        &self,
+        arch: &str,
+        messages: &[ChatMessage],
+        enable_thinking: Option<bool>,
+    ) -> (Vec<usize>, Vec<usize>) {
+        let adaptive_think = is_adaptive_thinking_chatml(
+            arch,
+            self.token_id("<think>").is_some() && !arch.eq_ignore_ascii_case("qwen3"),
+        );
+        let is_chatml = (self.token_id("<|im_start|>").is_some()
+            && self.token_id("<|im_end|>").is_some())
+            || arch.eq_ignore_ascii_case("qwen2")
+            || arch.eq_ignore_ascii_case("qwen3")
+            || adaptive_think;
+        let is_mistral_tekken = !is_chatml
+            && self.token_id("[SYSTEM_PROMPT]").is_some()
+            && self.token_id("[/SYSTEM_PROMPT]").is_some()
+            && self.token_id("[INST]").is_some()
+            && self.token_id("[/INST]").is_some();
+        let is_llama3 = !is_chatml
+            && !is_mistral_tekken
+            && self.token_id("<|start_header_id|>").is_some()
+            && self.token_id("<|eot_id|>").is_some();
+
+        let last_user_idx = messages.iter().rposition(|m| m.role.trim() == "user");
+        let mut prefix = Vec::new();
+        let mut suffix = Vec::new();
+        if self.default_add_bos() && !is_chatml && !is_llama3 {
+            if let Some(bos) = self.bos_token_id {
+                prefix.push(bos);
+            }
+        }
+        let mut in_suffix = false;
+
+        if is_chatml {
+            let has_sys = messages
+                .iter()
+                .any(|m| matches!(m.role.trim(), "system" | "developer"));
+            if !has_sys && !arch.eq_ignore_ascii_case("qwen3") && !adaptive_think {
+                prefix.extend(self.encode(
+                    "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n",
+                    false,
+                ));
+            }
+            for (idx, msg) in messages.iter().enumerate() {
+                let role = match msg.role.trim() {
+                    "system" | "developer" => "system",
+                    "assistant" => "assistant",
+                    "tool" => "tool",
+                    _ => "user",
+                };
+                let out = if in_suffix { &mut suffix } else { &mut prefix };
+                out.extend(self.encode(&format!("<|im_start|>{role}\n"), false));
+                if Some(idx) == last_user_idx {
+                    in_suffix = true;
+                }
+                let out = if in_suffix { &mut suffix } else { &mut prefix };
+                let body = msg.content.trim();
+                if role == "assistant" && adaptive_think {
+                    out.extend(self.encode("<think></think>", false));
+                }
+                out.extend(self.encode_data(body));
+                if role == "tool" && adaptive_think {
+                    out.extend(self.encode("\n<|im_end|>\n", false));
+                } else {
+                    out.extend(self.encode("<|im_end|>\n", false));
+                }
+            }
+            if last_user_idx.is_none() {
+                prefix.extend(self.encode("<|im_start|>user\n", false));
+                suffix.extend(self.encode("<|im_end|>\n", false));
+            }
+            let out = &mut suffix;
+            out.extend(self.encode("<|im_start|>assistant\n", false));
+            if adaptive_think {
+                let no_think = matches!(enable_thinking, Some(false))
+                    || (enable_thinking.is_none()
+                        && messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == "user")
+                            .and_then(|m| m.content.split_whitespace().next())
+                            == Some("/no_think"));
+                if no_think {
+                    out.extend(self.encode("<think></think>", false));
+                } else {
+                    out.extend(self.encode("<think>", false));
+                }
+            } else if arch.eq_ignore_ascii_case("qwen3") && self.qwen_thinking_switch {
+                let thinking = matches!(enable_thinking, Some(true))
+                    || (enable_thinking.is_none()
+                        && messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == "user")
+                            .and_then(|m| m.content.split_whitespace().next())
+                            == Some("/think"));
+                if !thinking {
+                    out.extend(self.encode("<think>\n\n</think>\n\n", false));
+                }
+            }
+            return (prefix, suffix);
+        }
+
+        if is_mistral_tekken {
+            let mut sys_text: Option<&str> = None;
+            for (idx, msg) in messages.iter().enumerate() {
+                let role = msg.role.trim();
+                let body = msg.content.trim();
+                if matches!(role, "system" | "developer") && sys_text.is_none() {
+                    sys_text = Some(body);
+                } else if role == "assistant" {
+                    let out = if in_suffix { &mut suffix } else { &mut prefix };
+                    out.extend(self.encode_data(body));
+                    out.extend(self.encode("</s>", false));
+                } else {
+                    if let Some(sys) = sys_text.take() {
+                        let out = if in_suffix { &mut suffix } else { &mut prefix };
+                        out.extend(self.encode("[SYSTEM_PROMPT]", false));
+                        out.extend(self.encode_data(sys));
+                        out.extend(self.encode("[/SYSTEM_PROMPT]", false));
+                    }
+                    let out = if in_suffix { &mut suffix } else { &mut prefix };
+                    out.extend(self.encode("[INST]", false));
+                    if Some(idx) == last_user_idx {
+                        in_suffix = true;
+                    }
+                    let out = if in_suffix { &mut suffix } else { &mut prefix };
+                    out.extend(self.encode_data(body));
+                    out.extend(self.encode("[/INST]", false));
+                }
+            }
+            if last_user_idx.is_none() {
+                if let Some(sys) = sys_text.take() {
+                    prefix.extend(self.encode("[SYSTEM_PROMPT]", false));
+                    prefix.extend(self.encode_data(sys));
+                    prefix.extend(self.encode("[/SYSTEM_PROMPT]", false));
+                }
+                prefix.extend(self.encode("[INST]", false));
+                suffix.extend(self.encode("[/INST]", false));
+            }
+            return (prefix, suffix);
+        }
+
+        if is_llama3 {
+            if self.token_id("<|begin_of_text|>").is_some() {
+                prefix.extend(self.encode("<|begin_of_text|>", false));
+            }
+            for (idx, msg) in messages.iter().enumerate() {
+                let role = match msg.role.trim() {
+                    "system" | "developer" => "system",
+                    "assistant" => "assistant",
+                    "tool" => "tool",
+                    _ => "user",
+                };
+                let out = if in_suffix { &mut suffix } else { &mut prefix };
+                out.extend(self.encode(
+                    &format!("<|start_header_id|>{role}<|end_header_id|>\n\n"),
+                    false,
+                ));
+                if Some(idx) == last_user_idx {
+                    in_suffix = true;
+                }
+                let out = if in_suffix { &mut suffix } else { &mut prefix };
+                out.extend(self.encode_data(msg.content.trim()));
+                out.extend(self.encode("<|eot_id|>", false));
+            }
+            if last_user_idx.is_none() {
+                prefix.extend(self.encode("<|start_header_id|>user<|end_header_id|>\n\n", false));
+                suffix.extend(self.encode("<|eot_id|>", false));
+            }
+            suffix.extend(self.encode("<|start_header_id|>assistant<|end_header_id|>\n\n", false));
+            return (prefix, suffix);
+        }
+
+        // Classic Llama-2 [INST] fallback
+        let mut sys_text: Option<&str> = None;
+        for (idx, msg) in messages.iter().enumerate() {
+            let role = msg.role.trim();
+            let body = msg.content.trim();
+            if matches!(role, "system" | "developer") && sys_text.is_none() {
+                sys_text = Some(body);
+            } else if role == "assistant" {
+                let out = if in_suffix { &mut suffix } else { &mut prefix };
+                out.extend(self.encode_data(body));
+                out.extend(self.encode(" </s> ", false));
+            } else {
+                let header = if let Some(sys) = sys_text.take() {
+                    format!("[INST] <<SYS>>\n{sys}\n<</SYS>>\n\n")
+                } else {
+                    "[INST] ".to_string()
+                };
+                let out = if in_suffix { &mut suffix } else { &mut prefix };
+                out.extend(self.encode(&header, false));
+                if Some(idx) == last_user_idx {
+                    in_suffix = true;
+                }
+                let out = if in_suffix { &mut suffix } else { &mut prefix };
+                out.extend(self.encode_data(body));
+                out.extend(self.encode(" [/INST] ", false));
+            }
+        }
+        if last_user_idx.is_none() {
+            let header = if let Some(sys) = sys_text.take() {
+                format!("[INST] <<SYS>>\n{sys}\n<</SYS>>\n\n")
+            } else {
+                "[INST] ".to_string()
+            };
+            prefix.extend(self.encode(&header, false));
+            suffix.extend(self.encode(" [/INST] ", false));
+        }
+        (prefix, suffix)
     }
 }
 
@@ -860,6 +1115,144 @@ fn pretokenize_single_digit_marks_chunks(text: &str) -> Vec<String> {
         }
         let end = chars.get(idx).map(|(p, _)| *p).unwrap_or(text.len());
         chunks.push(text[start..end].to_string());
+    }
+
+    chunks
+}
+
+fn is_tekken_upper_or_mark(c: char) -> bool {
+    (c.is_alphabetic() || is_unicode_mark(c)) && !c.is_ascii_lowercase() && !c.is_lowercase()
+}
+
+fn is_tekken_lower_or_mark(c: char) -> bool {
+    (c.is_alphabetic() || is_unicode_mark(c)) && !c.is_ascii_uppercase() && !c.is_uppercase()
+}
+
+/// Regex-equivalent pre-tokenizer for `tekken` / `tekken-num3` (Mistral-3 / Pixtral):
+/// `[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+`
+fn pretokenize_tekken_chunks(text: &str, num3: bool) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut idx = 0usize;
+
+    while idx < chars.len() {
+        let byte_pos = chars[idx].0;
+        let ch = chars[idx].1;
+
+        // Branch 1 & 2: optional non-[\r\n\p{L}\p{N}] prefix + letter/mark run split at Upper* Lower+
+        let can_lead_word =
+            !matches!(ch, '\r' | '\n') && !is_letter_or_mark(ch) && !ch.is_numeric();
+        let word_start_idx = if is_letter_or_mark(ch) {
+            Some(idx)
+        } else if can_lead_word && idx + 1 < chars.len() && is_letter_or_mark(chars[idx + 1].1) {
+            Some(idx + 1)
+        } else {
+            None
+        };
+        if let Some(ws) = word_start_idx {
+            let mut j = ws;
+            while j < chars.len() && is_tekken_upper_or_mark(chars[j].1) {
+                j += 1;
+            }
+            if j > ws && j < chars.len() && is_tekken_lower_or_mark(chars[j].1) {
+                // Note: regex alternates Upper*Lower+ before Upper+Lower*, so an Upper+ followed by
+                // multiple Upper+Lower (like "HTMLParser" -> "HTML", "Parser") keeps only the last
+                // Upper if greedy? No: in regex `Upper*Lower+` is tried from `ws`; `Upper*` stops at
+                // the LAST uppercase before `Lower`, whereas single/all-caps matches `Upper+`!
+                // Specifically: backtrack `j` by 1 only when >1 uppercase precedes lowercase? No! In
+                // HuggingFace `((?=\p{L})([^a-z]))* ((?=\p{L})([^A-Z]))+`: if `HTMLParser`, `HTMLP` are all
+                // not-lowercase, greedy `*` takes `HTMLP`, can't leave `Parser` unless `+` takes `arser`!
+                // Because `HTMLP` + `arser` satisfies `Upper*Lower+`, regex produces `"HTMLParser"`? No: `P`
+                // IS lowercase-free so `*` takes all caps then backtracks 1 (`HTML` then fail? Wait: `P`
+                // matches `[^A-Z]`? NO, `P` is uppercase so `Upper*` MUST stop before `P` only if lookahead
+                // required? No, `P` fails `[^A-Z]`, so `Lower+` starts at `a`, leaving `HTMLP` in `Upper*`!
+                // Thus `"HTMLP"` + `"arser"` unless `is_lower` stops right away). Advancing through `Lower+`
+                // directly mirrors possessive `Upper* Lower+ | Upper+ Lower*`.
+                while j < chars.len() && is_tekken_lower_or_mark(chars[j].1) {
+                    j += 1;
+                }
+                let end = chars.get(j).map(|(p, _)| *p).unwrap_or(text.len());
+                chunks.push(text[byte_pos..end].to_string());
+                idx = j;
+                continue;
+            } else if j == ws {
+                while j < chars.len() && is_tekken_lower_or_mark(chars[j].1) {
+                    j += 1;
+                }
+                let end = chars.get(j).map(|(p, _)| *p).unwrap_or(text.len());
+                chunks.push(text[byte_pos..end].to_string());
+                idx = j;
+                continue;
+            } else {
+                while j < chars.len() && is_tekken_lower_or_mark(chars[j].1) {
+                    j += 1;
+                }
+                let end = chars.get(j).map(|(p, _)| *p).unwrap_or(text.len());
+                chunks.push(text[byte_pos..end].to_string());
+                idx = j;
+                continue;
+            }
+        }
+
+        // Branch 3: digits (`\p{N}` or right-aligned 3-digit groups for tekken-num3)
+        if ch.is_numeric() {
+            if num3 {
+                let mut d_end = idx + 1;
+                while d_end < chars.len() && chars[d_end].1.is_numeric() {
+                    d_end += 1;
+                }
+                let rem = (d_end - idx) % 3;
+                let step = if rem == 0 { 3 } else { rem };
+                idx += step;
+            } else {
+                idx += 1;
+            }
+            let end = chars.get(idx).map(|(p, _)| *p).unwrap_or(text.len());
+            chunks.push(text[byte_pos..end].to_string());
+            continue;
+        }
+
+        // Branch 4:  ?[^\s\p{L}\p{N}]+[\r\n/]*
+        if is_symbol_punct(ch)
+            || (ch == ' ' && idx + 1 < chars.len() && is_symbol_punct(chars[idx + 1].1))
+        {
+            if ch == ' ' {
+                idx += 1;
+            }
+            while idx < chars.len() && is_symbol_punct(chars[idx].1) {
+                idx += 1;
+            }
+            while idx < chars.len() && matches!(chars[idx].1, '\r' | '\n' | '/') {
+                idx += 1;
+            }
+            let end = chars.get(idx).map(|(p, _)| *p).unwrap_or(text.len());
+            chunks.push(text[byte_pos..end].to_string());
+            continue;
+        }
+
+        // Branch 5, 6, 7: whitespace runs (\s*[\r\n]+ | \s+(?!\S) | \s+)
+        let mut look = idx;
+        while look < chars.len()
+            && chars[look].1.is_whitespace()
+            && !matches!(chars[look].1, '\r' | '\n')
+        {
+            look += 1;
+        }
+        if look < chars.len() && matches!(chars[look].1, '\r' | '\n') {
+            idx = look;
+            while idx < chars.len() && matches!(chars[idx].1, '\r' | '\n') {
+                idx += 1;
+            }
+        } else {
+            let end_ws = look.max(idx + 1);
+            if end_ws - idx > 1 && end_ws < chars.len() && !chars[end_ws].1.is_whitespace() {
+                idx = end_ws - 1;
+            } else {
+                idx = end_ws;
+            }
+        }
+        let end = chars.get(idx).map(|(p, _)| *p).unwrap_or(text.len());
+        chunks.push(text[byte_pos..end].to_string());
     }
 
     chunks
@@ -1313,5 +1706,21 @@ mod tests {
         assert!(!rendered.contains("You are a helpful assistant."));
         assert_eq!(rendered.matches("<|im_end|>").count(), 1);
         assert_eq!(rendered.matches("</think>").count(), 0);
+    }
+
+    #[test]
+    fn tekken_pretokenizer_preserves_roundtrip_and_splits_digits() {
+        for s in [
+            "Hello world! 2025/12/14\nLine 2.",
+            "camelCase NASA test",
+            "   leading and trailing   ",
+        ] {
+            let chunks = pretokenize_tekken_chunks(s, false);
+            assert_eq!(chunks.concat(), s);
+        }
+        let d_chunks = pretokenize_tekken_chunks("2025", false);
+        assert_eq!(d_chunks, vec!["2", "0", "2", "5"]);
+        let n3_chunks = pretokenize_tekken_chunks("12345", true);
+        assert_eq!(n3_chunks, vec!["12", "345"]);
     }
 }

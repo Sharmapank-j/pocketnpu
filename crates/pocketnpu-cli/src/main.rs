@@ -1654,6 +1654,10 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
     let use_bundle_session = bundle_mode
         || is_dir_or_url
         || is_hybrid_file
+        || image_path.is_some()
+        || mmproj_path.is_some()
+        || mtp_path.is_some()
+        || ple_path.is_some()
         || profile_overridden
         || mtp_overridden
         || !enable_thinking

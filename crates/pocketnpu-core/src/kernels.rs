@@ -4873,10 +4873,25 @@ pub fn quantized_gemm_batch_shared(
                 }
                 other => {
                     let _ = dequantize_row_to_f32(other, w_row, cols, &mut dequant_scratch);
-                    for m in 0..m_rows {
+                    let mut m = 0usize;
+                    while m + 4 <= m_rows {
+                        let vals = crate::bench::f32_dot_row_4m(
+                            &act_f32_m[m * cols..(m + 1) * cols],
+                            &act_f32_m[(m + 1) * cols..(m + 2) * cols],
+                            &act_f32_m[(m + 2) * cols..(m + 3) * cols],
+                            &act_f32_m[(m + 3) * cols..(m + 4) * cols],
+                            &dequant_scratch,
+                        );
+                        for (k, &v) in vals.iter().enumerate() {
+                            unsafe { *out_ptr.add((m + k) * meta.rows + r) = v };
+                        }
+                        m += 4;
+                    }
+                    while m < m_rows {
                         let val =
                             f32_dot_row(&dequant_scratch, &act_f32_m[m * cols..(m + 1) * cols]);
                         unsafe { *out_ptr.add(m * meta.rows + r) = val };
+                        m += 1;
                     }
                 }
             }

@@ -9,15 +9,21 @@ use std::sync::Arc;
 
 use crate::bundle::{BundleError, ModelBundle};
 use crate::bundle_weights::{read_f32_tensor_from_bundle, BundleWeight, OutOfCoreError};
-use crate::kernels::{ActivationScratch, KernelError};
-use crate::ops::{gelu_inplace, layernorm_into, rope_vision_2d_apply_batch, softmax_inplace};
+use crate::kernels::{
+    quantized_gemm_batch_shared, ActivationScratch, FusedProjection, KernelError,
+};
+use crate::ops::{
+    gelu_inplace, layernorm_into, rmsnorm_into, rope_pixtral_2d_apply_batch,
+    rope_vision_2d_apply_batch, silu_mul_inplace, softmax_inplace,
+};
 use crate::pool::ClusterPool;
+use crate::quant::QuantType;
 use crate::tensor_store::LayerStagingArena;
 
 const DEFAULT_VISION_ROPE_FREQ_BASE: f32 = 10_000.0;
 const DEFAULT_VISION_STAGING_ARENA_BYTES: usize = 32 * 1024 * 1024;
 const DEFAULT_MOBILE_MIN_PIXELS: usize = 112 * 112;
-const DEFAULT_MOBILE_MAX_PIXELS: usize = 512 * 512;
+const DEFAULT_MOBILE_MAX_PIXELS: usize = 336 * 336;
 
 /// Interleaved 8-bit sRGB image passed into the phased vision encoder.
 #[derive(Debug, Clone)]
@@ -83,8 +89,12 @@ pub struct MmprojConfig {
     pub patch_size: usize,
     pub spatial_merge: usize,
     pub image_size: usize,
+    pub preproc_image_size: usize,
+    pub image_min_pixels: usize,
+    pub image_max_pixels: usize,
     pub eps: f32,
     pub use_gelu: bool,
+    pub use_silu: bool,
     pub mean: [f32; 3],
     pub std: [f32; 3],
 }
@@ -106,11 +116,14 @@ impl MmprojConfig {
             .as_deref()
             .unwrap_or("unknown")
             .to_string();
-        if !projector_type.eq_ignore_ascii_case("qwen3vl_merger") {
+        let proj_lc = projector_type.trim().to_ascii_lowercase();
+        let is_pixtral = matches!(proj_lc.as_str(), "pixtral" | "lightonocr");
+        let is_qwen3vl = proj_lc == "qwen3vl_merger";
+        if !is_qwen3vl && !is_pixtral {
             return Err(OutOfCoreError::Bundle(BundleError::IncompatibleComponent {
                 component: mmproj_bundle.primary().source_id.clone(),
                 reason: format!(
-                    "mmproj projector_type '{projector_type}' is unsupported (expected qwen3vl_merger)"
+                    "mmproj projector_type '{projector_type}' is unsupported (supported: qwen3vl_merger, pixtral, lightonocr)"
                 ),
             }));
         }
@@ -146,7 +159,7 @@ impl MmprojConfig {
                 "vision head_dim ({head_dim}) must be a non-zero multiple of 4 for 2D M-RoPE"
             )));
         }
-        let ffn_dim = meta.ffn_dim.ok_or_else(|| {
+        let ffn_dim = meta.clip_vision_ffn_dim.or(meta.ffn_dim).ok_or_else(|| {
             OutOfCoreError::InvalidShape("missing clip.vision.feed_forward_length".into())
         })?;
         if meta.n_layers == 0 {
@@ -154,8 +167,10 @@ impl MmprojConfig {
                 "missing or zero clip.vision.block_count".into(),
             ));
         }
-        let patch_size = meta.clip_patch_size.unwrap_or(16).max(1);
-        let spatial_merge = meta.clip_spatial_merge_size.unwrap_or(2).max(1);
+        let default_patch = if is_pixtral { 14 } else { 16 };
+        let default_merge = if is_pixtral { 1 } else { 2 };
+        let patch_size = meta.clip_patch_size.unwrap_or(default_patch).max(1);
+        let spatial_merge = meta.clip_spatial_merge_size.unwrap_or(default_merge).max(1);
         let image_size = meta
             .clip_image_size
             .unwrap_or(patch_size * spatial_merge * 16);
@@ -190,11 +205,20 @@ impl MmprojConfig {
             patch_size,
             spatial_merge,
             image_size,
+            preproc_image_size: meta.clip_preproc_image_size.unwrap_or(0),
+            image_min_pixels: meta.clip_image_min_pixels.unwrap_or(0),
+            image_max_pixels: meta.clip_image_max_pixels.unwrap_or(0),
             eps: meta.rms_norm_eps.unwrap_or(1e-6),
             use_gelu: meta.clip_use_gelu,
+            use_silu: meta.clip_use_silu,
             mean,
             std,
         })
+    }
+
+    pub fn is_pixtral(&self) -> bool {
+        let lc = self.projector_type.trim().to_ascii_lowercase();
+        matches!(lc.as_str(), "pixtral" | "lightonocr")
     }
 }
 
@@ -276,13 +300,25 @@ impl Qwen3VlVisionEncoder {
         core_weights: Option<&[u32]>,
     ) -> Result<EncodedImageTokens, OutOfCoreError> {
         let cfg = &self.config;
+        let is_pixtral = cfg.is_pixtral();
         let factor = cfg.patch_size * cfg.spatial_merge;
+        let cap_max = if cfg.image_max_pixels > 0 {
+            opts.max_pixels.min(cfg.image_max_pixels)
+        } else {
+            opts.max_pixels
+        };
         let (target_w, target_h) = smart_resize_dims(
             img.width,
             img.height,
             factor,
-            opts.min_pixels.max(factor * factor),
-            opts.max_pixels.max(factor * factor),
+            if cfg.image_size > 0 {
+                opts.min_pixels
+                    .min(cfg.image_size.saturating_mul(cfg.image_size))
+                    .max(factor * factor)
+            } else {
+                opts.min_pixels.max(factor * factor)
+            },
+            cap_max.max(factor * factor),
         )?;
         let planar = resize_and_normalize_rgb(img, target_w, target_h, cfg.mean, cfg.std);
 
@@ -293,19 +329,35 @@ impl Qwen3VlVisionEncoder {
         let n_pos = nx * ny;
         let n_merged = grid_w * grid_h;
 
-        // 1. Patch convolution (+ temporal `.1` dual-frame kernel sum for still images) + 2D pos embd.
-        let mut hidden = self.compute_patch_and_position_embeddings(&planar, target_w, nx, ny)?;
+        // 1. Patch convolution (+ optional temporal `.1` / pos embd / v.pre_ln).
+        let mut hidden = self.compute_patch_and_position_embeddings(
+            &planar,
+            target_w,
+            nx,
+            ny,
+            pool,
+            core_weights,
+        )?;
 
-        // Spatial merge order `(ty, tx, dy, dx)` already gives continuous `[n_pos, 4]` coordinates
-        // matching `rope_vision_2d_apply_batch` (`[y, x, y, x]`).
-        let mut positions_4d = Vec::with_capacity(n_pos);
-        for ty in 0..grid_h {
-            for tx in 0..grid_w {
-                for dy in 0..cfg.spatial_merge {
-                    for dx in 0..cfg.spatial_merge {
-                        let py = ty * cfg.spatial_merge + dy;
-                        let px = tx * cfg.spatial_merge + dx;
-                        positions_4d.push([py, px, py, px]);
+        let mut positions_4d = Vec::with_capacity(if is_pixtral { 0 } else { n_pos });
+        let mut pos_h = Vec::with_capacity(if is_pixtral { n_pos } else { 0 });
+        let mut pos_w = Vec::with_capacity(if is_pixtral { n_pos } else { 0 });
+        if is_pixtral {
+            for py in 0..ny {
+                for px in 0..nx {
+                    pos_h.push(py);
+                    pos_w.push(px);
+                }
+            }
+        } else {
+            for ty in 0..grid_h {
+                for tx in 0..grid_w {
+                    for dy in 0..cfg.spatial_merge {
+                        for dx in 0..cfg.spatial_merge {
+                            let py = ty * cfg.spatial_merge + dy;
+                            let px = tx * cfg.spatial_merge + dx;
+                            positions_4d.push([py, px, py, px]);
+                        }
                     }
                 }
             }
@@ -320,6 +372,7 @@ impl Qwen3VlVisionEncoder {
         let mut attn_acc = vec![0.0f32; n_pos * cfg.n_embd];
         let mut proj_buf = vec![0.0f32; n_pos * cfg.n_embd];
         let mut ffn_h = vec![0.0f32; n_pos * cfg.ffn_dim];
+        let mut ffn_gate_buf = Vec::new();
         let mut scratch = ActivationScratch::default();
         let arena_opt = Some(&self.staging_arena);
 
@@ -329,7 +382,10 @@ impl Qwen3VlVisionEncoder {
                 il,
                 n_pos,
                 opts.resident_weights,
+                is_pixtral,
                 &positions_4d,
+                &pos_h,
+                &pos_w,
                 &mut hidden,
                 &mut ln_buf,
                 &mut qkv_buf,
@@ -339,6 +395,7 @@ impl Qwen3VlVisionEncoder {
                 &mut attn_acc,
                 &mut proj_buf,
                 &mut ffn_h,
+                &mut ffn_gate_buf,
                 arena_opt,
                 &mut scratch,
                 pool,
@@ -346,7 +403,169 @@ impl Qwen3VlVisionEncoder {
             )?;
         }
 
-        // 3. `v.post_ln` + spatial merge projection `mm.0 -> gelu -> mm.2`.
+        if is_pixtral {
+            // 3a. Pixtral / Mistral3 merger (`mm.input_norm -> patch_merger(unfold(c,dy,dx)) -> mm.1 -> gelu -> mm.2 + img_break`).
+            let inp_norm_w =
+                read_optional_f32_vector(&self.mmproj_bundle, "mm.input_norm.weight", cfg.n_embd)?;
+            let inp_norm_b =
+                read_optional_f32_vector(&self.mmproj_bundle, "mm.input_norm.bias", cfg.n_embd)?;
+            if inp_norm_w.is_some() || inp_norm_b.is_some() {
+                for t in 0..n_pos {
+                    let src = &hidden[t * cfg.n_embd..(t + 1) * cfg.n_embd];
+                    let dst = &mut ln_buf[t * cfg.n_embd..(t + 1) * cfg.n_embd];
+                    if inp_norm_b.is_none() {
+                        if let Some(ref w) = inp_norm_w {
+                            rmsnorm_into(src, w, cfg.eps, dst)
+                                .map_err(|e| kernel_err("mm.input_norm", e))?;
+                            continue;
+                        }
+                    }
+                    layernorm_into(
+                        src,
+                        inp_norm_w.as_deref(),
+                        inp_norm_b.as_deref(),
+                        cfg.eps,
+                        dst,
+                    )
+                    .map_err(|e| kernel_err("mm.input_norm", e))?;
+                }
+            } else {
+                ln_buf.copy_from_slice(&hidden);
+            }
+
+            let merger_inp = if self
+                .mmproj_bundle
+                .tensor("mm.patch_merger.weight")
+                .is_some()
+            {
+                let m = cfg.spatial_merge;
+                let merge_dim = cfg.n_embd * m * m;
+                let mut unfold = vec![0.0f32; n_merged * merge_dim];
+                for ty in 0..grid_h {
+                    for tx in 0..grid_w {
+                        let out_t = ty * grid_w + tx;
+                        let dst_tok = &mut unfold[out_t * merge_dim..(out_t + 1) * merge_dim];
+                        for c in 0..cfg.n_embd {
+                            let c_off = c * m * m;
+                            for dy in 0..m {
+                                for dx in 0..m {
+                                    let src_t = (ty * m + dy) * nx + (tx * m + dx);
+                                    dst_tok[c_off + dy * m + dx] = ln_buf[src_t * cfg.n_embd + c];
+                                }
+                            }
+                        }
+                    }
+                }
+                let pm_w = BundleWeight::load(
+                    &self.mmproj_bundle,
+                    "mm.patch_merger.weight",
+                    cfg.n_embd,
+                    merge_dim,
+                    opts.resident_weights,
+                )?;
+                let mut pm_out = vec![0.0f32; n_merged * cfg.n_embd];
+                pm_w.forward_batch(
+                    &unfold,
+                    n_merged,
+                    &mut pm_out,
+                    arena_opt,
+                    &mut scratch,
+                    pool,
+                    core_weights,
+                )?;
+                pm_out
+            } else {
+                std::mem::take(&mut ln_buf)
+            };
+
+            let mm1_loc = self
+                .mmproj_bundle
+                .tensor("mm.1.weight")
+                .ok_or_else(|| OutOfCoreError::MissingTensor("mm.1.weight".into()))?;
+            let mm1_cols = mm1_loc.dims.first().copied().unwrap_or(0) as usize;
+            let mm1_rows = mm1_loc.dims.get(1).copied().unwrap_or(0) as usize;
+            let mm1_w = BundleWeight::load(
+                &self.mmproj_bundle,
+                "mm.1.weight",
+                mm1_rows,
+                mm1_cols,
+                opts.resident_weights,
+            )?;
+            let mm1_b = read_optional_f32_vector(&self.mmproj_bundle, "mm.1.bias", mm1_rows)?;
+            let mut mm1_out = vec![0.0f32; n_merged * mm1_rows];
+            mm1_w.forward_batch(
+                &merger_inp,
+                n_merged,
+                &mut mm1_out,
+                arena_opt,
+                &mut scratch,
+                pool,
+                core_weights,
+            )?;
+            if let Some(ref b) = mm1_b {
+                add_row_bias_inplace(&mut mm1_out, n_merged, mm1_rows, b);
+            }
+            gelu_inplace(&mut mm1_out, true);
+
+            let mm2_w = BundleWeight::load(
+                &self.mmproj_bundle,
+                "mm.2.weight",
+                cfg.projection_dim,
+                mm1_rows,
+                opts.resident_weights,
+            )?;
+            let mm2_b =
+                read_optional_f32_vector(&self.mmproj_bundle, "mm.2.bias", cfg.projection_dim)?;
+            let mut proj_embd = vec![0.0f32; n_merged * cfg.projection_dim];
+            mm2_w.forward_batch(
+                &mm1_out,
+                n_merged,
+                &mut proj_embd,
+                arena_opt,
+                &mut scratch,
+                pool,
+                core_weights,
+            )?;
+            if let Some(ref b) = mm2_b {
+                add_row_bias_inplace(&mut proj_embd, n_merged, cfg.projection_dim, b);
+            }
+
+            let (out_embd, out_tokens) = if self
+                .mmproj_bundle
+                .tensor("v.token_embd.img_break")
+                .is_some()
+                && grid_h > 0
+            {
+                let img_break = read_f32_tensor_from_bundle(
+                    &self.mmproj_bundle,
+                    "v.token_embd.img_break",
+                    cfg.projection_dim,
+                )?;
+                let n_toks = n_merged + grid_h - 1;
+                let mut interleaved = Vec::with_capacity(n_toks * cfg.projection_dim);
+                for ty in 0..grid_h {
+                    let row_start = ty * grid_w * cfg.projection_dim;
+                    let row_end = row_start + grid_w * cfg.projection_dim;
+                    interleaved.extend_from_slice(&proj_embd[row_start..row_end]);
+                    if ty + 1 < grid_h {
+                        interleaved.extend_from_slice(&img_break);
+                    }
+                }
+                (interleaved, n_toks)
+            } else {
+                (proj_embd, n_merged)
+            };
+
+            return Ok(EncodedImageTokens {
+                grid_w,
+                grid_h,
+                n_tokens: out_tokens,
+                embed_dim: cfg.projection_dim,
+                embeddings: out_embd,
+            });
+        }
+
+        // 3b. Qwen3-VL: `v.post_ln` + spatial merge projection `mm.0 -> gelu -> mm.2`.
         let post_w = read_optional_f32_vector(&self.mmproj_bundle, "v.post_ln.weight", cfg.n_embd)?;
         let post_b = read_optional_f32_vector(&self.mmproj_bundle, "v.post_ln.bias", cfg.n_embd)?;
         for t in 0..n_pos {
@@ -417,8 +636,11 @@ impl Qwen3VlVisionEncoder {
         target_w: usize,
         nx: usize,
         ny: usize,
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
     ) -> Result<Vec<f32>, OutOfCoreError> {
         let cfg = &self.config;
+        let is_pixtral = cfg.is_pixtral();
         let p = cfg.patch_size;
         let d = cfg.n_embd;
         let n_pos = nx * ny;
@@ -441,101 +663,150 @@ impl Qwen3VlVisionEncoder {
         }
         let patch_bias = read_optional_f32_vector(&self.mmproj_bundle, "v.patch_embd.bias", d)?;
 
-        let pos_loc = self
-            .mmproj_bundle
-            .tensor("v.position_embd.weight")
-            .ok_or_else(|| OutOfCoreError::MissingTensor("v.position_embd.weight".into()))?;
-        if pos_loc.dims.len() != 2 || pos_loc.dims[0] as usize != d {
-            return Err(OutOfCoreError::InvalidShape(format!(
-                "v.position_embd.weight unexpected dims {:?}",
-                pos_loc.dims
-            )));
+        let mut base_pos_opt: Option<(usize, Vec<f32>)> = None;
+        if let Some(pos_loc) = self.mmproj_bundle.tensor("v.position_embd.weight") {
+            if pos_loc.dims.len() != 2 || pos_loc.dims[0] as usize != d {
+                return Err(OutOfCoreError::InvalidShape(format!(
+                    "v.position_embd.weight unexpected dims {:?}",
+                    pos_loc.dims
+                )));
+            }
+            let n_base_pos = pos_loc.dims[1] as usize;
+            let n_per_side = (n_base_pos as f64).sqrt().round() as usize;
+            if n_per_side == 0 || n_per_side * n_per_side != n_base_pos {
+                return Err(OutOfCoreError::InvalidShape(format!(
+                    "v.position_embd.weight positions ({n_base_pos}) must be a square grid"
+                )));
+            }
+            let base_pos = read_f32_tensor_from_bundle(
+                &self.mmproj_bundle,
+                "v.position_embd.weight",
+                n_base_pos * d,
+            )?;
+            base_pos_opt = Some((n_per_side, base_pos));
         }
-        let n_base_pos = pos_loc.dims[1] as usize;
-        let n_per_side = (n_base_pos as f64).sqrt().round() as usize;
-        if n_per_side == 0 || n_per_side * n_per_side != n_base_pos {
-            return Err(OutOfCoreError::InvalidShape(format!(
-                "v.position_embd.weight positions ({n_base_pos}) must be a square grid"
-            )));
-        }
-        let base_pos = read_f32_tensor_from_bundle(
-            &self.mmproj_bundle,
-            "v.position_embd.weight",
-            n_base_pos * d,
-        )?;
 
         let img_plane = planar_rgb.len() / 3;
         let m = cfg.spatial_merge;
         let gx = nx / m;
         let gy = ny / m;
 
+        let mut patch_mat = vec![0.0f32; n_pos * kernel_per_oc];
         let mut hidden = vec![0.0f32; n_pos * d];
-        let mut patch_vec = vec![0.0f32; kernel_per_oc];
-        let mut tok_idx = 0usize;
+        let mut tok_coords = Vec::with_capacity(n_pos);
 
-        for ty in 0..gy {
-            for tx in 0..gx {
-                for dy in 0..m {
-                    for dx in 0..m {
-                        let py = ty * m + dy;
-                        let px = tx * m + dx;
-                        // Extract [3, p, p] planar patch bytes contiguously for inner dot products.
-                        for c in 0..3 {
-                            let c_base = c * img_plane;
-                            for ky in 0..p {
-                                let src_row = c_base + (py * p + ky) * target_w + px * p;
-                                let dst_row = (c * p + ky) * p;
-                                patch_vec[dst_row..dst_row + p]
-                                    .copy_from_slice(&planar_rgb[src_row..src_row + p]);
-                            }
+        if is_pixtral {
+            for py in 0..ny {
+                for px in 0..nx {
+                    tok_coords.push((px, py));
+                }
+            }
+        } else {
+            for ty in 0..gy {
+                for tx in 0..gx {
+                    for dy in 0..m {
+                        for dx in 0..m {
+                            tok_coords.push((tx * m + dx, ty * m + dy));
                         }
-
-                        // Align-corners bilinear interpolation of base position grid.
-                        let (src_x, src_y) = (
-                            if nx > 1 {
-                                (px as f32) * ((n_per_side - 1) as f32) / ((nx - 1) as f32)
-                            } else {
-                                0.0
-                            },
-                            if ny > 1 {
-                                (py as f32) * ((n_per_side - 1) as f32) / ((ny - 1) as f32)
-                            } else {
-                                0.0
-                            },
-                        );
-                        let x0 = (src_x.floor() as usize).min(n_per_side - 1);
-                        let y0 = (src_y.floor() as usize).min(n_per_side - 1);
-                        let x1 = (x0 + 1).min(n_per_side - 1);
-                        let y1 = (y0 + 1).min(n_per_side - 1);
-                        let fx = src_x - (x0 as f32);
-                        let fy = src_y - (y0 as f32);
-                        let w00 = (1.0 - fx) * (1.0 - fy);
-                        let w01 = fx * (1.0 - fy);
-                        let w10 = (1.0 - fx) * fy;
-                        let w11 = fx * fy;
-                        let p00 = &base_pos[(y0 * n_per_side + x0) * d..][..d];
-                        let p01 = &base_pos[(y0 * n_per_side + x1) * d..][..d];
-                        let p10 = &base_pos[(y1 * n_per_side + x0) * d..][..d];
-                        let p11 = &base_pos[(y1 * n_per_side + x1) * d..][..d];
-
-                        let dst = &mut hidden[tok_idx * d..(tok_idx + 1) * d];
-                        for oc in 0..d {
-                            let kw = &kernel_eff[oc * kernel_per_oc..(oc + 1) * kernel_per_oc];
-                            let mut acc = 0.0f32;
-                            for (a, b) in kw.iter().zip(patch_vec.iter()) {
-                                acc += a * b;
-                            }
-                            if let Some(ref b) = patch_bias {
-                                acc += b[oc];
-                            }
-                            acc += w00 * p00[oc] + w01 * p01[oc] + w10 * p10[oc] + w11 * p11[oc];
-                            dst[oc] = acc;
-                        }
-                        tok_idx += 1;
                     }
                 }
             }
         }
+
+        for (tok_idx, &(px, py)) in tok_coords.iter().enumerate() {
+            let patch_vec = &mut patch_mat[tok_idx * kernel_per_oc..(tok_idx + 1) * kernel_per_oc];
+            for c in 0..3 {
+                let c_base = c * img_plane;
+                for ky in 0..p {
+                    let src_row = c_base + (py * p + ky) * target_w + px * p;
+                    let dst_row = (c * p + ky) * p;
+                    patch_vec[dst_row..dst_row + p]
+                        .copy_from_slice(&planar_rgb[src_row..src_row + p]);
+                }
+            }
+        }
+
+        let kernel_bytes = unsafe {
+            std::slice::from_raw_parts(
+                kernel_eff.as_ptr() as *const u8,
+                std::mem::size_of_val(kernel_eff.as_slice()),
+            )
+        };
+        let mut scratch = ActivationScratch::default();
+        let mut fused = [FusedProjection {
+            quant: QuantType::F32,
+            weights_raw: kernel_bytes,
+            packed_payload: None,
+            packed_stride: 0,
+            rows: d,
+            out_m: &mut hidden,
+        }];
+        quantized_gemm_batch_shared(
+            &patch_mat,
+            kernel_per_oc,
+            n_pos,
+            &mut fused,
+            &mut scratch,
+            pool,
+            core_weights,
+        )
+        .map_err(|e| kernel_err("vit.patch_conv", e))?;
+
+        if let Some(ref b) = patch_bias {
+            add_row_bias_inplace(&mut hidden, n_pos, d, b);
+        }
+
+        if let Some((n_per_side, base_pos)) = base_pos_opt {
+            for (tok_idx, &(px, py)) in tok_coords.iter().enumerate() {
+                let (src_x, src_y) = (
+                    if nx > 1 {
+                        (px as f32) * ((n_per_side - 1) as f32) / ((nx - 1) as f32)
+                    } else {
+                        0.0
+                    },
+                    if ny > 1 {
+                        (py as f32) * ((n_per_side - 1) as f32) / ((ny - 1) as f32)
+                    } else {
+                        0.0
+                    },
+                );
+                let x0 = (src_x.floor() as usize).min(n_per_side - 1);
+                let y0 = (src_y.floor() as usize).min(n_per_side - 1);
+                let x1 = (x0 + 1).min(n_per_side - 1);
+                let y1 = (y0 + 1).min(n_per_side - 1);
+                let fx = src_x - (x0 as f32);
+                let fy = src_y - (y0 as f32);
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w01 = fx * (1.0 - fy);
+                let w10 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                let p00 = &base_pos[(y0 * n_per_side + x0) * d..][..d];
+                let p01 = &base_pos[(y0 * n_per_side + x1) * d..][..d];
+                let p10 = &base_pos[(y1 * n_per_side + x0) * d..][..d];
+                let p11 = &base_pos[(y1 * n_per_side + x1) * d..][..d];
+                let dst = &mut hidden[tok_idx * d..(tok_idx + 1) * d];
+                for oc in 0..d {
+                    dst[oc] += w00 * p00[oc] + w01 * p01[oc] + w10 * p10[oc] + w11 * p11[oc];
+                }
+            }
+        }
+
+        if let Some(pre_w) = read_optional_f32_vector(&self.mmproj_bundle, "v.pre_ln.weight", d)? {
+            let pre_b = read_optional_f32_vector(&self.mmproj_bundle, "v.pre_ln.bias", d)?;
+            let mut norm_row = vec![0.0f32; d];
+            for t in 0..n_pos {
+                let row = &mut hidden[t * d..(t + 1) * d];
+                if is_pixtral && pre_b.is_none() {
+                    rmsnorm_into(row, &pre_w, cfg.eps, &mut norm_row)
+                        .map_err(|e| kernel_err("vit.pre_ln", e))?;
+                } else {
+                    layernorm_into(row, Some(&pre_w), pre_b.as_deref(), cfg.eps, &mut norm_row)
+                        .map_err(|e| kernel_err("vit.pre_ln", e))?;
+                }
+                row.copy_from_slice(&norm_row);
+            }
+        }
+
         Ok(hidden)
     }
 
@@ -545,7 +816,10 @@ impl Qwen3VlVisionEncoder {
         il: usize,
         n_pos: usize,
         resident: bool,
+        is_pixtral: bool,
         positions_4d: &[[usize; 4]],
+        pos_h: &[usize],
+        pos_w: &[usize],
         hidden: &mut [f32],
         ln_buf: &mut [f32],
         qkv_buf: &mut [f32],
@@ -555,6 +829,7 @@ impl Qwen3VlVisionEncoder {
         attn_acc: &mut [f32],
         proj_buf: &mut [f32],
         ffn_h: &mut [f32],
+        ffn_gate_buf: &mut Vec<f32>,
         arena: Option<&LayerStagingArena>,
         scratch: &mut ActivationScratch,
         pool: Option<&ClusterPool>,
@@ -565,90 +840,184 @@ impl Qwen3VlVisionEncoder {
         let hd = cfg.head_dim;
         let nh = cfg.n_heads;
 
-        // 1. Pre-attention LayerNorm + fused QKV projection.
+        // 1. Pre-attention norm (RMSNorm for Pixtral, LayerNorm otherwise).
         let ln1_w =
             read_optional_f32_vector(&self.mmproj_bundle, &format!("v.blk.{il}.ln1.weight"), d)?;
         let ln1_b =
             read_optional_f32_vector(&self.mmproj_bundle, &format!("v.blk.{il}.ln1.bias"), d)?;
         for t in 0..n_pos {
-            layernorm_into(
-                &hidden[t * d..(t + 1) * d],
-                ln1_w.as_deref(),
-                ln1_b.as_deref(),
-                cfg.eps,
-                &mut ln_buf[t * d..(t + 1) * d],
+            let src = &hidden[t * d..(t + 1) * d];
+            let dst = &mut ln_buf[t * d..(t + 1) * d];
+            if is_pixtral && ln1_b.is_none() {
+                if let Some(ref w) = ln1_w {
+                    rmsnorm_into(src, w, cfg.eps, dst).map_err(|e| kernel_err("vit.ln1", e))?;
+                    continue;
+                }
+            }
+            layernorm_into(src, ln1_w.as_deref(), ln1_b.as_deref(), cfg.eps, dst)
+                .map_err(|e| kernel_err("vit.ln1", e))?;
+        }
+
+        if self
+            .mmproj_bundle
+            .tensor(&format!("v.blk.{il}.attn_qkv.weight"))
+            .is_some()
+        {
+            let w_qkv = BundleWeight::load(
+                &self.mmproj_bundle,
+                &format!("v.blk.{il}.attn_qkv.weight"),
+                3 * d,
+                d,
+                resident,
+            )?;
+            let b_qkv = read_optional_f32_vector(
+                &self.mmproj_bundle,
+                &format!("v.blk.{il}.attn_qkv.bias"),
+                3 * d,
+            )?;
+            w_qkv.forward_batch(ln_buf, n_pos, qkv_buf, arena, scratch, pool, core_weights)?;
+            if let Some(ref b) = b_qkv {
+                add_row_bias_inplace(qkv_buf, n_pos, 3 * d, b);
+            }
+            for t in 0..n_pos {
+                let row = &qkv_buf[t * 3 * d..(t + 1) * 3 * d];
+                q_buf[t * d..(t + 1) * d].copy_from_slice(&row[0..d]);
+                k_buf[t * d..(t + 1) * d].copy_from_slice(&row[d..2 * d]);
+                v_buf[t * d..(t + 1) * d].copy_from_slice(&row[2 * d..3 * d]);
+            }
+        } else {
+            let w_q = BundleWeight::load(
+                &self.mmproj_bundle,
+                &format!("v.blk.{il}.attn_q.weight"),
+                d,
+                d,
+                resident,
+            )?;
+            let w_k = BundleWeight::load(
+                &self.mmproj_bundle,
+                &format!("v.blk.{il}.attn_k.weight"),
+                d,
+                d,
+                resident,
+            )?;
+            let w_v = BundleWeight::load(
+                &self.mmproj_bundle,
+                &format!("v.blk.{il}.attn_v.weight"),
+                d,
+                d,
+                resident,
+            )?;
+            let b_q = read_optional_f32_vector(
+                &self.mmproj_bundle,
+                &format!("v.blk.{il}.attn_q.bias"),
+                d,
+            )?;
+            let b_k = read_optional_f32_vector(
+                &self.mmproj_bundle,
+                &format!("v.blk.{il}.attn_k.bias"),
+                d,
+            )?;
+            let b_v = read_optional_f32_vector(
+                &self.mmproj_bundle,
+                &format!("v.blk.{il}.attn_v.bias"),
+                d,
+            )?;
+            w_q.forward_batch(ln_buf, n_pos, q_buf, arena, scratch, pool, core_weights)?;
+            w_k.forward_batch(ln_buf, n_pos, k_buf, arena, scratch, pool, core_weights)?;
+            w_v.forward_batch(ln_buf, n_pos, v_buf, arena, scratch, pool, core_weights)?;
+            if let Some(ref b) = b_q {
+                add_row_bias_inplace(q_buf, n_pos, d, b);
+            }
+            if let Some(ref b) = b_k {
+                add_row_bias_inplace(k_buf, n_pos, d, b);
+            }
+            if let Some(ref b) = b_v {
+                add_row_bias_inplace(v_buf, n_pos, d, b);
+            }
+        }
+
+        if is_pixtral {
+            rope_pixtral_2d_apply_batch(
+                q_buf,
+                n_pos,
+                nh,
+                hd,
+                pos_h,
+                pos_w,
+                DEFAULT_VISION_ROPE_FREQ_BASE,
+                true,
             )
-            .map_err(|e| kernel_err("vit.ln1", e))?;
+            .map_err(|e| kernel_err("vit.rope2d_q", e))?;
+            rope_pixtral_2d_apply_batch(
+                k_buf,
+                n_pos,
+                nh,
+                hd,
+                pos_h,
+                pos_w,
+                DEFAULT_VISION_ROPE_FREQ_BASE,
+                true,
+            )
+            .map_err(|e| kernel_err("vit.rope2d_k", e))?;
+        } else {
+            rope_vision_2d_apply_batch(
+                q_buf,
+                n_pos,
+                nh,
+                hd,
+                positions_4d,
+                DEFAULT_VISION_ROPE_FREQ_BASE,
+            )
+            .map_err(|e| kernel_err("vit.rope_q", e))?;
+            rope_vision_2d_apply_batch(
+                k_buf,
+                n_pos,
+                nh,
+                hd,
+                positions_4d,
+                DEFAULT_VISION_ROPE_FREQ_BASE,
+            )
+            .map_err(|e| kernel_err("vit.rope_k", e))?;
         }
 
-        let w_qkv = BundleWeight::load(
-            &self.mmproj_bundle,
-            &format!("v.blk.{il}.attn_qkv.weight"),
-            3 * d,
-            d,
-            resident,
-        )?;
-        let b_qkv = read_optional_f32_vector(
-            &self.mmproj_bundle,
-            &format!("v.blk.{il}.attn_qkv.bias"),
-            3 * d,
-        )?;
-        w_qkv.forward_batch(ln_buf, n_pos, qkv_buf, arena, scratch, pool, core_weights)?;
-        if let Some(ref b) = b_qkv {
-            add_row_bias_inplace(qkv_buf, n_pos, 3 * d, b);
-        }
-
-        // Unpack [Q(0..d) | K(d..2d) | V(2d..3d)] per token into contiguous [n_pos, n_heads, hd].
-        for t in 0..n_pos {
-            let row = &qkv_buf[t * 3 * d..(t + 1) * 3 * d];
-            q_buf[t * d..(t + 1) * d].copy_from_slice(&row[0..d]);
-            k_buf[t * d..(t + 1) * d].copy_from_slice(&row[d..2 * d]);
-            v_buf[t * d..(t + 1) * d].copy_from_slice(&row[2 * d..3 * d]);
-        }
-
-        rope_vision_2d_apply_batch(
-            q_buf,
-            n_pos,
-            nh,
-            hd,
-            positions_4d,
-            DEFAULT_VISION_ROPE_FREQ_BASE,
-        )
-        .map_err(|e| kernel_err("vit.rope_q", e))?;
-        rope_vision_2d_apply_batch(
-            k_buf,
-            n_pos,
-            nh,
-            hd,
-            positions_4d,
-            DEFAULT_VISION_ROPE_FREQ_BASE,
-        )
-        .map_err(|e| kernel_err("vit.rope_k", e))?;
-
-        // Full bidirectional MHA across `n_pos` patch tokens.
+        // Full bidirectional MHA across `n_pos` patch tokens (parallelized across heads).
         let scale = 1.0f32 / (hd as f32).sqrt();
         attn_acc.fill(0.0);
-        let mut scores = vec![0.0f32; n_pos];
-        for h in 0..nh {
-            for qt in 0..n_pos {
-                let q_vec = &q_buf[qt * d + h * hd..][..hd];
-                for (kt, sc) in scores.iter_mut().enumerate() {
-                    let k_vec = &k_buf[kt * d + h * hd..][..hd];
-                    let mut dot = 0.0f32;
-                    for (&a, &b) in q_vec.iter().zip(k_vec.iter()) {
-                        dot += a * b;
+        let q_ro: &[f32] = q_buf;
+        let k_ro: &[f32] = k_buf;
+        let v_ro: &[f32] = v_buf;
+        let acc_ptr = attn_acc.as_mut_ptr() as usize;
+        let run_heads = |head_range: std::ops::Range<usize>| {
+            let mut scores = vec![0.0f32; n_pos];
+            for h in head_range {
+                for qt in 0..n_pos {
+                    let q_vec = &q_ro[qt * d + h * hd..][..hd];
+                    for (kt, sc) in scores.iter_mut().enumerate() {
+                        let k_vec = &k_ro[kt * d + h * hd..][..hd];
+                        *sc = crate::bench::f32_dot_row(q_vec, k_vec) * scale;
                     }
-                    *sc = dot * scale;
-                }
-                softmax_inplace(&mut scores);
-                let out_head = &mut attn_acc[qt * d + h * hd..][..hd];
-                for (kt, &prob) in scores.iter().enumerate() {
-                    let v_vec = &v_buf[kt * d + h * hd..][..hd];
-                    for (dst, &vv) in out_head.iter_mut().zip(v_vec.iter()) {
-                        *dst += prob * vv;
+                    softmax_inplace(&mut scores);
+                    let out_head = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (acc_ptr as *mut f32).add(qt * d + h * hd),
+                            hd,
+                        )
+                    };
+                    for (kt, &prob) in scores.iter().enumerate() {
+                        let v_vec = &v_ro[kt * d + h * hd..][..hd];
+                        for (dst, &vv) in out_head.iter_mut().zip(v_vec.iter()) {
+                            *dst += prob * vv;
+                        }
                     }
                 }
             }
+        };
+        if let Some(p) = pool {
+            let uniform = [100u32; 64];
+            let w = core_weights.unwrap_or(&uniform[..p.worker_count().min(64)]);
+            p.execute_weighted(nh, w, |_idx, range| run_heads(range));
+        } else {
+            run_heads(0..nh);
         }
 
         let w_out = BundleWeight::load(
@@ -676,22 +1045,28 @@ impl Qwen3VlVisionEncoder {
             *h += p;
         }
 
-        // 2. Post-attention LayerNorm + ViT MLP (`ffn_up -> gelu -> ffn_down`).
+        // 2. Post-attention norm + ViT FFN (SwiGLU when `ffn_gate.weight` exists, else GELU/SiLU MLP).
         let ln2_w =
             read_optional_f32_vector(&self.mmproj_bundle, &format!("v.blk.{il}.ln2.weight"), d)?;
         let ln2_b =
             read_optional_f32_vector(&self.mmproj_bundle, &format!("v.blk.{il}.ln2.bias"), d)?;
         for t in 0..n_pos {
-            layernorm_into(
-                &hidden[t * d..(t + 1) * d],
-                ln2_w.as_deref(),
-                ln2_b.as_deref(),
-                cfg.eps,
-                &mut ln_buf[t * d..(t + 1) * d],
-            )
-            .map_err(|e| kernel_err("vit.ln2", e))?;
+            let src = &hidden[t * d..(t + 1) * d];
+            let dst = &mut ln_buf[t * d..(t + 1) * d];
+            if is_pixtral && ln2_b.is_none() {
+                if let Some(ref w) = ln2_w {
+                    rmsnorm_into(src, w, cfg.eps, dst).map_err(|e| kernel_err("vit.ln2", e))?;
+                    continue;
+                }
+            }
+            layernorm_into(src, ln2_w.as_deref(), ln2_b.as_deref(), cfg.eps, dst)
+                .map_err(|e| kernel_err("vit.ln2", e))?;
         }
 
+        let has_gate = self
+            .mmproj_bundle
+            .tensor(&format!("v.blk.{il}.ffn_gate.weight"))
+            .is_some();
         let w_up = BundleWeight::load(
             &self.mmproj_bundle,
             &format!("v.blk.{il}.ffn_up.weight"),
@@ -708,7 +1083,53 @@ impl Qwen3VlVisionEncoder {
         if let Some(ref b) = b_up {
             add_row_bias_inplace(ffn_h, n_pos, cfg.ffn_dim, b);
         }
-        gelu_inplace(ffn_h, cfg.use_gelu);
+
+        let down_inp: &[f32] = if has_gate {
+            ffn_gate_buf.resize(n_pos * cfg.ffn_dim, 0.0);
+            let w_gate = BundleWeight::load(
+                &self.mmproj_bundle,
+                &format!("v.blk.{il}.ffn_gate.weight"),
+                cfg.ffn_dim,
+                d,
+                resident,
+            )?;
+            let b_gate = read_optional_f32_vector(
+                &self.mmproj_bundle,
+                &format!("v.blk.{il}.ffn_gate.bias"),
+                cfg.ffn_dim,
+            )?;
+            w_gate.forward_batch(
+                ln_buf,
+                n_pos,
+                ffn_gate_buf,
+                arena,
+                scratch,
+                pool,
+                core_weights,
+            )?;
+            if let Some(ref b) = b_gate {
+                add_row_bias_inplace(ffn_gate_buf, n_pos, cfg.ffn_dim, b);
+            }
+            if cfg.use_silu || !is_pixtral && !cfg.use_gelu {
+                silu_mul_inplace(ffn_gate_buf, ffn_h).map_err(|e| kernel_err("vit.swiglu", e))?;
+            } else {
+                gelu_inplace(ffn_gate_buf, cfg.use_gelu);
+                for (g, &u) in ffn_gate_buf.iter_mut().zip(ffn_h.iter()) {
+                    *g *= u;
+                }
+            }
+            ffn_gate_buf.as_slice()
+        } else {
+            if cfg.use_silu {
+                for x in ffn_h.iter_mut() {
+                    let v = *x;
+                    *x = v / (1.0 + (-v).exp());
+                }
+            } else {
+                gelu_inplace(ffn_h, cfg.use_gelu);
+            }
+            ffn_h
+        };
 
         let w_down = BundleWeight::load(
             &self.mmproj_bundle,
@@ -719,7 +1140,15 @@ impl Qwen3VlVisionEncoder {
         )?;
         let b_down =
             read_optional_f32_vector(&self.mmproj_bundle, &format!("v.blk.{il}.ffn_down.bias"), d)?;
-        w_down.forward_batch(ffn_h, n_pos, proj_buf, arena, scratch, pool, core_weights)?;
+        w_down.forward_batch(
+            down_inp,
+            n_pos,
+            proj_buf,
+            arena,
+            scratch,
+            pool,
+            core_weights,
+        )?;
         if let Some(ref b) = b_down {
             add_row_bias_inplace(proj_buf, n_pos, d, b);
         }
@@ -796,23 +1225,33 @@ pub fn prepare_multimodal_prompt(
             } => {
                 if encoded.embed_dim != embed_dim
                     || encoded.embeddings.len() != encoded.n_tokens * embed_dim
-                    || encoded.grid_w * encoded.grid_h != encoded.n_tokens
                 {
                     return Err(OutOfCoreError::InvalidShape(
                         "encoded visual embeddings geometry mismatch".into(),
                     ));
                 }
-                for iy in 0..encoded.grid_h {
-                    for ix in 0..encoded.grid_w {
-                        let idx = iy * encoded.grid_w + ix;
+                if encoded.grid_w * encoded.grid_h == encoded.n_tokens {
+                    for iy in 0..encoded.grid_h {
+                        for ix in 0..encoded.grid_w {
+                            let idx = iy * encoded.grid_w + ix;
+                            token_ids.push(*image_token_id);
+                            pos_ids_4d.push([cur_pos, cur_pos + iy, cur_pos + ix, 0]);
+                            input_embeddings.extend_from_slice(
+                                &encoded.embeddings[idx * embed_dim..(idx + 1) * embed_dim],
+                            );
+                        }
+                    }
+                    cur_pos += encoded.grid_w.max(encoded.grid_h).max(1);
+                } else {
+                    for idx in 0..encoded.n_tokens {
                         token_ids.push(*image_token_id);
-                        pos_ids_4d.push([cur_pos, cur_pos + iy, cur_pos + ix, 0]);
+                        pos_ids_4d.push([cur_pos, cur_pos, cur_pos, cur_pos]);
                         input_embeddings.extend_from_slice(
                             &encoded.embeddings[idx * embed_dim..(idx + 1) * embed_dim],
                         );
+                        cur_pos += 1;
                     }
                 }
-                cur_pos += encoded.grid_w.max(encoded.grid_h).max(1);
             }
         }
     }
@@ -1917,5 +2356,371 @@ mod tests {
             cfg.projection_dim,
             mdim,
         ))
+    }
+
+    #[test]
+    fn pixtral_vit_merger_and_img_break_match_scalar_reference() {
+        use crate::ops::{
+            gelu_erf_f32, rmsnorm_into, rope_pixtral_2d_apply_batch, silu_mul_inplace,
+        };
+
+        let dir = std::env::temp_dir().join("pnpu_pixtral_vlm_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mm_path = dir.join("mmproj-pixtral.gguf");
+
+        let proj_dim = 16usize;
+        let embd = 8usize;
+        let heads = 2usize;
+        let ffn = 16usize;
+        let p = 2usize;
+        let merge = 2usize;
+        let inter_dim = 12usize;
+        let merge_dim = embd * merge * merge;
+
+        let mut tensors = Vec::new();
+        tensors.push(RawTensor {
+            name: "v.patch_embd.weight".into(),
+            dims: vec![p as u64, p as u64, 3, embd as u64],
+            qtype: 0,
+            bytes: to_f32_bytes(&mk_vec(embd * 3 * p * p, 0.25, 11)),
+        });
+        tensors.push(RawTensor {
+            name: "v.pre_ln.weight".into(),
+            dims: vec![embd as u64],
+            qtype: 0,
+            bytes: to_f32_bytes(&vec![1.05f32; embd]),
+        });
+        for (suffix, dims, seed, unit) in [
+            ("ln1.weight", vec![embd as u64], 20, true),
+            ("attn_q.weight", vec![embd as u64, embd as u64], 21, false),
+            ("attn_k.weight", vec![embd as u64, embd as u64], 22, false),
+            ("attn_v.weight", vec![embd as u64, embd as u64], 23, false),
+            ("attn_out.weight", vec![embd as u64, embd as u64], 24, false),
+            ("ln2.weight", vec![embd as u64], 25, true),
+            ("ffn_gate.weight", vec![embd as u64, ffn as u64], 26, false),
+            ("ffn_up.weight", vec![embd as u64, ffn as u64], 27, false),
+            ("ffn_down.weight", vec![ffn as u64, embd as u64], 28, false),
+        ] {
+            let n: usize = dims.iter().map(|&d| d as usize).product();
+            let v = if unit {
+                vec![1.0f32; n]
+            } else {
+                mk_vec(n, 0.2, seed)
+            };
+            tensors.push(RawTensor {
+                name: format!("v.blk.0.{suffix}"),
+                dims,
+                qtype: 0,
+                bytes: to_f32_bytes(&v),
+            });
+        }
+        tensors.push(RawTensor {
+            name: "mm.input_norm.weight".into(),
+            dims: vec![embd as u64],
+            qtype: 0,
+            bytes: to_f32_bytes(&vec![0.95f32; embd]),
+        });
+        tensors.push(RawTensor {
+            name: "mm.patch_merger.weight".into(),
+            dims: vec![merge_dim as u64, embd as u64],
+            qtype: 0,
+            bytes: to_f32_bytes(&mk_vec(embd * merge_dim, 0.2, 30)),
+        });
+        tensors.push(RawTensor {
+            name: "mm.1.weight".into(),
+            dims: vec![embd as u64, inter_dim as u64],
+            qtype: 0,
+            bytes: to_f32_bytes(&mk_vec(inter_dim * embd, 0.2, 31)),
+        });
+        tensors.push(RawTensor {
+            name: "mm.2.weight".into(),
+            dims: vec![inter_dim as u64, proj_dim as u64],
+            qtype: 0,
+            bytes: to_f32_bytes(&mk_vec(proj_dim * inter_dim, 0.2, 32)),
+        });
+        let img_break_vec = mk_vec(proj_dim, 0.3, 33);
+        tensors.push(RawTensor {
+            name: "v.token_embd.img_break".into(),
+            dims: vec![proj_dim as u64],
+            qtype: 0,
+            bytes: to_f32_bytes(&img_break_vec),
+        });
+
+        let kv_str = |s: &str| {
+            let mut v = Vec::new();
+            push_str(&mut v, s);
+            v
+        };
+        let kv = vec![
+            ("general.architecture", 8, kv_str("clip")),
+            ("general.type", 8, kv_str("mmproj")),
+            ("clip.has_vision_encoder", 7, vec![1]),
+            ("clip.projector_type", 8, kv_str("pixtral")),
+            ("clip.use_silu", 7, vec![1]),
+            (
+                "clip.vision.projection_dim",
+                4,
+                (proj_dim as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "clip.vision.embedding_length",
+                4,
+                (embd as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "clip.vision.attention.head_count",
+                4,
+                (heads as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "clip.vision.feed_forward_length",
+                4,
+                (ffn as u32).to_le_bytes().to_vec(),
+            ),
+            ("clip.vision.block_count", 4, 1u32.to_le_bytes().to_vec()),
+            (
+                "clip.vision.patch_size",
+                4,
+                (p as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "clip.vision.spatial_merge_size",
+                4,
+                (merge as u32).to_le_bytes().to_vec(),
+            ),
+            ("clip.vision.image_size", 4, 16u32.to_le_bytes().to_vec()),
+            (
+                "clip.vision.image_mean",
+                9,
+                encode_f32_arr(&[0.5, 0.5, 0.5]),
+            ),
+            ("clip.vision.image_std", 9, encode_f32_arr(&[0.5, 0.5, 0.5])),
+        ];
+        write_test_gguf(&mm_path, &kv, &tensors).unwrap();
+
+        let provider: Arc<dyn crate::storage_provider::StorageProvider> =
+            Arc::new(crate::storage_provider::LocalFileStorageProvider::open(&mm_path).unwrap());
+        let meta = crate::gguf::read_gguf_meta(mm_path.to_str().unwrap()).unwrap();
+        let comp = crate::bundle::BundleComponent {
+            role: crate::bundle::BundleComponentRole::MultimodalProjector,
+            source_id: mm_path.to_string_lossy().into_owned(),
+            provider,
+            meta,
+            is_lazy_optional: true,
+            discovery_note: "test".into(),
+        };
+        let mm_bundle = ModelBundle::from_single_component(comp).unwrap();
+        let enc = Qwen3VlVisionEncoder::open_component_bundle(
+            mm_bundle.clone(),
+            proj_dim,
+            2 * 1024 * 1024,
+        )
+        .expect("open pixtral mmproj");
+        assert!(enc.config.is_pixtral());
+
+        // 12x8 RGB image -> nx=6, ny=4 -> grid_w=3, grid_h=2 -> n_merged=6 + 1 img_break = 7 tokens!
+        let (w, h) = (12usize, 8usize);
+        let mut pixels = Vec::with_capacity(w * h * 3);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.push(((x * 19 + y * 11) % 256) as u8);
+                pixels.push(((y * 23 + x * 7) % 256) as u8);
+                pixels.push(((x * 13 + y * 17 + 30) % 256) as u8);
+            }
+        }
+        let img = RgbImageInput::new(w, h, pixels).unwrap();
+        let opts = VisionEncodeOptions {
+            min_pixels: 4 * 4,
+            max_pixels: 64 * 64,
+            staging_arena_bytes: 2 * 1024 * 1024,
+            resident_weights: false,
+        };
+        let out = enc.encode_image(&img, opts, None, None).unwrap();
+        assert_eq!(out.grid_w, 3);
+        assert_eq!(out.grid_h, 2);
+        assert_eq!(out.n_tokens, 7); // 3*2 + (2 - 1) img_break tokens
+
+        // Scalar reference check
+        let mm_ref = |w_name: &str, inp: &[f32], rows: usize, cols: usize, m_rows: usize| {
+            let wm = read_f32_tensor_from_bundle(&mm_bundle, w_name, rows * cols).unwrap();
+            let mut o = vec![0.0f32; m_rows * rows];
+            for mr in 0..m_rows {
+                for r in 0..rows {
+                    let mut acc = 0.0f32;
+                    for c in 0..cols {
+                        acc += wm[r * cols + c] * inp[mr * cols + c];
+                    }
+                    o[mr * rows + r] = acc;
+                }
+            }
+            o
+        };
+        let planar = resize_and_normalize_rgb(&img, w, h, enc.config.mean, enc.config.std);
+        let k_w = read_f32_tensor_from_bundle(&mm_bundle, "v.patch_embd.weight", embd * 3 * p * p)
+            .unwrap();
+        let pre_w = read_f32_tensor_from_bundle(&mm_bundle, "v.pre_ln.weight", embd).unwrap();
+        let nx = w / p;
+        let ny = h / p;
+        let n_pos = nx * ny;
+        let mut ref_h = vec![0.0f32; n_pos * embd];
+        let mut pos_h = Vec::with_capacity(n_pos);
+        let mut pos_w = Vec::with_capacity(n_pos);
+        for py in 0..ny {
+            for px in 0..nx {
+                let ti = py * nx + px;
+                pos_h.push(py);
+                pos_w.push(px);
+                let mut pv = vec![0.0f32; 3 * p * p];
+                for c in 0..3 {
+                    for ky in 0..p {
+                        for kx in 0..p {
+                            pv[(c * p + ky) * p + kx] =
+                                planar[c * (w * h) + (py * p + ky) * w + px * p + kx];
+                        }
+                    }
+                }
+                let mut tmp = vec![0.0f32; embd];
+                for oc in 0..embd {
+                    tmp[oc] = k_w[oc * 3 * p * p..(oc + 1) * 3 * p * p]
+                        .iter()
+                        .zip(&pv)
+                        .map(|(&a, &b)| a * b)
+                        .sum();
+                }
+                rmsnorm_into(
+                    &tmp,
+                    &pre_w,
+                    enc.config.eps,
+                    &mut ref_h[ti * embd..(ti + 1) * embd],
+                )
+                .unwrap();
+            }
+        }
+        let ln1w = read_f32_tensor_from_bundle(&mm_bundle, "v.blk.0.ln1.weight", embd).unwrap();
+        let mut ln1 = vec![0.0f32; n_pos * embd];
+        for ti in 0..n_pos {
+            rmsnorm_into(
+                &ref_h[ti * embd..(ti + 1) * embd],
+                &ln1w,
+                enc.config.eps,
+                &mut ln1[ti * embd..(ti + 1) * embd],
+            )
+            .unwrap();
+        }
+        let mut q = mm_ref("v.blk.0.attn_q.weight", &ln1, embd, embd, n_pos);
+        let mut k = mm_ref("v.blk.0.attn_k.weight", &ln1, embd, embd, n_pos);
+        let v = mm_ref("v.blk.0.attn_v.weight", &ln1, embd, embd, n_pos);
+        let hd = embd / heads;
+        rope_pixtral_2d_apply_batch(&mut q, n_pos, heads, hd, &pos_h, &pos_w, 10000.0, true)
+            .unwrap();
+        rope_pixtral_2d_apply_batch(&mut k, n_pos, heads, hd, &pos_h, &pos_w, 10000.0, true)
+            .unwrap();
+        let mut attn = vec![0.0f32; n_pos * embd];
+        let scale = 1.0 / (hd as f32).sqrt();
+        for h_i in 0..heads {
+            for qt in 0..n_pos {
+                let mut sc: Vec<f32> = (0..n_pos)
+                    .map(|kt| {
+                        q[qt * embd + h_i * hd..][..hd]
+                            .iter()
+                            .zip(&k[kt * embd + h_i * hd..][..hd])
+                            .map(|(&a, &b)| a * b)
+                            .sum::<f32>()
+                            * scale
+                    })
+                    .collect();
+                softmax_inplace(&mut sc);
+                for kt in 0..n_pos {
+                    for j in 0..hd {
+                        attn[qt * embd + h_i * hd + j] += sc[kt] * v[kt * embd + h_i * hd + j];
+                    }
+                }
+            }
+        }
+        let ao = mm_ref("v.blk.0.attn_out.weight", &attn, embd, embd, n_pos);
+        for (x, y) in ref_h.iter_mut().zip(&ao) {
+            *x += y;
+        }
+        let ln2w = read_f32_tensor_from_bundle(&mm_bundle, "v.blk.0.ln2.weight", embd).unwrap();
+        let mut ln2 = vec![0.0f32; n_pos * embd];
+        for ti in 0..n_pos {
+            rmsnorm_into(
+                &ref_h[ti * embd..(ti + 1) * embd],
+                &ln2w,
+                enc.config.eps,
+                &mut ln2[ti * embd..(ti + 1) * embd],
+            )
+            .unwrap();
+        }
+        let mut gate = mm_ref("v.blk.0.ffn_gate.weight", &ln2, ffn, embd, n_pos);
+        let up = mm_ref("v.blk.0.ffn_up.weight", &ln2, ffn, embd, n_pos);
+        silu_mul_inplace(&mut gate, &up).unwrap();
+        let fo = mm_ref("v.blk.0.ffn_down.weight", &gate, embd, ffn, n_pos);
+        for (x, y) in ref_h.iter_mut().zip(&fo) {
+            *x += y;
+        }
+        let inw = read_f32_tensor_from_bundle(&mm_bundle, "mm.input_norm.weight", embd).unwrap();
+        let mut post = vec![0.0f32; n_pos * embd];
+        for ti in 0..n_pos {
+            rmsnorm_into(
+                &ref_h[ti * embd..(ti + 1) * embd],
+                &inw,
+                enc.config.eps,
+                &mut post[ti * embd..(ti + 1) * embd],
+            )
+            .unwrap();
+        }
+        let n_m = (nx / merge) * (ny / merge);
+        let mut unf = vec![0.0f32; n_m * merge_dim];
+        for ty in 0..(ny / merge) {
+            for tx in 0..(nx / merge) {
+                let ot = ty * (nx / merge) + tx;
+                for c in 0..embd {
+                    for dy in 0..merge {
+                        for dx in 0..merge {
+                            unf[ot * merge_dim + c * merge * merge + dy * merge + dx] =
+                                post[((ty * merge + dy) * nx + tx * merge + dx) * embd + c];
+                        }
+                    }
+                }
+            }
+        }
+        let pm = mm_ref("mm.patch_merger.weight", &unf, embd, merge_dim, n_m);
+        let mut m1 = mm_ref("mm.1.weight", &pm, inter_dim, embd, n_m);
+        for v in &mut m1 {
+            *v = gelu_erf_f32(*v);
+        }
+        let m2 = mm_ref("mm.2.weight", &m1, proj_dim, inter_dim, n_m);
+        let mut ref_out = Vec::new();
+        for ty in 0..(ny / merge) {
+            let gw = nx / merge;
+            ref_out.extend_from_slice(&m2[ty * gw * proj_dim..(ty + 1) * gw * proj_dim]);
+            if ty + 1 < ny / merge {
+                ref_out.extend_from_slice(&img_break_vec);
+            }
+        }
+        assert_eq!(out.embeddings.len(), ref_out.len());
+        let dot: f64 = out
+            .embeddings
+            .iter()
+            .zip(&ref_out)
+            .map(|(&a, &b)| (a as f64) * (b as f64))
+            .sum();
+        let n1: f64 = out
+            .embeddings
+            .iter()
+            .map(|&a| (a as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let n2: f64 = ref_out
+            .iter()
+            .map(|&b| (b as f64).powi(2))
+            .sum::<f64>()
+            .sqrt();
+        let cos = dot / (n1 * n2).max(1e-12);
+        assert!(cos > 0.9999, "Pixtral ViT parity cos={cos} < 0.9999");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

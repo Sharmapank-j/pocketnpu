@@ -634,10 +634,11 @@ fn headers_belong_together(
     kind: GgufComponentKind,
 ) -> bool {
     match kind {
-        GgufComponentKind::MultimodalProjector => match (&base.model_name, &other.model_name) {
-            (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-            _ => match (base.embed_dim, other.clip_projection_dim) {
-                (Some(e), Some(p)) => e == p,
+        GgufComponentKind::MultimodalProjector => match (base.embed_dim, other.clip_projection_dim)
+        {
+            (Some(e), Some(p)) => e == p,
+            _ => match (&base.model_name, &other.model_name) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
                 _ => true,
             },
         },
@@ -1313,5 +1314,59 @@ mod tests {
         .expect("archless secondary PLE shard with padded rows must validate");
         assert_eq!(bundle.shard_indices.len(), 2);
         assert!(bundle.tensor("per_layer_token_embd.weight").is_some());
+    }
+
+    #[test]
+    fn mmproj_pairs_by_projection_dim_even_when_general_names_differ() {
+        let primary = build_gguf_blob(
+            vec![
+                ("general.architecture", 8, kv_str("mistral3")),
+                ("general.name", 8, kv_str("Ministral-3-3B-Instruct-2512")),
+                ("mistral3.block_count", 4, 2u32.to_le_bytes().to_vec()),
+                ("mistral3.embedding_length", 4, 64u32.to_le_bytes().to_vec()),
+                (
+                    "mistral3.attention.head_count",
+                    4,
+                    4u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "mistral3.attention.head_count_kv",
+                    4,
+                    2u32.to_le_bytes().to_vec(),
+                ),
+                (
+                    "mistral3.attention.key_length",
+                    4,
+                    16u32.to_le_bytes().to_vec(),
+                ),
+            ],
+            vec![("token_embd.weight", vec![64, 16], 0, 64 * 16 * 4)],
+        );
+        let mm_diff_name = build_gguf_blob(
+            vec![
+                ("general.architecture", 8, kv_str("clip")),
+                ("general.type", 8, kv_str("mmproj")),
+                ("general.name", 8, kv_str("pixtral-vision-projector-v2")),
+                ("clip.has_vision_encoder", 7, vec![1]),
+                ("clip.projector_type", 8, kv_str("pixtral")),
+                (
+                    "clip.vision.projection_dim",
+                    4,
+                    64u32.to_le_bytes().to_vec(),
+                ),
+                ("clip.vision.block_count", 4, 1u32.to_le_bytes().to_vec()),
+            ],
+            vec![("v.blk.0.ln1.weight", vec![32], 0, 32 * 4)],
+        );
+        let bundle = ModelBundle::discover_and_validate(&BundleInputSpec {
+            extra_providers: vec![
+                Arc::new(InMemoryStorageProvider::new("model.gguf", primary)),
+                Arc::new(InMemoryStorageProvider::new("mmproj.gguf", mm_diff_name)),
+            ],
+            discover_siblings: false,
+            ..Default::default()
+        })
+        .expect("mmproj with matching projection_dim should pair despite differing general.name");
+        assert!(bundle.mmproj().is_some());
     }
 }

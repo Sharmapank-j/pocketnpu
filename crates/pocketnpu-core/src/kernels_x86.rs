@@ -98,6 +98,103 @@ pub unsafe fn f32_dot_row_avx2_fma(a: &[f32], b: &[f32]) -> f32 {
     sum
 }
 
+/// 4-row-reusing AVX2 + FMA FP32 dot product loading `b` once for 4 activation rows (`a0..a3`).
+///
+/// # Safety
+/// Caller must ensure `is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma")` holds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub unsafe fn f32_dot_row_4m_avx2_fma(
+    a0: &[f32],
+    a1: &[f32],
+    a2: &[f32],
+    a3: &[f32],
+    b: &[f32],
+) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let n = b.len();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
+    let mut acc2 = _mm256_setzero_ps();
+    let mut acc3 = _mm256_setzero_ps();
+    let p0 = a0.as_ptr();
+    let p1 = a1.as_ptr();
+    let p2 = a2.as_ptr();
+    let p3 = a3.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0usize;
+    let mut a01 = _mm256_setzero_ps();
+    let mut a02 = _mm256_setzero_ps();
+    let mut a03 = _mm256_setzero_ps();
+    let mut a11 = _mm256_setzero_ps();
+    let mut a12 = _mm256_setzero_ps();
+    let mut a13 = _mm256_setzero_ps();
+    while i + 32 <= n {
+        let vb0 = _mm256_loadu_ps(pb.add(i));
+        let vb1 = _mm256_loadu_ps(pb.add(i + 8));
+        let vb2 = _mm256_loadu_ps(pb.add(i + 16));
+        let vb3 = _mm256_loadu_ps(pb.add(i + 24));
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(i)), vb0, acc0);
+        a01 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(i + 8)), vb1, a01);
+        a02 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(i + 16)), vb2, a02);
+        a03 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(i + 24)), vb3, a03);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(i)), vb0, acc1);
+        a11 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(i + 8)), vb1, a11);
+        a12 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(i + 16)), vb2, a12);
+        a13 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(i + 24)), vb3, a13);
+        i += 32;
+    }
+    let mut j = 0usize;
+    let mut a21 = _mm256_setzero_ps();
+    let mut a22 = _mm256_setzero_ps();
+    let mut a23 = _mm256_setzero_ps();
+    let mut a31 = _mm256_setzero_ps();
+    let mut a32 = _mm256_setzero_ps();
+    let mut a33 = _mm256_setzero_ps();
+    while j + 32 <= n {
+        let vb0 = _mm256_loadu_ps(pb.add(j));
+        let vb1 = _mm256_loadu_ps(pb.add(j + 8));
+        let vb2 = _mm256_loadu_ps(pb.add(j + 16));
+        let vb3 = _mm256_loadu_ps(pb.add(j + 24));
+        acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(j)), vb0, acc2);
+        a21 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(j + 8)), vb1, a21);
+        a22 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(j + 16)), vb2, a22);
+        a23 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(j + 24)), vb3, a23);
+        acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(j)), vb0, acc3);
+        a31 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(j + 8)), vb1, a31);
+        a32 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(j + 16)), vb2, a32);
+        a33 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(j + 24)), vb3, a33);
+        j += 32;
+    }
+    while i + 8 <= n {
+        let vb = _mm256_loadu_ps(pb.add(i));
+        acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(p0.add(i)), vb, acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(p1.add(i)), vb, acc1);
+        acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(p2.add(i)), vb, acc2);
+        acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(p3.add(i)), vb, acc3);
+        i += 8;
+    }
+    acc0 = _mm256_add_ps(_mm256_add_ps(acc0, a01), _mm256_add_ps(a02, a03));
+    acc1 = _mm256_add_ps(_mm256_add_ps(acc1, a11), _mm256_add_ps(a12, a13));
+    acc2 = _mm256_add_ps(_mm256_add_ps(acc2, a21), _mm256_add_ps(a22, a23));
+    acc3 = _mm256_add_ps(_mm256_add_ps(acc3, a31), _mm256_add_ps(a32, a33));
+    let mut out = [
+        hsum256_ps(acc0),
+        hsum256_ps(acc1),
+        hsum256_ps(acc2),
+        hsum256_ps(acc3),
+    ];
+    while i < n {
+        let bv = *pb.add(i);
+        out[0] += *p0.add(i) * bv;
+        out[1] += *p1.add(i) * bv;
+        out[2] += *p2.add(i) * bv;
+        out[3] += *p3.add(i) * bv;
+        i += 1;
+    }
+    out
+}
+
 /// AVX2 + FMA `rmsnorm` kernel matching scalar FP32 tolerances.
 ///
 /// # Safety
@@ -351,6 +448,7 @@ pub unsafe fn vec_dot_q6_k_q8_k_avx2(
     let mask0f = _mm256_set1_epi8(0x0F);
     let mask30 = _mm256_set1_epi8(0x30);
     let ones = _mm256_set1_epi16(1);
+    let perm_idx = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     let wp = w_raw.as_ptr();
     let mut sumf = 0.0f32;
 
@@ -358,15 +456,15 @@ pub unsafe fn vec_dot_q6_k_q8_k_avx2(
         let blk = std::slice::from_raw_parts(wp.add(b * 210), 210);
         let ql = blk[0..128].as_ptr();
         let qh = blk[128..192].as_ptr();
-        let scales = &blk[192..208];
+        let scales = blk[192..208].as_ptr();
         let d_w = f16_to_f32(read_u16(&blk[208..210]));
         let ap = a.qs.as_ptr();
+        let bp = a.bsums.as_ptr();
 
-        let mut block_sumi = 0i32;
+        let mut acc_i32 = _mm256_setzero_si256();
         for half in 0..2 {
             let ql_h = ql.add(half * 64);
             let qh_h = qh.add(half * 32);
-            let sc_h = &scales[half * 8..(half + 1) * 8];
             let a_off = half * 128;
 
             let ql_lo32 = _mm256_loadu_si256(ql_h.cast::<__m256i>());
@@ -407,32 +505,16 @@ pub unsafe fn vec_dot_q6_k_q8_k_avx2(
                 ones,
             );
 
-            let mut v = [0i32; 8];
-            _mm256_storeu_si256(v.as_mut_ptr().cast::<__m256i>(), p1);
-            let d1_0 = (v[0] + v[1] + v[2] + v[3]) - 32 * a.bsums[half * 8];
-            let d1_1 = (v[4] + v[5] + v[6] + v[7]) - 32 * a.bsums[half * 8 + 1];
-
-            _mm256_storeu_si256(v.as_mut_ptr().cast::<__m256i>(), p2);
-            let d2_0 = (v[0] + v[1] + v[2] + v[3]) - 32 * a.bsums[half * 8 + 2];
-            let d2_1 = (v[4] + v[5] + v[6] + v[7]) - 32 * a.bsums[half * 8 + 3];
-
-            _mm256_storeu_si256(v.as_mut_ptr().cast::<__m256i>(), p3);
-            let d3_0 = (v[0] + v[1] + v[2] + v[3]) - 32 * a.bsums[half * 8 + 4];
-            let d3_1 = (v[4] + v[5] + v[6] + v[7]) - 32 * a.bsums[half * 8 + 5];
-
-            _mm256_storeu_si256(v.as_mut_ptr().cast::<__m256i>(), p4);
-            let d4_0 = (v[0] + v[1] + v[2] + v[3]) - 32 * a.bsums[half * 8 + 6];
-            let d4_1 = (v[4] + v[5] + v[6] + v[7]) - 32 * a.bsums[half * 8 + 7];
-
-            block_sumi += (sc_h[0] as i8 as i32) * d1_0
-                + (sc_h[1] as i8 as i32) * d1_1
-                + (sc_h[2] as i8 as i32) * d2_0
-                + (sc_h[3] as i8 as i32) * d2_1
-                + (sc_h[4] as i8 as i32) * d3_0
-                + (sc_h[5] as i8 as i32) * d3_1
-                + (sc_h[6] as i8 as i32) * d4_0
-                + (sc_h[7] as i8 as i32) * d4_1;
+            let h12 = _mm256_hadd_epi32(p1, p2);
+            let h34 = _mm256_hadd_epi32(p3, p4);
+            let h1234 = _mm256_hadd_epi32(h12, h34);
+            let ordered = _mm256_permutevar8x32_epi32(h1234, perm_idx);
+            let bs = _mm256_loadu_si256(bp.add(half * 8).cast::<__m256i>());
+            let diffs = _mm256_sub_epi32(ordered, _mm256_slli_epi32::<5>(bs));
+            let sc = _mm256_cvtepi8_epi32(_mm_loadl_epi64(scales.add(half * 8).cast::<__m128i>()));
+            acc_i32 = _mm256_add_epi32(acc_i32, _mm256_mullo_epi32(diffs, sc));
         }
+        let block_sumi = hsum256_epi32(acc_i32);
         sumf += d_w * a.d * (block_sumi as f32);
     }
     sumf

@@ -69,9 +69,12 @@ impl ClusterPool {
     ) -> Self {
         let mut pool = Self::build(
             target_cores,
-            cfg!(all(
-                target_arch = "aarch64",
-                any(target_os = "android", target_os = "linux")
+            cfg!(any(
+                all(
+                    target_arch = "aarch64",
+                    any(target_os = "android", target_os = "linux")
+                ),
+                target_arch = "x86_64"
             )),
         );
         pool.narrow_k_quant_decode = narrow_k_quant_decode;

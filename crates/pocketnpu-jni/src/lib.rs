@@ -852,7 +852,12 @@ pub(crate) fn bundle_config_from_json(
 ) -> Result<BundleSessionConfig, String> {
     let parsed: JniBundleSpec = serde_json::from_str(bundle_spec_json)
         .map_err(|e| format!("Invalid bundle descriptor JSON: {e}"))?;
-    if parsed.fds.is_empty() && parsed.paths.is_empty() {
+    if parsed.fds.is_empty()
+        && parsed.paths.is_empty()
+        && parsed.mmproj_path.is_none()
+        && parsed.mtp_path.is_none()
+        && parsed.ple_path.is_none()
+    {
         return Err("Select at least one GGUF model file or component".into());
     }
     let profile = profile_str

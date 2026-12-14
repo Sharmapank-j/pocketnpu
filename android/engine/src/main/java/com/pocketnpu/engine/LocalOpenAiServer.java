@@ -143,6 +143,21 @@ public final class LocalOpenAiServer {
         acceptExec.execute(this::acceptLoop);
     }
 
+    public synchronized void updateAuthToken(String bearerToken) throws IOException {
+        String cleanToken = bearerToken == null ? "" : bearerToken.trim();
+        if (running.get() && "0.0.0.0".equals(bindHost) && cleanToken.length() < 12) {
+            throw new IOException("LAN access requires a Bearer API key of at least 12 characters.");
+        }
+        this.authToken = cleanToken;
+        if (running.get()) {
+            this.engine.log("Updated server Bearer API key live.");
+        }
+    }
+
+    public synchronized void updateRateLimit(int rateLimitPerMin) {
+        this.rateLimitPerMin = Math.max(1, rateLimitPerMin);
+    }
+
     public synchronized void stop() {
         running.set(false);
         ServerSocket ss = serverSocket;
@@ -224,6 +239,18 @@ public final class LocalOpenAiServer {
                 return;
             }
 
+            if ("OPTIONS".equals(method)) {
+                status = 204;
+                String hdr = "HTTP/1.1 204 No Content\r\n"
+                    + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                    + "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
+                    + (!"0.0.0.0".equals(bindHost) ? "Access-Control-Allow-Origin: *\r\n" : "")
+                    + "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                out.write(hdr.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                return;
+            }
+
             if (path.startsWith("/v1/") && !authToken.isEmpty()) {
                 String auth = req.header("authorization");
                 String expected = "Bearer " + authToken;
@@ -262,25 +289,29 @@ public final class LocalOpenAiServer {
                     return;
                 }
                 JSONObject body = new JSONObject(req.body);
-                JSONArray messages = "/v1/chat/completions".equals(path)
+                JSONArray rawMessages = "/v1/chat/completions".equals(path)
                     ? body.optJSONArray("messages")
                     : new JSONArray().put(new JSONObject().put("role", "user").put("content", body.optString("prompt", "")));
-                if (messages == null || messages.length() == 0) {
+                if (rawMessages == null || rawMessages.length() == 0) {
                     status = 400;
                     writeJson(out, 400, errorJson("Missing messages or prompt", "invalid_request"));
                     return;
                 }
+                NormalizedChat norm = normalizeMessages(rawMessages);
                 int maxTok = Math.max(16, Math.min(1024, body.optInt("max_tokens", 256)));
                 boolean stream = body.optBoolean("stream", false);
                 boolean reset = body.optBoolean("reset", true);
+                BundleSpec spec = engine.activeSpec();
+                int ctxLen = (spec != null && spec.contextLenOverride >= 16) ? spec.contextLenOverride : 2048;
 
                 EngineTurnRequest turnReq = new EngineTurnRequest(
-                    messages.toString(), null, reset, 2048, maxTok, false, false, null
+                    norm.messages.toString(), norm.imagePacket, reset, ctxLen, maxTok, false, false, null
                 );
                 if (stream) {
-                    writeSseTurn(out, turnReq, body.optString("model", engine.activeModelLabel()));
-                    status = 200;
-                    note = "sse";
+                    EngineTurnResult res = writeSseTurn(out, turnReq, body.optString("model", engine.activeModelLabel()));
+                    status = res.hasError() ? 500 : 200;
+                    tokens = res.generatedTokens;
+                    note = res.hasError() ? res.error : "sse";
                 } else {
                     EngineTurnResult res = engine.executeBlockingTurn(turnReq);
                     if (res.hasError()) {
@@ -320,19 +351,21 @@ public final class LocalOpenAiServer {
         }
     }
 
-    private void writeSseTurn(OutputStream out, EngineTurnRequest req, String modelId) throws Exception {
+    private EngineTurnResult writeSseTurn(OutputStream out, EngineTurnRequest req, String modelId) throws Exception {
         String hdr = "HTTP/1.1 200 OK\r\n"
             + "Content-Type: text/event-stream; charset=utf-8\r\n"
             + "Cache-Control: no-cache\r\n"
+            + (!"0.0.0.0".equals(bindHost) ? "Access-Control-Allow-Origin: *\r\n" : "")
             + "Connection: close\r\n\r\n";
         out.write(hdr.getBytes(StandardCharsets.US_ASCII));
         out.flush();
+        String id = "chatcmpl-" + System.currentTimeMillis();
         EngineTurnResult res = engine.executeBlockingTurnWithTokens(req, piece -> {
             try {
                 JSONObject delta = new JSONObject().put("content", piece);
                 JSONObject choice = new JSONObject().put("index", 0).put("delta", delta);
                 JSONObject chunk = new JSONObject()
-                    .put("id", "chatcmpl-pnpu")
+                    .put("id", id)
                     .put("object", "chat.completion.chunk")
                     .put("model", modelId)
                     .put("choices", new JSONArray().put(choice));
@@ -340,9 +373,83 @@ public final class LocalOpenAiServer {
                 out.flush();
             } catch (Exception ignored) {}
         });
-        if (res.decodeTps > 0) lastDecodeTps = res.decodeTps;
+        if (res.hasError()) {
+            out.write(("data: " + errorJson(res.error, "engine_error") + "\n\n").getBytes(StandardCharsets.UTF_8));
+        } else {
+            if (res.decodeTps > 0) lastDecodeTps = res.decodeTps;
+            JSONObject stopChoice = new JSONObject()
+                .put("index", 0)
+                .put("delta", new JSONObject())
+                .put("finish_reason", "length".equals(res.stopReason) ? "length" : "stop");
+            JSONObject endChunk = new JSONObject()
+                .put("id", id)
+                .put("object", "chat.completion.chunk")
+                .put("model", modelId)
+                .put("choices", new JSONArray().put(stopChoice));
+            out.write(("data: " + endChunk + "\n\n").getBytes(StandardCharsets.UTF_8));
+        }
         out.write("data: [DONE]\n\n".getBytes(StandardCharsets.US_ASCII));
         out.flush();
+        return res;
+    }
+
+    private static final class NormalizedChat {
+        final JSONArray messages;
+        final byte[] imagePacket;
+        NormalizedChat(JSONArray messages, byte[] imagePacket) {
+            this.messages = messages;
+            this.imagePacket = imagePacket;
+        }
+    }
+
+    private static NormalizedChat normalizeMessages(JSONArray rawMessages) throws Exception {
+        JSONArray out = new JSONArray();
+        byte[] lastImage = null;
+        for (int i = 0; i < rawMessages.length(); i++) {
+            JSONObject m = rawMessages.optJSONObject(i);
+            if (m == null) continue;
+            String role = m.optString("role", "user");
+            Object contentObj = m.opt("content");
+            if (contentObj instanceof JSONArray) {
+                JSONArray parts = (JSONArray) contentObj;
+                StringBuilder textBuf = new StringBuilder();
+                for (int j = 0; j < parts.length(); j++) {
+                    JSONObject part = parts.optJSONObject(j);
+                    if (part == null) continue;
+                    String ptype = part.optString("type", "");
+                    if ("text".equals(ptype) || "input_text".equals(ptype)) {
+                        String txt = part.optString("text", "");
+                        if (!txt.isEmpty()) {
+                            if (textBuf.length() > 0) textBuf.append('\n');
+                            textBuf.append(txt);
+                        }
+                    } else if ("image_url".equals(ptype) && i == rawMessages.length() - 1) {
+                        JSONObject iu = part.optJSONObject("image_url");
+                        String url = iu != null ? iu.optString("url", "") : part.optString("image_url", "");
+                        byte[] pkt = decodeDataUrlImage(url);
+                        if (pkt != null) lastImage = pkt;
+                    }
+                }
+                out.put(new JSONObject().put("role", role).put("content", textBuf.toString()));
+            } else {
+                out.put(new JSONObject().put("role", role).put("content", m.optString("content", "")));
+            }
+        }
+        return new NormalizedChat(out, lastImage);
+    }
+
+    private static byte[] decodeDataUrlImage(String url) {
+        if (url == null) return null;
+        int comma = url.indexOf(',');
+        if (!url.startsWith("data:image/") || comma < 0) return null;
+        String meta = url.substring(0, comma).toLowerCase(Locale.ROOT);
+        if (!meta.contains(";base64")) return null;
+        try {
+            byte[] decoded = android.util.Base64.decode(url.substring(comma + 1), android.util.Base64.DEFAULT);
+            return VisionPreprocessor.decodeImageBytesToPacket(decoded);
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static String chatCompletionJson(EngineTurnResult res, String modelId) throws Exception {

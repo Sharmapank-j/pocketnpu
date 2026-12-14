@@ -191,6 +191,51 @@ public final class UiKit {
         }
     }
 
+    public static android.widget.ArrayAdapter<String> spinnerAdapter(Context ctx, DesignTokens t, String[] items) {
+        return new android.widget.ArrayAdapter<String>(ctx, android.R.layout.simple_spinner_item, items) {
+            @Override
+            public View getView(int position, View convertView, android.view.ViewGroup parent) {
+                View v = super.getView(position, convertView, parent);
+                if (v instanceof TextView) {
+                    TextView tv = (TextView) v;
+                    tv.setTextColor(t.textPrimary);
+                    tv.setTextSize(14);
+                    tv.setSingleLine(true);
+                    tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    tv.setPadding(DesignTokens.dp(ctx, 10), DesignTokens.dp(ctx, 10), DesignTokens.dp(ctx, 28), DesignTokens.dp(ctx, 10));
+                }
+                return v;
+            }
+
+            @Override
+            public View getDropDownView(int position, View convertView, android.view.ViewGroup parent) {
+                View v = super.getDropDownView(position, convertView, parent);
+                if (v instanceof TextView) {
+                    TextView tv = (TextView) v;
+                    tv.setTextColor(t.textPrimary);
+                    tv.setBackgroundColor(t.bgSecondary);
+                    tv.setTextSize(14);
+                    tv.setMinimumHeight(DesignTokens.dp(ctx, 48));
+                    tv.setGravity(Gravity.CENTER_VERTICAL);
+                    tv.setPadding(DesignTokens.dp(ctx, 14), DesignTokens.dp(ctx, 10), DesignTokens.dp(ctx, 14), DesignTokens.dp(ctx, 10));
+                }
+                return v;
+            }
+        };
+    }
+
+    public static void styleSpinner(android.widget.Spinner s, DesignTokens t, String[] items, int selectedIdx) {
+        s.setAdapter(spinnerAdapter(s.getContext(), t, items));
+        if (selectedIdx >= 0 && selectedIdx < items.length) {
+            s.setSelection(selectedIdx);
+        }
+        s.setMinimumHeight(DesignTokens.dp(s.getContext(), 48));
+        s.setPopupBackgroundDrawable(new android.graphics.drawable.ColorDrawable(t.bgSecondary));
+        if (s.getBackground() != null) {
+            s.getBackground().mutate().setColorFilter(t.textSecondary, android.graphics.PorterDuff.Mode.SRC_ATOP);
+        }
+    }
+
     public static TextView banner(Context ctx, DesignTokens t, String msg, int toneColor) {
         TextView tv = label(ctx, msg, 12, t.textPrimary, false);
         tv.setPadding(DesignTokens.dp(ctx, 12), DesignTokens.dp(ctx, 10), DesignTokens.dp(ctx, 12), DesignTokens.dp(ctx, 10));

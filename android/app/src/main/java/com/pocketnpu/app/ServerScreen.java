@@ -30,7 +30,17 @@ final class ServerScreen {
     private EditText portInput, keyInput, rateInput;
     private Switch lanSwitch;
     private boolean revealKey = false;
+    private boolean monitoringActive = false;
     private String selectedSnippetLang = "cURL";
+
+    private final Runnable pollTask = new Runnable() {
+        @Override
+        public void run() {
+            if (!monitoringActive) return;
+            refresh();
+            if (statusBadge != null) statusBadge.postDelayed(this, 1000L);
+        }
+    };
 
     ServerScreen(MainActivity activity, DesignTokens t) {
         this.activity = activity;
@@ -131,6 +141,12 @@ final class ServerScreen {
             String next = LocalOpenAiServer.generateApiKey();
             keyInput.setText(next);
             activity.preferences().edit().putString("server_api_key", next).apply();
+            try {
+                activity.engine().server().updateAuthToken(next);
+                activity.showFeedback("API key rotated.", false);
+            } catch (Exception e) {
+                activity.showFeedback(e.getMessage(), true);
+            }
             updateCodePreview();
         });
         LinearLayout.LayoutParams k1 = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -196,7 +212,19 @@ final class ServerScreen {
         page.addView(logCard);
 
         refresh();
+        if (monitoringActive) setVisibleMonitoring(true);
         return sv;
+    }
+
+    void setVisibleMonitoring(boolean visible) {
+        this.monitoringActive = visible;
+        if (statusBadge != null) {
+            statusBadge.removeCallbacks(pollTask);
+            if (visible) {
+                refresh();
+                statusBadge.postDelayed(pollTask, 1000L);
+            }
+        }
     }
 
     private EditText field(String hint, String value, boolean numeric) {
@@ -206,10 +234,15 @@ final class ServerScreen {
         et.setTextColor(t.textPrimary);
         et.setHintTextColor(t.textSecondary);
         et.setTextSize(14);
-        et.setMinHeight(DesignTokens.dp(activity, 48));
+        int minH = DesignTokens.dp(activity, 48);
+        et.setMinHeight(minH);
+        et.setMinimumHeight(minH);
+        et.setGravity(Gravity.CENTER_VERTICAL);
         et.setSingleLine(true);
         et.setInputType(numeric ? InputType.TYPE_CLASS_NUMBER : InputType.TYPE_CLASS_TEXT);
-        et.setPadding(DesignTokens.dp(activity, 12), 0, DesignTokens.dp(activity, 12), 0);
+        int pH = DesignTokens.dp(activity, 12);
+        int pV = DesignTokens.dp(activity, 10);
+        et.setPadding(pH, pV, pH, pV);
         et.setBackground(UiKit.shape(activity, t.bgSecondary, 10, t.border, 1));
         return et;
     }
@@ -221,10 +254,28 @@ final class ServerScreen {
             refresh();
             return;
         }
-        int port = 8080;
-        int rate = 60;
-        try { port = Integer.parseInt(portInput.getText().toString().trim()); } catch (NumberFormatException ignored) {}
-        try { rate = Integer.parseInt(rateInput.getText().toString().trim()); } catch (NumberFormatException ignored) {}
+        int port;
+        int rate;
+        try {
+            port = Integer.parseInt(portInput.getText().toString().trim());
+        } catch (NumberFormatException ignored) {
+            activity.showFeedback("Enter a port number between 1024 and 65535.", true);
+            return;
+        }
+        if (port < 1024 || port > 65535) {
+            activity.showFeedback("Port must be between 1024 and 65535.", true);
+            return;
+        }
+        try {
+            rate = Integer.parseInt(rateInput.getText().toString().trim());
+        } catch (NumberFormatException ignored) {
+            activity.showFeedback("Enter a valid rate limit (>= 1 req/min).", true);
+            return;
+        }
+        if (rate < 1) {
+            activity.showFeedback("Rate limit must be at least 1 req/min.", true);
+            return;
+        }
         boolean lan = lanSwitch.isChecked();
         String key = keyInput.getText().toString().trim();
         activity.preferences().edit()

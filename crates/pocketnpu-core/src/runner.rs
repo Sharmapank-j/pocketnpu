@@ -281,8 +281,54 @@ where
 {
     let runtime = InferenceRuntime::new(mapped, pack, tok_data, plan, hw)?;
     let fingerprint = session.as_ref().map(|_| mapped.content_fingerprint());
-    runtime.run(
+    runtime.run_with_vision(
         config,
+        &[],
+        &[],
+        &[],
+        &[],
+        &[],
+        session,
+        fingerprint,
+        prefill_backend,
+        on_piece,
+        cancelled,
+    )
+}
+
+/// Run multimodal streaming inference on a dense `TransformerModel` using pre-encoded visual
+/// embeddings inserted around `(prefix_tokens, suffix_tokens)`.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_multimodal_from_mapped_with_session_cancellable<F, C>(
+    mapped: &MappedGgufFile,
+    pack: Option<&MappedPnpuPack>,
+    tok_data: &GgufTokenizerData,
+    plan: &ClusterExecutionPlan,
+    hw: &HardwareProfile,
+    config: &GenerationConfig,
+    prefix_tokens: &[usize],
+    before_image_tokens: &[usize],
+    encoded_images: &[crate::vision_vlm::EncodedImageTokens],
+    after_image_tokens: &[usize],
+    suffix_tokens: &[usize],
+    session: Option<&mut Option<PrefixKvState>>,
+    prefill_backend: Option<&mut dyn PrefillGemmBackend>,
+    on_piece: F,
+    cancelled: C,
+) -> Result<GenerationResult, RunnerError>
+where
+    F: FnMut(&str),
+    C: FnMut() -> bool,
+{
+    let runtime = InferenceRuntime::new(mapped, pack, tok_data, plan, hw)?;
+    let fingerprint = session.as_ref().map(|_| mapped.content_fingerprint());
+    runtime.run_with_vision(
+        config,
+        prefix_tokens,
+        before_image_tokens,
+        encoded_images,
+        after_image_tokens,
+        suffix_tokens,
         session,
         fingerprint,
         prefill_backend,
@@ -399,8 +445,13 @@ impl<'a> InferenceRuntime<'a> {
         cancelled: C,
     ) -> Result<GenerationResult, RunnerError> {
         let mut session = self.session.take();
-        let result = self.run(
+        let result = self.run_with_vision(
             config,
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
             Some(&mut session),
             None,
             backend,
@@ -418,9 +469,15 @@ impl<'a> InferenceRuntime<'a> {
         result
     }
 
-    fn run<F: FnMut(&str), C: FnMut() -> bool>(
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_vision<F: FnMut(&str), C: FnMut() -> bool>(
         &self,
         config: &GenerationConfig,
+        vision_prefix: &[usize],
+        before_image_tokens: &[usize],
+        encoded_images: &[crate::vision_vlm::EncodedImageTokens],
+        after_image_tokens: &[usize],
+        vision_suffix: &[usize],
         session: Option<&mut Option<PrefixKvState>>,
         model_fp: Option<u64>,
         mut prefill_backend: Option<&mut dyn PrefillGemmBackend>,
@@ -444,7 +501,57 @@ impl<'a> InferenceRuntime<'a> {
                     .is_some_and(|piece| !piece.is_empty() && prompt.starts_with(piece));
             tokenizer.encode(prompt, tokenizer.default_add_bos() && !explicit_bos)
         };
-        let mut prompt_ids = if config.raw_prompt {
+        let mut mm_embeddings: Option<Vec<f32>> = None;
+        let mut prompt_ids = if !encoded_images.is_empty() {
+            let d = cfg.embed_dim;
+            let n_img_toks: usize = encoded_images.iter().map(|e| e.n_tokens).sum();
+            let total_toks = vision_prefix.len()
+                + encoded_images.len() * (before_image_tokens.len() + after_image_tokens.len())
+                + n_img_toks
+                + vision_suffix.len();
+            let mut ids = Vec::with_capacity(total_toks);
+            let mut embs = Vec::with_capacity(total_toks * d);
+            let push_tok = |ids: &mut Vec<usize>,
+                            embs: &mut Vec<f32>,
+                            tid: usize|
+             -> Result<(), RunnerError> {
+                let off = embs.len();
+                embs.resize(off + d, 0.0);
+                model.lookup_token(tid, &mut embs[off..off + d])?;
+                ids.push(tid);
+                Ok(())
+            };
+            for &tid in vision_prefix {
+                push_tok(&mut ids, &mut embs, tid)?;
+            }
+            for (img_idx, enc) in encoded_images.iter().enumerate() {
+                if enc.embed_dim != d || enc.embeddings.len() != enc.n_tokens * d {
+                    return Err(RunnerError::Transformer(TransformerError::ShapeMismatch {
+                        tensor: "encoded_image.embeddings".to_string(),
+                        expected: format!("{} x {d}", enc.n_tokens),
+                        actual: format!(
+                            "len={} (embed_dim={})",
+                            enc.embeddings.len(),
+                            enc.embed_dim
+                        ),
+                    }));
+                }
+                for &tid in before_image_tokens {
+                    push_tok(&mut ids, &mut embs, tid)?;
+                }
+                embs.extend_from_slice(&enc.embeddings);
+                let sentinel = cfg.vocab_size.saturating_add(img_idx + 1);
+                ids.resize(ids.len() + enc.n_tokens, sentinel);
+                for &tid in after_image_tokens {
+                    push_tok(&mut ids, &mut embs, tid)?;
+                }
+            }
+            for &tid in vision_suffix {
+                push_tok(&mut ids, &mut embs, tid)?;
+            }
+            mm_embeddings = Some(embs);
+            ids
+        } else if config.raw_prompt {
             encode(&config.prompt)
         } else if chat {
             encode(&tokenizer.format_chat_messages(&cfg.arch, turns))
@@ -457,7 +564,7 @@ impl<'a> InferenceRuntime<'a> {
         };
         let mut omitted_turns = 0;
         let budget = seq_cap.saturating_sub(config.max_tokens);
-        if self.trim_chat && chat && prompt_ids.len() > budget {
+        if mm_embeddings.is_none() && self.trim_chat && chat && prompt_ids.len() > budget {
             let first = turns.iter().take_while(|m| m.role == "system").count();
             // Only complete user/assistant pairs before the newest turn may be removed.
             let pairs = turns[first..]
@@ -546,10 +653,17 @@ impl<'a> InferenceRuntime<'a> {
         }
         let state = slot.as_mut().expect("prefix session initialized");
         // Always evaluate at least the final prompt token so `logits` matches `prompt_ids.last()`.
-        let reuse_len = common_prefix_len(&state.cached_token_ids, &prompt_ids)
-            .min(prompt_ids.len().saturating_sub(1));
-        state.cached_token_ids.truncate(reuse_len);
-        state.kv.set_seq_len(reuse_len)?;
+        let (reuse_len, suffix_len) = if mm_embeddings.is_some() {
+            state.cached_token_ids.clear();
+            state.kv.set_seq_len(0)?;
+            (0usize, prompt_ids.len())
+        } else {
+            let r = common_prefix_len(&state.cached_token_ids, &prompt_ids)
+                .min(prompt_ids.len().saturating_sub(1));
+            state.cached_token_ids.truncate(r);
+            state.kv.set_seq_len(r)?;
+            (r, prompt_ids.len() - r)
+        };
         let suffix_ids = &prompt_ids[reuse_len..];
         let mut logits = vec![0.0f32; cfg.vocab_size];
 
@@ -573,7 +687,7 @@ impl<'a> InferenceRuntime<'a> {
             1
         };
         let wide_prefill =
-            suffix_ids.len() > cutoff && !thermal_ctrl.last_decision().use_evicted_decode_pool;
+            suffix_len > cutoff && !thermal_ctrl.last_decision().use_evicted_decode_pool;
         let (pp_pool, pp_weights, primary_core) = if wide_prefill || decode_pool.is_none() {
             (
                 prefill_pool.as_ref(),
@@ -589,22 +703,37 @@ impl<'a> InferenceRuntime<'a> {
         let prefill_affinity = DecodeAffinity::bind(primary_core);
         let t_start = Instant::now();
         let active_prefill_backend =
-            if suffix_ids.len() > 1 && !thermal_ctrl.last_decision().disable_gpu_prefill {
+            if suffix_len > 1 && !thermal_ctrl.last_decision().disable_gpu_prefill {
                 prefill_backend.take()
             } else {
                 None
             };
-        let prefill_complete = model.forward_tokens_cancellable(
-            suffix_ids,
-            reuse_len,
-            &mut state.kv,
-            &mut state.scratch,
-            &mut logits,
-            pp_pool,
-            pp_weights,
-            active_prefill_backend,
-            &mut cancelled,
-        )?;
+        let prefill_complete = if let Some(ref embs) = mm_embeddings {
+            model.forward_embeddings_cancellable(
+                embs,
+                prompt_ids.len(),
+                0,
+                &mut state.kv,
+                &mut state.scratch,
+                &mut logits,
+                pp_pool,
+                pp_weights,
+                active_prefill_backend,
+                &mut cancelled,
+            )?
+        } else {
+            model.forward_tokens_cancellable(
+                suffix_ids,
+                reuse_len,
+                &mut state.kv,
+                &mut state.scratch,
+                &mut logits,
+                pp_pool,
+                pp_weights,
+                active_prefill_backend,
+                &mut cancelled,
+            )?
+        };
         let evaluated_prompt_tokens = state.kv.seq_len() - reuse_len;
         let prefill_elapsed = t_start.elapsed();
         drop(prefill_affinity);

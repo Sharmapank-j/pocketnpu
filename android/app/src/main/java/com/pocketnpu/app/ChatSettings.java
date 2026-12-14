@@ -198,11 +198,13 @@ final class ChatSettings {
         openPage("Generation settings", content, false, "Save", () -> {
             String nextProfile = PROFILE_VALUES[profileSpinner.getSelectedItemPosition()];
             String nextMtp = MTP_VALUES[mtpSpinner.getSelectedItemPosition()];
-            boolean reloadNeeded = !nextProfile.equals(curProfile) || !nextMtp.equals(curMtp);
+            int curCtx = preferences.getInt("context_length", 2048);
+            int nextCtx = 1024 << context.getSelectedItemPosition();
+            boolean reloadNeeded = !nextProfile.equals(curProfile) || !nextMtp.equals(curMtp) || nextCtx != curCtx;
             preferences.edit()
                 .putString("operating_profile", nextProfile)
                 .putString("mtp_policy", nextMtp)
-                .putInt("context_length", 1024 << context.getSelectedItemPosition())
+                .putInt("context_length", nextCtx)
                 .putInt("reply_limit", 64 << length.getSelectedItemPosition())
                 .putString("instructions", instructions.getText().toString().trim()).apply();
             if (reloadNeeded) activity.reloadSavedModel();
@@ -213,6 +215,7 @@ final class ChatSettings {
         if (panel != null) panel.dismiss();
         content.setFocusableInTouchMode(true);
         ScrollView scroll = new ScrollView(activity);
+        scroll.setBackgroundColor(activity.tokens().bgPrimary);
         scroll.addView(content);
         AlertDialog.Builder dialog = new AlertDialog.Builder(activity).setTitle(title).setView(scroll);
         if (home) {
@@ -267,12 +270,7 @@ final class ChatSettings {
 
     private android.widget.Spinner choices(LinearLayout parent, String[] options, int selected) {
         android.widget.Spinner spinner = new android.widget.Spinner(activity);
-        android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<>(activity,
-            android.R.layout.simple_spinner_item, options);
-        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinner.setAdapter(adapter);
-        spinner.setSelection(Math.max(0, Math.min(selected, options.length - 1)));
-        spinner.setMinimumHeight(activity.dp(48));
+        com.pocketnpu.app.ui.UiKit.styleSpinner(spinner, activity.tokens(), options, selected);
         parent.addView(spinner, -1, -2);
         return spinner;
     }
@@ -297,6 +295,7 @@ final class ChatSettings {
     private void configureTool(java.net.URL target, String bearer, McpConnection.Tool tool) {
         LinearLayout content = column();
         ScrollView scroll = new ScrollView(activity);
+        scroll.setBackgroundColor(activity.tokens().bgPrimary);
         scroll.addView(content);
         if (!tool.description.isEmpty()) {
             content.addView(activity.label(ChatStorage.shorten(tool.description, 1200), 14, MainActivity.TEXT, false));

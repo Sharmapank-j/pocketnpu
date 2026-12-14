@@ -29,11 +29,21 @@ public final class PocketNpuAndroidTests {
             testBundleInspectAndTurnTelemetryParsing();
         } else {
             BundleSource mm = BundleSource.fromFilePath("/models/mmproj-F32.gguf", "mmproj-F32.gguf", 200);
+            BundleSource mmMistral = BundleSource.fromFilePath("/models/mmproj-Ministral-3-3B-Instruct-2512-F16.gguf", "mmproj-Ministral-3-3B-Instruct-2512-F16.gguf", 400);
             BundleSource mtp = BundleSource.fromFilePath("/models/mtp-Qwen4-35B-A3B-Q8_0.gguf", "mtp-Qwen4-35B-A3B-Q8_0.gguf", 300);
+            BundleSource ple = BundleSource.fromFilePath("/models/ple-qwen4.gguf", "ple-qwen4.gguf", 350);
             BundleSource exp = BundleSource.fromFilePath("/models/experts.pnpu-exp", "experts.pnpu-exp", 900);
-            assert mm.roleHint == BundleSource.RoleHint.MMPROJ;
-            assert mtp.roleHint == BundleSource.RoleHint.MTP;
-            assert exp.roleHint == BundleSource.RoleHint.EXP_STORE;
+            BundleSource shard1 = BundleSource.fromFilePath("/models/model-00001-of-00008.gguf", "model-00001-of-00008.gguf", 100);
+            BundleSource shard4 = BundleSource.fromFilePath("/models/model-00004-of-00008.gguf", "model-00004-of-00008.gguf", 100);
+            BundleSource simple = BundleSource.fromFilePath("/models/simple-llama-q4_k.gguf", "simple-llama-q4_k.gguf", 100);
+            assert mm.roleHint == BundleSource.RoleHint.MMPROJ : "mmproj mismatch";
+            assert mmMistral.roleHint == BundleSource.RoleHint.MMPROJ : "mistral mmproj mismatch";
+            assert mtp.roleHint == BundleSource.RoleHint.MTP : "mtp mismatch";
+            assert ple.roleHint == BundleSource.RoleHint.PLE : "ple mismatch";
+            assert exp.roleHint == BundleSource.RoleHint.EXP_STORE : "exp-store mismatch";
+            assert shard1.roleHint == BundleSource.RoleHint.AUTO : "shard 1 should be AUTO";
+            assert shard4.roleHint == BundleSource.RoleHint.SHARD : "shard 4 should be SHARD";
+            assert simple.roleHint == BundleSource.RoleHint.AUTO : "substring 'ple' must not misclassify";
         }
         System.out.println("PocketNpuAndroidTests (" + (hostOnly ? "host" : "art") + "): passed.");
     }
@@ -111,11 +121,23 @@ public final class PocketNpuAndroidTests {
             + "\"prompt_tokens\":30,\"generated_tokens\":12,\"reused_prompt_tokens\":0,"
             + "\"context_capacity\":256,\"ttft_ms\":3380.0,\"prefill_tok_per_sec\":8.95,\"decode_tok_per_sec\":1.73},"
             + "\"bundle_telemetry\":{\"profile\":\"low-ram\",\"memory_mode\":\"FullOutOfCore\","
+            + "\"mmproj_fallback_note\":null,\"mtp_disabled_reason\":null,"
             + "\"tensor_store\":{\"expert_requests\":654,\"expert_cache_hits\":516,\"storage_bytes_read\":307888128}}}");
         assert !turn.hasError();
         assert "Paris".equals(turn.text);
         assert turn.decodeTps > 1.7;
         assert turn.expertHitPercent() > 78.0;
+        assert turn.mmprojFallbackNote.isEmpty();
+        assert turn.mtpDisabledReason.isEmpty();
+
+        BundleInspectResult nullSched = BundleInspectResult.fromJson(
+            "{\"bundle\":{\"primary_arch\":\"qwen2\",\"model_name\":null,\"total_tensors_indexed\":10,"
+            + "\"total_weight_bytes\":1000,\"components\":[]},"
+            + "\"schedule\":{\"mtp_reason\":null,\"kv_dtype\":null,\"thermal_regime\":null}}");
+        assert !nullSched.hasError();
+        assert "Model".equals(nullSched.modelName);
+        assert nullSched.mtpReason.isEmpty() && nullSched.kvDtype.isEmpty();
+        assert "Normal".equals(nullSched.thermalRegime);
     }
 
     private static void testApiKeyGeneration() {

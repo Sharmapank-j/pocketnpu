@@ -50,6 +50,17 @@ impl RopeStyle {
     }
 }
 
+/// YaRN / linear RoPE scaling parameters resolved from GGUF metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct RopeYarnParams {
+    pub freq_scale: f32,
+    pub ext_factor: f32,
+    pub attn_factor: f32,
+    pub beta_fast: f32,
+    pub beta_slow: f32,
+    pub orig_ctx_len: usize,
+}
+
 /// Complete Transformer hyperparameters resolved from GGUF metadata and tensor dimensions.
 #[derive(Debug, Clone, Serialize)]
 pub struct TransformerConfig {
@@ -67,6 +78,9 @@ pub struct TransformerConfig {
     pub rope_freq_base: f32,
     pub rope_dim: usize,
     pub tie_word_embeddings: bool,
+    pub rope_yarn: Option<RopeYarnParams>,
+    pub attention_temp_scale: f32,
+    pub attention_temp_floor_scale: usize,
 }
 
 /// Vocabulary, merge/score tables, and special-token IDs extracted from GGUF tokenizer KV metadata.
@@ -134,6 +148,11 @@ pub struct GgufModelMeta {
     pub clip_image_mean: Vec<f32>,
     pub clip_image_std: Vec<f32>,
     pub clip_use_gelu: bool,
+    pub clip_use_silu: bool,
+    pub clip_vision_ffn_dim: Option<usize>,
+    pub clip_preproc_image_size: Option<usize>,
+    pub clip_image_min_pixels: Option<usize>,
+    pub clip_image_max_pixels: Option<usize>,
     pub clip_is_deepstack_layers: Vec<bool>,
     pub gguf_version: u32,
     pub alignment: u64,
@@ -149,7 +168,17 @@ pub struct GgufModelMeta {
     pub rms_norm_eps: Option<f32>,
     pub rope_freq_base: Option<f32>,
     pub rope_dim: Option<usize>,
+    pub rope_scaling_type: Option<String>,
+    pub rope_scaling_factor: Option<f32>,
+    pub rope_orig_ctx_len: Option<usize>,
+    pub rope_attn_factor: Option<f32>,
+    pub yarn_ext_factor: Option<f32>,
+    pub yarn_attn_factor: Option<f32>,
+    pub yarn_beta_fast: Option<f32>,
+    pub yarn_beta_slow: Option<f32>,
+    pub yarn_log_multiplier: Option<f32>,
     pub attention_scale: Option<f32>,
+    pub attention_temperature_scale: Option<f32>,
     pub tie_word_embeddings: bool,
     pub expert_count: Option<usize>,
     pub expert_used_count: Option<usize>,
@@ -331,11 +360,11 @@ impl GgufModelMeta {
         }
 
         let arch_lc = self.arch.trim().to_ascii_lowercase();
-        if !matches!(arch_lc.as_str(), "llama" | "qwen2" | "qwen3") {
+        if !matches!(arch_lc.as_str(), "llama" | "qwen2" | "qwen3" | "mistral3") {
             return Err(GgufError::UnsupportedArchitecture {
                 arch: self.arch.clone(),
                 reason: format!(
-                    "architecture '{}' is not yet implemented in PocketNPU's active Transformer runtime (supported: llama, qwen2, qwen3)",
+                    "architecture '{}' is not yet implemented in PocketNPU's active Transformer runtime (supported: llama, qwen2, qwen3, mistral3)",
                     self.arch
                 ),
             });
@@ -454,6 +483,75 @@ impl GgufModelMeta {
             .min(self.head_dim)
             .max(2);
 
+        let rope_scaling_is_yarn = self
+            .rope_scaling_type
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("yarn"));
+        let rope_scaling_is_linear = self
+            .rope_scaling_type
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("linear"));
+        let rope_yarn = if rope_scaling_is_yarn || rope_scaling_is_linear {
+            let factor = self
+                .rope_scaling_factor
+                .filter(|&v| v > 0.0 && v.is_finite())
+                .unwrap_or(1.0);
+            let freq_scale = 1.0 / factor;
+            let ext_factor = if rope_scaling_is_yarn {
+                self.yarn_ext_factor.filter(|&v| v >= 0.0).unwrap_or(1.0)
+            } else {
+                0.0
+            };
+            let base_rope_attn = self.rope_attn_factor.unwrap_or(1.0);
+            let attn_factor = if ext_factor == 0.0 {
+                self.yarn_attn_factor.unwrap_or(1.0) * base_rope_attn
+            } else {
+                let get_mscale = |sc: f32, m: f32| {
+                    if sc <= 1.0 {
+                        1.0
+                    } else {
+                        0.1 * m * sc.ln() + 1.0
+                    }
+                };
+                let inv_scale = 1.0 / freq_scale;
+                let mut yarn = if let Some(log_mul) = self
+                    .yarn_log_multiplier
+                    .filter(|&v| v != 0.0 && v.is_finite())
+                {
+                    get_mscale(inv_scale, 1.0) / get_mscale(inv_scale, log_mul)
+                } else {
+                    get_mscale(inv_scale, 1.0)
+                };
+                if inv_scale > 1.0 {
+                    yarn /= 1.0 + 0.1 * inv_scale.ln();
+                }
+                yarn * base_rope_attn
+            };
+            Some(RopeYarnParams {
+                freq_scale,
+                ext_factor,
+                attn_factor,
+                beta_fast: self.yarn_beta_fast.unwrap_or(32.0),
+                beta_slow: self.yarn_beta_slow.unwrap_or(1.0),
+                orig_ctx_len: self
+                    .rope_orig_ctx_len
+                    .or(self.context_length)
+                    .unwrap_or(4096)
+                    .max(1),
+            })
+        } else {
+            None
+        };
+        let attention_temp_scale = self
+            .attention_temperature_scale
+            .filter(|&v| v.is_finite())
+            .unwrap_or(0.0);
+        let attention_temp_floor_scale = self
+            .rope_orig_ctx_len
+            .or(self.context_length)
+            .unwrap_or(16384)
+            .max(1);
+
         Ok(TransformerConfig {
             arch: self.arch.clone(),
             rope_style,
@@ -469,6 +567,9 @@ impl GgufModelMeta {
             rope_freq_base: self.rope_freq_base.unwrap_or(default_rope_base),
             rope_dim,
             tie_word_embeddings: self.tie_word_embeddings,
+            rope_yarn,
+            attention_temp_scale,
+            attention_temp_floor_scale,
         })
     }
 }
@@ -722,6 +823,11 @@ pub fn parse_gguf_reader<R: Read>(raw: &mut R) -> Result<GgufModelMeta, GgufErro
     let mut clip_vision_embd: Option<usize> = None;
     let mut clip_vision_heads: Option<usize> = None;
     let mut clip_use_gelu: bool = false;
+    let mut clip_use_silu: bool = false;
+    let mut clip_vision_ffn_dim: Option<usize> = None;
+    let mut clip_preproc_image_size: Option<usize> = None;
+    let mut clip_image_min_pixels: Option<usize> = None;
+    let mut clip_image_max_pixels: Option<usize> = None;
     let mut clip_is_deepstack_layers: Vec<bool> = Vec::new();
     let mut alignment: u64 = DEFAULT_GGUF_ALIGNMENT;
     let mut n_layers: Option<usize> = None;
@@ -736,6 +842,15 @@ pub fn parse_gguf_reader<R: Read>(raw: &mut R) -> Result<GgufModelMeta, GgufErro
     let mut rms_norm_eps: Option<f32> = None;
     let mut rope_freq_base: Option<f32> = None;
     let mut rope_dim: Option<usize> = None;
+    let mut rope_scaling_type: Option<String> = None;
+    let mut rope_scaling_factor: Option<f32> = None;
+    let mut rope_orig_ctx_len: Option<usize> = None;
+    let mut rope_attn_factor: Option<f32> = None;
+    let mut yarn_ext_factor: Option<f32> = None;
+    let mut yarn_attn_factor: Option<f32> = None;
+    let mut yarn_beta_fast: Option<f32> = None;
+    let mut yarn_beta_slow: Option<f32> = None;
+    let mut yarn_log_multiplier: Option<f32> = None;
     let mut meta_tie_embeddings: Option<bool> = None;
     let mut tokenizer_vocab_len: Option<usize> = None;
     let mut expert_count: Option<usize> = None;
@@ -750,6 +865,7 @@ pub fn parse_gguf_reader<R: Read>(raw: &mut R) -> Result<GgufModelMeta, GgufErro
     let mut ssm_time_step_rank: Option<usize> = None;
     let mut ssm_norm_eps: Option<f32> = None;
     let mut attention_scale: Option<f32> = None;
+    let mut attention_temperature_scale: Option<f32> = None;
     let mut expert_weights_scale: Option<f32> = None;
     let mut full_attention_interval: Option<usize> = None;
     let mut recurrent_layers: Vec<bool> = Vec::new();
@@ -836,6 +952,18 @@ pub fn parse_gguf_reader<R: Read>(raw: &mut R) -> Result<GgufModelMeta, GgufErro
             "clip.vision.embedding_length" => {
                 clip_vision_embd = Some(read_int_as_u64(&mut r, vtype)? as usize);
             }
+            "clip.vision.feed_forward_length" => {
+                clip_vision_ffn_dim = Some(read_int_as_u64(&mut r, vtype)? as usize);
+            }
+            "clip.vision.preproc_image_size" => {
+                clip_preproc_image_size = Some(read_int_as_u64(&mut r, vtype)? as usize);
+            }
+            "clip.vision.image_min_pixels" => {
+                clip_image_min_pixels = Some(read_int_as_u64(&mut r, vtype)? as usize);
+            }
+            "clip.vision.image_max_pixels" => {
+                clip_image_max_pixels = Some(read_int_as_u64(&mut r, vtype)? as usize);
+            }
             "clip.vision.attention.head_count" => {
                 clip_vision_heads = Some(read_int_as_u64(&mut r, vtype)? as usize);
             }
@@ -848,6 +976,9 @@ pub fn parse_gguf_reader<R: Read>(raw: &mut R) -> Result<GgufModelMeta, GgufErro
             }
             "clip.use_gelu" => {
                 clip_use_gelu = read_int_as_u64(&mut r, vtype)? != 0;
+            }
+            "clip.use_silu" => {
+                clip_use_silu = read_int_as_u64(&mut r, vtype)? != 0;
             }
             "clip.vision.is_deepstack_layers" if vtype == 9 => {
                 clip_is_deepstack_layers = read_gguf_bool_array(&mut r)?;
@@ -987,11 +1118,41 @@ pub fn parse_gguf_reader<R: Read>(raw: &mut R) -> Result<GgufModelMeta, GgufErro
             k if k.ends_with(".attention.scale") => {
                 attention_scale = Some(read_float_as_f32(&mut r, vtype)?);
             }
+            k if k.ends_with(".attention.temperature_scale") => {
+                attention_temperature_scale = Some(read_float_as_f32(&mut r, vtype)?);
+            }
             k if k.ends_with(".rope.freq_base") => {
                 rope_freq_base = Some(read_float_as_f32(&mut r, vtype)?);
             }
             k if k.ends_with(".rope.dimension_count") => {
                 rope_dim = Some(read_int_as_u64(&mut r, vtype)? as usize);
+            }
+            k if k.ends_with(".rope.scaling.type") && vtype == 8 => {
+                rope_scaling_type = Some(read_gguf_string(&mut r)?);
+            }
+            k if (k.ends_with(".rope.scaling.factor") || k.ends_with(".rope.scale_linear")) => {
+                rope_scaling_factor = Some(read_float_as_f32(&mut r, vtype)?);
+            }
+            k if k.ends_with(".rope.scaling.original_context_length") => {
+                rope_orig_ctx_len = Some(read_int_as_u64(&mut r, vtype)? as usize);
+            }
+            k if k.ends_with(".rope.scaling.attn_factor") => {
+                rope_attn_factor = Some(read_float_as_f32(&mut r, vtype)?);
+            }
+            k if k.ends_with(".rope.scaling.yarn_ext_factor") => {
+                yarn_ext_factor = Some(read_float_as_f32(&mut r, vtype)?);
+            }
+            k if k.ends_with(".rope.scaling.yarn_attn_factor") => {
+                yarn_attn_factor = Some(read_float_as_f32(&mut r, vtype)?);
+            }
+            k if k.ends_with(".rope.scaling.yarn_beta_fast") => {
+                yarn_beta_fast = Some(read_float_as_f32(&mut r, vtype)?);
+            }
+            k if k.ends_with(".rope.scaling.yarn_beta_slow") => {
+                yarn_beta_slow = Some(read_float_as_f32(&mut r, vtype)?);
+            }
+            k if k.ends_with(".rope.scaling.yarn_log_multiplier") => {
+                yarn_log_multiplier = Some(read_float_as_f32(&mut r, vtype)?);
             }
             k if k.ends_with(".tie_word_embeddings") => {
                 meta_tie_embeddings = Some(read_int_as_u64(&mut r, vtype)? != 0);
@@ -1135,6 +1296,11 @@ pub fn parse_gguf_reader<R: Read>(raw: &mut R) -> Result<GgufModelMeta, GgufErro
         clip_image_mean,
         clip_image_std,
         clip_use_gelu,
+        clip_use_silu,
+        clip_vision_ffn_dim,
+        clip_preproc_image_size,
+        clip_image_min_pixels,
+        clip_image_max_pixels,
         clip_is_deepstack_layers,
         gguf_version: version,
         alignment,
@@ -1150,7 +1316,17 @@ pub fn parse_gguf_reader<R: Read>(raw: &mut R) -> Result<GgufModelMeta, GgufErro
         rms_norm_eps,
         rope_freq_base,
         rope_dim,
+        rope_scaling_type,
+        rope_scaling_factor,
+        rope_orig_ctx_len,
+        rope_attn_factor,
+        yarn_ext_factor,
+        yarn_attn_factor,
+        yarn_beta_fast,
+        yarn_beta_slow,
+        yarn_log_multiplier,
         attention_scale,
+        attention_temperature_scale,
         tie_word_embeddings,
         expert_count,
         expert_used_count,
@@ -1739,19 +1915,25 @@ mod tests {
         bad_arch.extend_from_slice(&4u64.to_le_bytes());
         push_str(&mut bad_arch, "general.architecture");
         bad_arch.extend_from_slice(&8u32.to_le_bytes());
-        push_str(&mut bad_arch, "mistral3");
-        push_str(&mut bad_arch, "mistral3.block_count");
+        push_str(&mut bad_arch, "unsupported_future_arch");
+        push_str(&mut bad_arch, "unsupported_future_arch.block_count");
         bad_arch.extend_from_slice(&4u32.to_le_bytes());
         bad_arch.extend_from_slice(&24u32.to_le_bytes());
-        push_str(&mut bad_arch, "mistral3.attention.head_count_kv");
+        push_str(
+            &mut bad_arch,
+            "unsupported_future_arch.attention.head_count_kv",
+        );
         bad_arch.extend_from_slice(&4u32.to_le_bytes());
         bad_arch.extend_from_slice(&8u32.to_le_bytes());
-        push_str(&mut bad_arch, "mistral3.attention.key_length");
+        push_str(
+            &mut bad_arch,
+            "unsupported_future_arch.attention.key_length",
+        );
         bad_arch.extend_from_slice(&4u32.to_le_bytes());
         bad_arch.extend_from_slice(&128u32.to_le_bytes());
 
         let meta_bad =
-            parse_gguf_reader(&mut Cursor::new(bad_arch)).expect("parse mistral3 header");
+            parse_gguf_reader(&mut Cursor::new(bad_arch)).expect("parse unsupported arch header");
         assert!(matches!(
             meta_bad.transformer_config(),
             Err(GgufError::UnsupportedArchitecture { .. })
@@ -1823,5 +2005,65 @@ mod tests {
         trunc_str.extend_from_slice(&(15 * 1024 * 1024u64).to_le_bytes());
         let err = parse_gguf_reader(&mut Cursor::new(trunc_str)).unwrap_err();
         assert!(matches!(err, GgufError::Io(_)));
+    }
+
+    #[test]
+    fn parses_mistral3_yarn_temperature_scale_and_clip_silu() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&GGUF_MAGIC.to_le_bytes());
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes());
+        buf.extend_from_slice(&14u64.to_le_bytes());
+
+        let put_str = |b: &mut Vec<u8>, k: &str, v: &str| {
+            push_str(b, k);
+            b.extend_from_slice(&8u32.to_le_bytes());
+            push_str(b, v);
+        };
+        let put_u32 = |b: &mut Vec<u8>, k: &str, v: u32| {
+            push_str(b, k);
+            b.extend_from_slice(&4u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+        let put_f32 = |b: &mut Vec<u8>, k: &str, v: f32| {
+            push_str(b, k);
+            b.extend_from_slice(&6u32.to_le_bytes());
+            b.extend_from_slice(&v.to_le_bytes());
+        };
+
+        put_str(&mut buf, "general.architecture", "mistral3");
+        put_u32(&mut buf, "mistral3.block_count", 26);
+        put_u32(&mut buf, "mistral3.attention.head_count", 32);
+        put_u32(&mut buf, "mistral3.attention.head_count_kv", 8);
+        put_u32(&mut buf, "mistral3.attention.key_length", 128);
+        put_u32(&mut buf, "mistral3.embedding_length", 3072);
+        put_u32(&mut buf, "mistral3.feed_forward_length", 9216);
+        put_u32(&mut buf, "mistral3.context_length", 262144);
+        put_f32(&mut buf, "mistral3.rope.freq_base", 1_000_000.0);
+        put_str(&mut buf, "mistral3.rope.scaling.type", "yarn");
+        put_f32(&mut buf, "mistral3.rope.scaling.factor", 16.0);
+        put_u32(
+            &mut buf,
+            "mistral3.rope.scaling.original_context_length",
+            16384,
+        );
+        put_f32(&mut buf, "mistral3.rope.scaling.yarn_log_multiplier", 1.0);
+        put_f32(&mut buf, "mistral3.attention.temperature_scale", 0.1);
+
+        push_str(&mut buf, "token_embd.weight");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        buf.extend_from_slice(&3072u64.to_le_bytes());
+        buf.extend_from_slice(&131072u64.to_le_bytes());
+        buf.extend_from_slice(&14u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+
+        let meta = parse_gguf_reader(&mut Cursor::new(buf)).expect("parse mistral3");
+        let cfg = meta.transformer_config().expect("resolve mistral3 config");
+        assert_eq!(cfg.rope_style, RopeStyle::LlamaInterleaved);
+        assert_eq!(cfg.attention_temp_floor_scale, 16384);
+        assert!((cfg.attention_temp_scale - 0.1).abs() < 1e-6);
+        let yarn = cfg.rope_yarn.expect("expected YaRN params");
+        assert!((yarn.freq_scale - 1.0 / 16.0).abs() < 1e-6);
+        assert_eq!(yarn.orig_ctx_len, 16384);
     }
 }

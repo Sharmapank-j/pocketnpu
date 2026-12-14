@@ -248,11 +248,14 @@ unsafe fn generate(
     if turn.trim_low_memory {
         let _ = session.trim_low_memory(32 * 1024 * 1024);
     }
-    if turn
-        .messages
-        .last()
-        .is_none_or(|message| message.role != "user" || message.content.trim().is_empty())
-    {
+    let images: Vec<RgbImageInput> = if session.bundle.mmproj().is_some() {
+        callbacks.next_image_rgb()?.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+    if turn.messages.last().is_none_or(|message| {
+        message.role != "user" || (message.content.trim().is_empty() && images.is_empty())
+    }) {
         return Err("Enter a message to start generation".into());
     }
     if turn.reset {
@@ -261,12 +264,6 @@ unsafe fn generate(
     if let Some(thinking) = turn.enable_thinking {
         session.cfg.enable_thinking = thinking;
     }
-
-    let images: Vec<RgbImageInput> = if session.bundle.mmproj().is_some() {
-        callbacks.next_image_rgb()?.into_iter().collect()
-    } else {
-        Vec::new()
-    };
 
     let sampling = if turn.tool_plan {
         SamplingParams::greedy()

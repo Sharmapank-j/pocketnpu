@@ -20,7 +20,7 @@ use crate::loader::{LoaderError, MappedGgufFile, MemoryGatePolicy};
 use crate::memory::KvCacheDtype;
 use crate::ops::{
     add_assign, decode_vec_to_f32, embed_lookup_row, rmsnorm_into, rmsnorm_scalar,
-    rope_apply_batch, silu_mul_inplace, softmax_inplace,
+    rope_apply_ext_batch, silu_mul_inplace, softmax_inplace,
 };
 use crate::pack::{build_pnpu_pack_sidecar, MappedPnpuPack, PackError};
 use crate::pool::ClusterPool;
@@ -253,6 +253,43 @@ impl<'a> LinearWeight<'a> {
             core_weights,
         )?;
         Ok(())
+    }
+}
+
+enum ForwardInputs<'a> {
+    Tokens(&'a [usize]),
+    Embeddings { data: &'a [f32], n_tokens: usize },
+}
+
+impl ForwardInputs<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Tokens(ids) => ids.len(),
+            Self::Embeddings { n_tokens, .. } => *n_tokens,
+        }
+    }
+}
+
+fn apply_attention_temp_scale(
+    q: &mut [f32],
+    m_rows: usize,
+    q_stride: usize,
+    start_pos: usize,
+    temp_scale: f32,
+    floor_scale: usize,
+) {
+    if temp_scale == 0.0 || floor_scale == 0 {
+        return;
+    }
+    let floor_f = floor_scale as f32;
+    for m in 0..m_rows {
+        let pos = (start_pos + m) as f32;
+        let factor = ((pos / floor_f).floor() + 1.0).ln() * temp_scale + 1.0;
+        if factor != 1.0 {
+            for x in &mut q[m * q_stride..(m + 1) * q_stride] {
+                *x *= factor;
+            }
+        }
     }
 }
 
@@ -751,7 +788,7 @@ impl<'a> TransformerModel<'a> {
                 crate::ops::rmsnorm_inplace(head, kw, self.config.rms_norm_eps)?;
             }
         }
-        rope_apply_batch(
+        rope_apply_ext_batch(
             q,
             m_rows,
             self.config.n_heads,
@@ -760,8 +797,17 @@ impl<'a> TransformerModel<'a> {
             start_pos,
             self.config.rope_freq_base,
             self.config.rope_style,
+            self.config.rope_yarn.as_ref(),
         )?;
-        rope_apply_batch(
+        apply_attention_temp_scale(
+            q,
+            m_rows,
+            scratch.q_dim,
+            start_pos,
+            self.config.attention_temp_scale,
+            self.config.attention_temp_floor_scale,
+        );
+        rope_apply_ext_batch(
             k,
             m_rows,
             self.config.n_kv_heads,
@@ -770,6 +816,7 @@ impl<'a> TransformerModel<'a> {
             start_pos,
             self.config.rope_freq_base,
             self.config.rope_style,
+            self.config.rope_yarn.as_ref(),
         )?;
 
         kv.append_kv(layer_idx, start_pos, m_rows, k, v)?;
@@ -899,8 +946,8 @@ impl<'a> TransformerModel<'a> {
         logits_out: &mut [f32],
         pool: Option<&ClusterPool>,
         core_weights: Option<&[u32]>,
-        mut backend: Option<&mut B>,
-        mut cancelled: impl FnMut() -> bool,
+        backend: Option<&mut B>,
+        cancelled: impl FnMut() -> bool,
     ) -> Result<bool, TransformerError> {
         if token_ids.is_empty() {
             return Err(TransformerError::ShapeMismatch {
@@ -909,6 +956,73 @@ impl<'a> TransformerModel<'a> {
                 actual: "0 tokens".to_string(),
             });
         }
+        self.forward_inputs_cancellable(
+            ForwardInputs::Tokens(token_ids),
+            start_pos,
+            kv,
+            scratch,
+            logits_out,
+            pool,
+            core_weights,
+            backend,
+            cancelled,
+        )
+    }
+
+    /// Prefill an explicit `[n_tokens * embed_dim]` embedding matrix (for multimodal inputs)
+    /// and project the final position's hidden state into `logits_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_embeddings_cancellable<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        embeddings: &[f32],
+        n_tokens: usize,
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        logits_out: &mut [f32],
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        backend: Option<&mut B>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, TransformerError> {
+        let d = self.config.embed_dim;
+        if n_tokens == 0 || embeddings.len() != n_tokens.saturating_mul(d) {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "embeddings".to_string(),
+                expected: format!("{n_tokens} x {d} elements (>= 1 token)"),
+                actual: format!("len={}", embeddings.len()),
+            });
+        }
+        self.forward_inputs_cancellable(
+            ForwardInputs::Embeddings {
+                data: embeddings,
+                n_tokens,
+            },
+            start_pos,
+            kv,
+            scratch,
+            logits_out,
+            pool,
+            core_weights,
+            backend,
+            cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_inputs_cancellable<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        inputs: ForwardInputs<'_>,
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        logits_out: &mut [f32],
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        mut backend: Option<&mut B>,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, TransformerError> {
+        let total_tokens = inputs.len();
         if logits_out.len() < self.config.vocab_size {
             return Err(TransformerError::ShapeMismatch {
                 tensor: "logits_out".to_string(),
@@ -922,13 +1036,20 @@ impl<'a> TransformerModel<'a> {
         let mut processed = 0usize;
         let mut last_chunk_m = 0usize;
 
-        while processed < token_ids.len() {
-            let chunk = &token_ids[processed..(processed + chunk_cap).min(token_ids.len())];
-            let m_rows = chunk.len();
+        while processed < total_tokens {
+            let end = (processed + chunk_cap).min(total_tokens);
+            let m_rows = end - processed;
             let chunk_start = start_pos + processed;
 
-            for (m, &tok) in chunk.iter().enumerate() {
-                self.lookup_token(tok, &mut scratch.x[m * d..(m + 1) * d])?;
+            match inputs {
+                ForwardInputs::Tokens(ids) => {
+                    for (m, &tok) in ids[processed..end].iter().enumerate() {
+                        self.lookup_token(tok, &mut scratch.x[m * d..(m + 1) * d])?;
+                    }
+                }
+                ForwardInputs::Embeddings { data, .. } => {
+                    scratch.x[..m_rows * d].copy_from_slice(&data[processed * d..end * d]);
+                }
             }
 
             let mut x_chunk = std::mem::take(&mut scratch.x);
@@ -963,7 +1084,7 @@ impl<'a> TransformerModel<'a> {
             last_chunk_m = m_rows;
         }
 
-        kv.set_seq_len(start_pos + token_ids.len())?;
+        kv.set_seq_len(start_pos + total_tokens)?;
         if cancelled() {
             return Ok(false);
         }
@@ -1131,7 +1252,7 @@ impl<'a> TransformerModel<'a> {
                 crate::ops::rmsnorm_inplace(head, kw, self.config.rms_norm_eps)?;
             }
         }
-        rope_apply_batch(
+        rope_apply_ext_batch(
             &mut q,
             m_rows,
             self.config.n_heads,
@@ -1140,8 +1261,17 @@ impl<'a> TransformerModel<'a> {
             start_pos,
             self.config.rope_freq_base,
             self.config.rope_style,
+            self.config.rope_yarn.as_ref(),
         )?;
-        rope_apply_batch(
+        apply_attention_temp_scale(
+            &mut q,
+            m_rows,
+            q_dim,
+            start_pos,
+            self.config.attention_temp_scale,
+            self.config.attention_temp_floor_scale,
+        );
+        rope_apply_ext_batch(
             &mut k,
             m_rows,
             self.config.n_kv_heads,
@@ -1150,6 +1280,7 @@ impl<'a> TransformerModel<'a> {
             start_pos,
             self.config.rope_freq_base,
             self.config.rope_style,
+            self.config.rope_yarn.as_ref(),
         )?;
 
         kv_ref.append(layer_idx, start_pos, m_rows, &k, &v);
@@ -1795,7 +1926,7 @@ impl RefTransformerFp32 {
             }
         }
 
-        rope_apply_batch(
+        rope_apply_ext_batch(
             &mut q,
             m_rows,
             self.cfg.n_heads,
@@ -1804,8 +1935,17 @@ impl RefTransformerFp32 {
             start_pos,
             self.cfg.rope_freq_base,
             self.cfg.rope_style,
+            self.cfg.rope_yarn.as_ref(),
         )?;
-        rope_apply_batch(
+        apply_attention_temp_scale(
+            &mut q,
+            m_rows,
+            q_dim,
+            start_pos,
+            self.cfg.attention_temp_scale,
+            self.cfg.attention_temp_floor_scale,
+        );
+        rope_apply_ext_batch(
             &mut k,
             m_rows,
             self.cfg.n_kv_heads,
@@ -1814,6 +1954,7 @@ impl RefTransformerFp32 {
             start_pos,
             self.cfg.rope_freq_base,
             self.cfg.rope_style,
+            self.cfg.rope_yarn.as_ref(),
         )?;
 
         kv.append_kv(layer_idx, start_pos, m_rows, &k, &v)?;
@@ -2271,6 +2412,9 @@ pub fn build_synthetic_transformer_gguf(
         rope_freq_base: rope_base,
         rope_dim: head_dim,
         tie_word_embeddings: true,
+        rope_yarn: None,
+        attention_temp_scale: 0.0,
+        attention_temp_floor_scale: 16384,
     };
 
     SyntheticTransformerFixture {

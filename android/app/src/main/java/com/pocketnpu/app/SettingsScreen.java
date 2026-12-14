@@ -56,12 +56,7 @@ final class SettingsScreen {
             labels[i] = modes[i].label;
             if (modes[i].wire.equals(curTheme)) sel = i;
         }
-        android.widget.ArrayAdapter<String> ta = new android.widget.ArrayAdapter<>(
-            activity, android.R.layout.simple_spinner_item, labels);
-        ta.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        themeSpin.setAdapter(ta);
-        themeSpin.setSelection(sel);
-        themeSpin.setMinimumHeight(DesignTokens.dp(activity, 48));
+        UiKit.styleSpinner(themeSpin, t, labels, sel);
         uiCard.addView(themeSpin);
         themeSpin.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             public void onItemSelected(android.widget.AdapterView<?> a, View v, int pos, long id) {
@@ -154,7 +149,7 @@ final class SettingsScreen {
         privCard.addView(privacyStatsText);
 
         LinearLayout privRow = new LinearLayout(activity);
-        Button delChatsBtn = UiKit.dangerButton(activity, t, "Clear All Chats");
+        Button delChatsBtn = UiKit.dangerButton(activity, t, "Clear Chats");
         delChatsBtn.setOnClickListener(v -> new AlertDialog.Builder(activity)
             .setTitle("Delete all conversations?")
             .setNegativeButton("Cancel", null)
@@ -162,14 +157,28 @@ final class SettingsScreen {
                 activity.storage().clearAllChats();
                 activity.postIfActive(() -> {
                     activity.chatScreen().resetChat();
-                    privacyStatsText.setText("Stored conversations: 0 · RAG documents: " + activity.storage().documentCount());
+                    refresh();
                     activity.showFeedback("All chats deleted.", false);
                 });
             })).show());
         LinearLayout.LayoutParams pr1 = new LinearLayout.LayoutParams(0, -2, 1f);
-        pr1.setMarginEnd(DesignTokens.dp(activity, 8));
+        pr1.setMarginEnd(DesignTokens.dp(activity, 6));
         privRow.addView(delChatsBtn, pr1);
-        Button wizardBtn = UiKit.secondaryButton(activity, t, "Setup Wizard");
+        Button delDocsBtn = UiKit.dangerButton(activity, t, "Clear Docs");
+        delDocsBtn.setOnClickListener(v -> new AlertDialog.Builder(activity)
+            .setTitle("Delete all imported RAG documents?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Delete", (d, w) -> activity.runLocal(() -> {
+                activity.storage().clearAllDocuments();
+                activity.postIfActive(() -> {
+                    refresh();
+                    activity.showFeedback("All imported documents deleted.", false);
+                });
+            })).show());
+        LinearLayout.LayoutParams pr2 = new LinearLayout.LayoutParams(0, -2, 1f);
+        pr2.setMarginEnd(DesignTokens.dp(activity, 6));
+        privRow.addView(delDocsBtn, pr2);
+        Button wizardBtn = UiKit.secondaryButton(activity, t, "Wizard");
         wizardBtn.setOnClickListener(v -> OnboardingDialog.show(activity, t));
         privRow.addView(wizardBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         privCard.addView(privRow);
@@ -208,29 +217,29 @@ final class SettingsScreen {
     private void showGenerationDialog() {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackgroundColor(t.bgPrimary);
         int p = DesignTokens.dp(activity, 18);
         box.setPadding(p, p, p, p);
         Spinner ctxSpin = new Spinner(activity);
         String[] ctxOpts = {"1,024 tokens", "2,048 tokens", "4,096 tokens", "8,192 tokens"};
-        android.widget.ArrayAdapter<String> a1 = new android.widget.ArrayAdapter<>(activity, android.R.layout.simple_spinner_item, ctxOpts);
-        a1.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        ctxSpin.setAdapter(a1);
-        ctxSpin.setSelection(Math.max(0, Math.min(3, Integer.numberOfTrailingZeros(activity.preferences().getInt("context_length", 2048)) - 10)));
+        UiKit.styleSpinner(ctxSpin, t, ctxOpts,
+            Math.max(0, Math.min(3, Integer.numberOfTrailingZeros(activity.preferences().getInt("context_length", 2048)) - 10)));
         box.addView(UiKit.label(activity, "Context window", 13, t.textSecondary, true));
         box.addView(ctxSpin);
 
         Spinner repSpin = new Spinner(activity);
         String[] repOpts = {"64 tokens", "128 tokens", "256 tokens", "512 tokens", "1,024 tokens"};
-        android.widget.ArrayAdapter<String> a2 = new android.widget.ArrayAdapter<>(activity, android.R.layout.simple_spinner_item, repOpts);
-        a2.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        repSpin.setAdapter(a2);
-        repSpin.setSelection(Math.max(0, Math.min(4, Integer.numberOfTrailingZeros(activity.preferences().getInt("reply_limit", 256)) - 6)));
+        UiKit.styleSpinner(repSpin, t, repOpts,
+            Math.max(0, Math.min(4, Integer.numberOfTrailingZeros(activity.preferences().getInt("reply_limit", 256)) - 6)));
         box.addView(UiKit.label(activity, "Max reply tokens", 13, t.textSecondary, true));
         box.addView(repSpin);
 
         EditText sys = new EditText(activity);
         sys.setHint("Optional custom system prompt");
         sys.setText(activity.preferences().getString("instructions", ""));
+        sys.setTextColor(t.textPrimary);
+        sys.setHintTextColor(t.textSecondary);
+        sys.setTextSize(14);
         sys.setMinLines(3);
         box.addView(UiKit.label(activity, "System instructions", 13, t.textSecondary, true));
         box.addView(sys);
@@ -240,13 +249,33 @@ final class SettingsScreen {
             .setView(box)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Save", (d, w) -> {
+                int prevCtx = activity.preferences().getInt("context_length", 2048);
+                int nextCtx = 1024 << ctxSpin.getSelectedItemPosition();
                 activity.preferences().edit()
-                    .putInt("context_length", 1024 << ctxSpin.getSelectedItemPosition())
+                    .putInt("context_length", nextCtx)
                     .putInt("reply_limit", 64 << repSpin.getSelectedItemPosition())
                     .putString("instructions", sys.getText().toString().trim())
                     .apply();
-                activity.showFeedback("Saved generation defaults.", false);
+                if (nextCtx != prevCtx && activity.engine().activeSpec() != null) {
+                    activity.showFeedback("Saved generation defaults. Reloading model context…", false);
+                    activity.reloadSavedModel();
+                } else {
+                    activity.showFeedback("Saved generation defaults.", false);
+                }
             }).show();
+    }
+
+    void refresh() {
+        if (cacheText != null) {
+            cacheText.setText("Block cache: " + StorageInspector.formatBytes(StorageInspector.cacheUsedBytes(activity)));
+        }
+        if (privacyStatsText != null) {
+            privacyStatsText.setText(
+                "Stored conversations: " + activity.storage().chatCount()
+                + " · RAG documents: " + activity.storage().documentCount()
+                + " · Server running: " + activity.engine().server().snapshot().running
+            );
+        }
     }
 
     private void showEngineLogs() {

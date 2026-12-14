@@ -149,28 +149,28 @@ public final class BundleInspectResult {
                     JSONObject st = c.optJSONObject("storage");
                     if (st == null) st = new JSONObject();
                     comps.add(new ComponentInfo(
-                        c.optString("role", ""),
-                        c.optString("source_id", ""),
-                        c.optString("arch", ""),
-                        c.optString("component_kind", ""),
+                        optStr(c, "role", ""),
+                        optStr(c, "source_id", ""),
+                        optStr(c, "arch", ""),
+                        optStr(c, "component_kind", ""),
                         c.optLong("tensor_count", 0),
                         c.optLong("file_bytes", 0),
                         c.optLong("exact_weights_bytes", 0),
                         c.optBoolean("is_lazy_optional", false),
-                        c.optString("discovery_note", ""),
-                        st.optString("kind", ""),
+                        optStr(c, "discovery_note", ""),
+                        optStr(st, "kind", ""),
                         st.optDouble("est_seq_mb_s", 0.0),
                         st.optDouble("est_rand_latency_us", 0.0),
                         st.optBoolean("suitable_for_live_weights", true),
                         st.optBoolean("is_remote", false),
-                        st.optString("filesystem", "")
+                        optStr(st, "filesystem", "")
                     ));
                 }
             }
             return new BundleInspectResult(
                 null,
-                bundle.optString("primary_arch", ""),
-                bundle.optString("model_name", "Model"),
+                optStr(bundle, "primary_arch", ""),
+                optStr(bundle, "model_name", "Model"),
                 bundle.optLong("total_tensors_indexed", 0),
                 bundle.optLong("total_weight_bytes", 0),
                 bundle.optBoolean("is_sharded", false),
@@ -182,12 +182,12 @@ public final class BundleInspectResult {
                 bundle.optBoolean("redundant_external_mtp", false),
                 warnings,
                 comps,
-                sched.optString("profile", ""),
-                sched.optString("memory_mode", ""),
+                optStr(sched, "profile", ""),
+                optStr(sched, "memory_mode", ""),
                 sched.optLong("expert_cache_budget_bytes", 0),
                 sched.optLong("staging_arena_bytes", 0),
                 sched.optInt("max_context_len", 0),
-                sched.optString("kv_dtype", ""),
+                optStr(sched, "kv_dtype", ""),
                 sched.optInt("prefill_threads", 0),
                 sched.optInt("decode_threads", 0),
                 sched.optInt("io_threads", 0),
@@ -195,14 +195,19 @@ public final class BundleInspectResult {
                 sched.optBoolean("allow_gpu", false),
                 sched.optBoolean("allow_npu", false),
                 sched.optBoolean("mtp_recommended", false),
-                sched.optString("mtp_reason", ""),
-                sched.optString("thermal_regime", "Normal"),
+                optStr(sched, "mtp_reason", ""),
+                optStr(sched, "thermal_regime", "Normal"),
                 notes,
                 json
             );
         } catch (Exception e) {
             return errorResult("Failed parsing bundle report: " + e.getMessage(), json);
         }
+    }
+
+    private static String optStr(JSONObject obj, String key, String fallback) {
+        if (obj == null || !obj.has(key) || obj.isNull(key)) return fallback;
+        return obj.optString(key, fallback);
     }
 
     private static BundleInspectResult errorResult(String msg, String raw) {
@@ -218,6 +223,7 @@ public final class BundleInspectResult {
         ArrayList<String> out = new ArrayList<>();
         if (arr != null) {
             for (int i = 0; i < arr.length(); i++) {
+                if (arr.isNull(i)) continue;
                 String s = arr.optString(i, "");
                 if (!s.isEmpty()) out.add(s);
             }

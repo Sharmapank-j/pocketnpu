@@ -35,6 +35,10 @@ final class EngineScreen {
     private MemBarView memBar;
     private TextView infDecode, infPrefill, infTtft, infCtx, infBackend, infCache, moeFlowText;
     private TextView benchOutput;
+    private android.widget.Spinner profSpinner, mtpSpinner, kvSpinner;
+    private Switch thinkSw, remoteSw;
+    private TextView profDesc;
+    private boolean suppressControls = false;
     private final HardwareDiagnostics.CpuStatCursor cpuCursor = new HardwareDiagnostics.CpuStatCursor();
 
     private final Runnable pollTask = new Runnable() {
@@ -149,28 +153,24 @@ final class EngineScreen {
         LinearLayout profCard = UiKit.card(activity, t);
         profCard.addView(UiKit.label(activity, "Adaptive Operating Profiles", 15, t.textPrimary, true));
         String curProf = activity.preferences().getString("operating_profile", "balanced");
-        android.widget.Spinner profSpinner = new android.widget.Spinner(activity);
+        profSpinner = new android.widget.Spinner(activity);
         String[] profTitles = new String[OperatingProfile.values().length];
         int selIdx = 0;
         for (int i = 0; i < OperatingProfile.values().length; i++) {
             profTitles[i] = OperatingProfile.values()[i].title;
             if (OperatingProfile.values()[i].wireName.equals(curProf)) selIdx = i;
         }
-        android.widget.ArrayAdapter<String> pa = new android.widget.ArrayAdapter<>(
-            activity, android.R.layout.simple_spinner_item, profTitles);
-        pa.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        profSpinner.setAdapter(pa);
-        profSpinner.setSelection(selIdx);
-        profSpinner.setMinimumHeight(DesignTokens.dp(activity, 48));
+        UiKit.styleSpinner(profSpinner, t, profTitles, selIdx);
         profCard.addView(profSpinner);
 
-        TextView profDesc = UiKit.label(activity, OperatingProfile.values()[selIdx].summary, 12, t.textSecondary, false);
+        profDesc = UiKit.label(activity, OperatingProfile.values()[selIdx].summary, 12, t.textSecondary, false);
         profDesc.setPadding(0, DesignTokens.dp(activity, 4), 0, DesignTokens.dp(activity, 8));
         profCard.addView(profDesc);
         profSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             public void onItemSelected(android.widget.AdapterView<?> p1, View v, int pos, long id) {
                 OperatingProfile chosen = OperatingProfile.values()[pos];
                 profDesc.setText(chosen.summary);
+                if (suppressControls) return;
                 String prev = activity.preferences().getString("operating_profile", "balanced");
                 if (!prev.equals(chosen.wireName)) {
                     activity.preferences().edit().putString("operating_profile", chosen.wireName).apply();
@@ -182,22 +182,18 @@ final class EngineScreen {
         });
 
         String curMtp = activity.preferences().getString("mtp_policy", "auto");
-        android.widget.Spinner mtpSpinner = new android.widget.Spinner(activity);
+        mtpSpinner = new android.widget.Spinner(activity);
         String[] mtpTitles = new String[MtpPolicy.values().length];
         int mtpIdx = 0;
         for (int i = 0; i < MtpPolicy.values().length; i++) {
             mtpTitles[i] = MtpPolicy.values()[i].label;
             if (MtpPolicy.values()[i].wireName.equals(curMtp)) mtpIdx = i;
         }
-        android.widget.ArrayAdapter<String> ma = new android.widget.ArrayAdapter<>(
-            activity, android.R.layout.simple_spinner_item, mtpTitles);
-        ma.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        mtpSpinner.setAdapter(ma);
-        mtpSpinner.setSelection(mtpIdx);
-        mtpSpinner.setMinimumHeight(DesignTokens.dp(activity, 48));
+        UiKit.styleSpinner(mtpSpinner, t, mtpTitles, mtpIdx);
         profCard.addView(mtpSpinner);
         mtpSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             public void onItemSelected(android.widget.AdapterView<?> p1, View v, int pos, long id) {
+                if (suppressControls) return;
                 MtpPolicy chosen = MtpPolicy.values()[pos];
                 String prev = activity.preferences().getString("mtp_policy", "auto");
                 if (!prev.equals(chosen.wireName)) {
@@ -208,26 +204,82 @@ final class EngineScreen {
             public void onNothingSelected(android.widget.AdapterView<?> p1) {}
         });
 
-        Switch thinkSw = new Switch(activity);
+        String[] kvLabels = {"KV Cache: Profile Auto", "KV Cache: F16 (Max Precision)", "KV Cache: Q8_0 (~50% KV RAM)"};
+        String[] kvWires = {"", "F16", "Q8_0"};
+        String curKv = activity.preferences().getString("kv_override", "");
+        int kvIdx = "F16".equalsIgnoreCase(curKv) ? 1 : "Q8_0".equalsIgnoreCase(curKv) ? 2 : 0;
+        kvSpinner = new android.widget.Spinner(activity);
+        UiKit.styleSpinner(kvSpinner, t, kvLabels, kvIdx);
+        profCard.addView(kvSpinner);
+        kvSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            public void onItemSelected(android.widget.AdapterView<?> p1, View v, int pos, long id) {
+                if (suppressControls) return;
+                String chosen = kvWires[pos];
+                String prev = activity.preferences().getString("kv_override", "");
+                if (!prev.equalsIgnoreCase(chosen)) {
+                    activity.preferences().edit().putString("kv_override", chosen).apply();
+                    activity.showFeedback("KV cache set to " + (chosen.isEmpty() ? "Auto" : chosen) + ".", false);
+                    activity.reloadSavedModel();
+                }
+            }
+            public void onNothingSelected(android.widget.AdapterView<?> p1) {}
+        });
+
+        thinkSw = new Switch(activity);
         thinkSw.setText("Enable Qwen4 <think> reasoning tags");
         thinkSw.setTextColor(t.textPrimary);
         thinkSw.setChecked(activity.preferences().getBoolean("enable_thinking", true));
         thinkSw.setMinHeight(DesignTokens.dp(activity, 48));
-        thinkSw.setOnCheckedChangeListener((b, ch) -> activity.preferences().edit().putBoolean("enable_thinking", ch).apply());
+        thinkSw.setOnCheckedChangeListener((b, ch) -> {
+            if (!suppressControls) activity.preferences().edit().putBoolean("enable_thinking", ch).apply();
+        });
         profCard.addView(thinkSw);
 
+        remoteSw = new Switch(activity);
+        remoteSw.setText("Allow HTTP/HTTPS range streaming");
+        remoteSw.setTextColor(t.textPrimary);
+        remoteSw.setChecked(activity.preferences().getBoolean("allow_remote_streaming", false));
+        remoteSw.setMinHeight(DesignTokens.dp(activity, 48));
+        remoteSw.setOnCheckedChangeListener((b, ch) -> {
+            if (!suppressControls) {
+                activity.preferences().edit().putBoolean("allow_remote_streaming", ch).apply();
+                activity.reloadSavedModel();
+            }
+        });
+        profCard.addView(remoteSw);
+
         LinearLayout actRow = new LinearLayout(activity);
-        Button trimBtn = UiKit.secondaryButton(activity, t, "Trim Memory Now");
+        actRow.setGravity(Gravity.CENTER_VERTICAL);
+        int padH = DesignTokens.dp(activity, 8);
+        int padV = DesignTokens.dp(activity, 10);
+        Button trimBtn = UiKit.secondaryButton(activity, t, "Trim");
+        trimBtn.setSingleLine(true);
+        trimBtn.setMinWidth(0);
+        trimBtn.setMinimumWidth(0);
+        trimBtn.setPadding(padH, padV, padH, padV);
         trimBtn.setOnClickListener(v -> {
             activity.engine().requestLowMemoryTrim();
             activity.showFeedback("Queued cache slab trim.", false);
         });
         LinearLayout.LayoutParams al1 = new LinearLayout.LayoutParams(0, -2, 1f);
-        al1.setMarginEnd(DesignTokens.dp(activity, 8));
+        al1.setMarginEnd(DesignTokens.dp(activity, 6));
         actRow.addView(trimBtn, al1);
 
-        Button benchBtn = UiKit.primaryButton(activity, t, "Run CPU Quant Bench");
-        actRow.addView(benchBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+        Button benchBtn = UiKit.primaryButton(activity, t, "CPU Bench");
+        benchBtn.setSingleLine(true);
+        benchBtn.setMinWidth(0);
+        benchBtn.setMinimumWidth(0);
+        benchBtn.setPadding(padH, padV, padH, padV);
+        LinearLayout.LayoutParams al2 = new LinearLayout.LayoutParams(0, -2, 1.2f);
+        al2.setMarginEnd(DesignTokens.dp(activity, 6));
+        actRow.addView(benchBtn, al2);
+
+        Button vkBtn = UiKit.secondaryButton(activity, t, "Vulkan");
+        vkBtn.setSingleLine(true);
+        vkBtn.setMinWidth(0);
+        vkBtn.setMinimumWidth(0);
+        vkBtn.setPadding(padH, padV, padH, padV);
+        actRow.addView(vkBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         profCard.addView(actRow);
 
         benchOutput = UiKit.monoLabel(activity, "", 11, t.textSecondary);
@@ -236,18 +288,61 @@ final class EngineScreen {
         profCard.addView(benchOutput);
         benchBtn.setOnClickListener(v -> {
             benchBtn.setEnabled(false);
+            vkBtn.setEnabled(false);
             benchOutput.setVisibility(View.VISIBLE);
             benchOutput.setText("Benchmarking ARM64 NEON/DotProd kernels (Q4_0/Q4_K/Q5_K/Q6_K/Q8_0)…");
             activity.engine().runQuantBenchAsync((out, err) -> activity.postIfActive(() -> {
                 benchBtn.setEnabled(true);
+                vkBtn.setEnabled(true);
                 benchOutput.setText(out != null ? out : "Benchmark error: " + err);
+            }));
+        });
+        vkBtn.setOnClickListener(v -> {
+            benchBtn.setEnabled(false);
+            vkBtn.setEnabled(false);
+            benchOutput.setVisibility(View.VISIBLE);
+            benchOutput.setText("Benchmarking Vulkan compute shader parity & CPU crossover…");
+            activity.engine().runVulkanBenchAsync((out, err) -> activity.postIfActive(() -> {
+                benchBtn.setEnabled(true);
+                vkBtn.setEnabled(true);
+                benchOutput.setText(out != null ? out : "Vulkan bench error: " + err);
             }));
         });
         page.addView(profCard);
 
         activity.engine().probeHardwareAsync((hw, err) -> activity.postIfActive(() -> renderStaticHardware(hw)));
         refreshInferenceStats();
+        if (monitoringActive) setVisibleMonitoring(true);
         return sv;
+    }
+
+    void syncFromPreferences() {
+        if (profSpinner == null) return;
+        suppressControls = true;
+        try {
+            String curProf = activity.preferences().getString("operating_profile", "balanced");
+            for (int i = 0; i < OperatingProfile.values().length; i++) {
+                if (OperatingProfile.values()[i].wireName.equals(curProf)) {
+                    profSpinner.setSelection(i);
+                    profDesc.setText(OperatingProfile.values()[i].summary);
+                    break;
+                }
+            }
+            String curMtp = activity.preferences().getString("mtp_policy", "auto");
+            for (int i = 0; i < MtpPolicy.values().length; i++) {
+                if (MtpPolicy.values()[i].wireName.equals(curMtp)) {
+                    mtpSpinner.setSelection(i);
+                    break;
+                }
+            }
+            String curKv = activity.preferences().getString("kv_override", "");
+            int kvIdx = "F16".equalsIgnoreCase(curKv) ? 1 : "Q8_0".equalsIgnoreCase(curKv) ? 2 : 0;
+            if (kvSpinner != null) kvSpinner.setSelection(kvIdx);
+            if (thinkSw != null) thinkSw.setChecked(activity.preferences().getBoolean("enable_thinking", true));
+            if (remoteSw != null) remoteSw.setChecked(activity.preferences().getBoolean("allow_remote_streaming", false));
+        } finally {
+            suppressControls = false;
+        }
     }
 
     void setVisibleMonitoring(boolean visible) {
@@ -279,11 +374,12 @@ final class EngineScreen {
         }
         if (ramVal != null && s.ramTotalMiB > 0) {
             long used = Math.max(0L, s.ramTotalMiB - s.ramAvailMiB);
+            long otherUsed = Math.max(0L, used - s.processPssMiB);
             ramVal.setText(s.ramAvailMiB + " free / " + s.processPssMiB + " MB PSS");
             BundleInspectResult ins = activity.engine().activeInspect();
             long cacheB = ins != null ? ins.expertCacheBudgetBytes / (1024L * 1024L) : 0L;
             memBar.setFractions(
-                used / (float) s.ramTotalMiB,
+                otherUsed / (float) s.ramTotalMiB,
                 s.processPssMiB / (float) s.ramTotalMiB,
                 cacheB / (float) s.ramTotalMiB
             );
@@ -295,16 +391,19 @@ final class EngineScreen {
         if (thermalVal != null) {
             EngineTurnResult tr = activity.engine().lastTurnResult();
             String reg = tr != null ? tr.thermalRegime : "normal";
-            thermalVal.setText((!Double.isNaN(s.batteryTempC) ? String.format(Locale.US, "%.1f°C", s.batteryTempC) : "--")
+            double temp = !Double.isNaN(s.batteryTempC) ? s.batteryTempC : (hw != null ? hw.maxZoneTempC : Double.NaN);
+            thermalVal.setText((!Double.isNaN(temp) ? String.format(Locale.US, "%.1f°C", temp) : "--")
                 + " · " + reg);
         }
         if (clockText != null) {
+            boolean anyClk = false;
             StringBuilder sb = new StringBuilder("Clocks MHz: ");
             for (int i = 0; i < s.coreFreqMhz.length; i++) {
+                if (s.coreFreqMhz[i] > 0) anyClk = true;
                 if (i > 0) sb.append(" ");
                 sb.append("c").append(i).append(":").append(s.coreFreqMhz[i]);
             }
-            clockText.setText(sb.toString());
+            clockText.setText(anyClk ? sb.toString() : "Clocks: Restricted by kernel sysfs");
         }
         refreshInferenceStats();
     }
@@ -317,6 +416,14 @@ final class EngineScreen {
             infBackend.setText("Model: " + ins.modelName + " (" + ins.primaryArch + ") · Mode: " + ins.memoryMode
                 + " · CPU: " + ins.prefillThreads + "P/" + ins.decodeThreads + "D/" + ins.ioThreads + " IO"
                 + (ins.allowGpu ? " + Vulkan" : " (GPU off)"));
+        } else {
+            infBackend.setText("Backend: Idle · Load a bundle in Models");
+            infCtx.setText("");
+            infDecode.setText("0.0 t/s");
+            infPrefill.setText("0.0 t/s");
+            infTtft.setText("-- ms");
+            infCache.setText("--%");
+            moeFlowText.setText("Storage -> Staging/ExpertCache -> Compute -> Evict & Recycle\nNo active out-of-core turn yet.");
         }
         if (res == null || res.hasError()) return;
         infDecode.setText(String.format(Locale.US, "%.1f t/s", res.decodeTps));

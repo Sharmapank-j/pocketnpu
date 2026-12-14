@@ -27,6 +27,7 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 
@@ -83,7 +84,14 @@ final class ModelsScreen {
 
         Button importBtn = UiKit.primaryButton(activity, t, "+ Import GGUF");
         importBtn.setOnClickListener(v -> pickModelFiles(null));
-        topRow.addView(importBtn);
+        LinearLayout.LayoutParams imLp = new LinearLayout.LayoutParams(-2, -2);
+        imLp.setMarginEnd(DesignTokens.dp(activity, 6));
+        topRow.addView(importBtn, imLp);
+
+        Button urlBtn = UiKit.secondaryButton(activity, t, "+ URL");
+        urlBtn.setMinimumWidth(0);
+        urlBtn.setOnClickListener(v -> showAddRemoteUrlDialog());
+        topRow.addView(urlBtn);
         header.addView(topRow);
 
         searchBox = UiKit.searchInput(activity, t, "Search models, architectures, shards…");
@@ -159,11 +167,12 @@ final class ModelsScreen {
         activity.startActivityForResult(picker, MainActivity.PICK_MODEL);
     }
 
-    void handlePickedUris(ArrayList<Uri> uris, ArrayList<String> names) {
+    void handlePickedUris(ArrayList<Uri> uris, ArrayList<String> names, long[] sizes) {
         if (uris.isEmpty()) return;
         ArrayList<BundleSource> newSources = new ArrayList<>();
         for (int i = 0; i < uris.size(); i++) {
-            newSources.add(BundleSource.fromSafUri(uris.get(i).toString(), names.get(i), 0L));
+            long sz = (sizes != null && i < sizes.length) ? sizes[i] : 0L;
+            newSources.add(BundleSource.fromSafUri(uris.get(i).toString(), names.get(i), sz));
         }
         BundleSpec merged;
         String profile = activity.preferences().getString("operating_profile", "balanced");
@@ -179,9 +188,9 @@ final class ModelsScreen {
                 OperatingProfile.fromWire(profile),
                 com.pocketnpu.engine.MtpPolicy.fromWire(mtp),
                 cache,
-                "",
-                0,
-                false,
+                activity.preferences().getString("kv_override", ""),
+                activity.preferences().getInt("context_length", 2048),
+                activity.preferences().getBoolean("allow_remote_streaming", false),
                 false
             );
             appendTargetBundle = null;
@@ -194,9 +203,9 @@ final class ModelsScreen {
                 OperatingProfile.fromWire(profile),
                 com.pocketnpu.engine.MtpPolicy.fromWire(mtp),
                 cache,
-                "",
-                0,
-                false,
+                activity.preferences().getString("kv_override", ""),
+                activity.preferences().getInt("context_length", 2048),
+                activity.preferences().getBoolean("allow_remote_streaming", false),
                 false
             );
         }
@@ -210,25 +219,62 @@ final class ModelsScreen {
         listContainer.removeAllViews();
 
         List<BundleSpec> local = activity.engine().discoverLocalBundles();
+        LinkedHashMap<String, BundleSpec> localById = new LinkedHashMap<>();
+        for (BundleSpec l : local) localById.put(l.id, l);
         List<BundleSpec> saved = loadSavedCatalog();
-        ArrayList<BundleSpec> all = new ArrayList<>(saved);
+        ArrayList<BundleSpec> all = new ArrayList<>();
         HashSet<String> seenIds = new HashSet<>();
-        for (BundleSpec s : saved) seenIds.add(s.id);
+        for (BundleSpec s : saved) {
+            BundleSpec freshLocal = localById.get(s.id);
+            if (freshLocal != null) {
+                ArrayList<BundleSource> mergedSources = new ArrayList<>(freshLocal.sources);
+                HashSet<String> keys = new HashSet<>();
+                for (BundleSource fs : freshLocal.sources) {
+                    keys.add(fs.filePath.isEmpty() ? fs.uriString : fs.filePath);
+                }
+                for (BundleSource extra : s.sources) {
+                    String k = extra.filePath.isEmpty() ? extra.uriString : extra.filePath;
+                    if (!k.isEmpty() && keys.add(k)) {
+                        mergedSources.add(extra);
+                    }
+                }
+                String label = freshLocal.displayName;
+                if (mergedSources.size() > freshLocal.sources.size()) {
+                    label = s.displayName;
+                }
+                all.add(new BundleSpec(
+                    s.id,
+                    label,
+                    mergedSources,
+                    s.profile,
+                    s.mtpPolicy,
+                    s.cacheDir.isEmpty() ? freshLocal.cacheDir : s.cacheDir,
+                    s.kvOverride,
+                    s.contextLenOverride,
+                    s.allowRemoteStreaming,
+                    s.discoverSiblings || freshLocal.discoverSiblings
+                ));
+            } else {
+                all.add(s);
+            }
+            seenIds.add(s.id);
+        }
         for (BundleSpec l : local) {
             if (!seenIds.contains(l.id)) all.add(l);
         }
 
+        String internalRoot = StorageInspector.internalModelsDir(activity).getAbsolutePath();
         HashSet<String> favs = loadFavourites();
         ArrayList<BundleSpec> filtered = new ArrayList<>();
         for (BundleSpec spec : all) {
             boolean isMulti = spec.sources.size() > 1;
             boolean isInt = false;
-            long bytes = 0;
             StringBuilder matchBuf = new StringBuilder(spec.displayName.toLowerCase(Locale.ROOT));
             for (BundleSource s : spec.sources) {
                 matchBuf.append(' ').append(s.name.toLowerCase(Locale.ROOT));
-                if (s.filePath.contains("/files/models")) isInt = true;
-                bytes += s.sizeBytes;
+                if (!s.filePath.isEmpty() && (s.filePath.startsWith(internalRoot) || s.filePath.contains("/files/models"))) {
+                    isInt = true;
+                }
             }
             if (!queryText.isEmpty() && !matchBuf.toString().contains(queryText)) continue;
             if (activeFilter == Filter.BUNDLES && !isMulti) continue;
@@ -256,9 +302,9 @@ final class ModelsScreen {
         }
 
         LinearLayout rowPair = null;
-        boolean wide = gridMode && DesignTokens.useNavigationRail(activity);
+        boolean wide = gridMode && activity.getResources().getConfiguration().screenWidthDp >= 360;
         for (int i = 0; i < filtered.size(); i++) {
-            View card = buildBundleCard(filtered.get(i), favs);
+            View card = buildBundleCard(filtered.get(i), favs, wide);
             if (wide) {
                 if (i % 2 == 0) {
                     rowPair = new LinearLayout(activity);
@@ -276,8 +322,12 @@ final class ModelsScreen {
         }
     }
 
-    private View buildBundleCard(BundleSpec spec, HashSet<String> favs) {
+    private View buildBundleCard(BundleSpec spec, HashSet<String> favs, boolean compactCard) {
         LinearLayout card = UiKit.card(activity, t);
+        if (compactCard) {
+            int cp = DesignTokens.dp(activity, 10);
+            card.setPadding(cp, cp, cp, cp);
+        }
         BundleSpec curActive = activity.engine().activeSpec();
         boolean isActive = curActive != null && curActive.id.equals(spec.id) && activity.engine().isSessionReady();
         BundleInspectResult inspect = isActive && activity.engine().activeInspect() != null
@@ -342,9 +392,13 @@ final class ModelsScreen {
         }
         card.addView(assessView);
 
-        LinearLayout actions = new LinearLayout(activity);
-        actions.setPadding(0, DesignTokens.dp(activity, 10), 0, 0);
+        int btnPadH = DesignTokens.dp(activity, compactCard ? 6 : 12);
+        int btnPadV = DesignTokens.dp(activity, 10);
         Button loadBtn = UiKit.primaryButton(activity, t, isActive ? "Reload" : "Load");
+        loadBtn.setSingleLine(true);
+        loadBtn.setMinWidth(0);
+        loadBtn.setMinimumWidth(0);
+        loadBtn.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
         loadBtn.setOnClickListener(v -> {
             String prof = activity.preferences().getString("operating_profile", "balanced");
             String mtp = activity.preferences().getString("mtp_policy", "auto");
@@ -359,11 +413,12 @@ final class ModelsScreen {
             activity.loadBundleIntoEngine(configured);
             activity.navigateTo(MainActivity.Tab.CHAT);
         });
-        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, -2, 1f);
-        b1.setMarginEnd(DesignTokens.dp(activity, 6));
-        actions.addView(loadBtn, b1);
 
         Button assessBtn = UiKit.secondaryButton(activity, t, "Assess");
+        assessBtn.setSingleLine(true);
+        assessBtn.setMinWidth(0);
+        assessBtn.setMinimumWidth(0);
+        assessBtn.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
         assessBtn.setOnClickListener(v -> {
             assessView.setVisibility(View.VISIBLE);
             assessView.setText("Inspecting GGUF metadata & out-of-core schedule…");
@@ -383,14 +438,71 @@ final class ModelsScreen {
                 }
             }));
         });
-        LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(-2, -2);
-        b2.setMarginEnd(DesignTokens.dp(activity, 6));
-        actions.addView(assessBtn, b2);
 
         Button addBtn = UiKit.secondaryButton(activity, t, "+ Part");
+        addBtn.setSingleLine(true);
+        addBtn.setMinWidth(0);
+        addBtn.setMinimumWidth(0);
+        addBtn.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
         addBtn.setOnClickListener(v -> pickModelFiles(spec));
-        actions.addView(addBtn);
-        card.addView(actions);
+
+        Button trailingBtn = null;
+        if (isActive) {
+            trailingBtn = UiKit.dangerButton(activity, t, "Unload");
+            trailingBtn.setSingleLine(true);
+            trailingBtn.setMinWidth(0);
+            trailingBtn.setMinimumWidth(0);
+            trailingBtn.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
+            trailingBtn.setOnClickListener(v -> {
+                activity.unloadActiveModel();
+                activity.showFeedback("Model unloaded from RAM.", false);
+            });
+        } else if (hasSaf || spec.id.startsWith("url:") || hasInternalFiles(spec)) {
+            trailingBtn = UiKit.dangerButton(activity, t, "×");
+            trailingBtn.setSingleLine(true);
+            trailingBtn.setMinWidth(0);
+            trailingBtn.setMinimumWidth(0);
+            trailingBtn.setContentDescription("Remove bundle");
+            trailingBtn.setOnClickListener(v -> confirmRemoveBundle(spec));
+        }
+
+        if (compactCard) {
+            LinearLayout row1 = new LinearLayout(activity);
+            row1.setPadding(0, DesignTokens.dp(activity, 10), 0, 0);
+            LinearLayout.LayoutParams r1a = new LinearLayout.LayoutParams(0, -2, 1f);
+            r1a.setMarginEnd(DesignTokens.dp(activity, 6));
+            row1.addView(loadBtn, r1a);
+            row1.addView(assessBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+            card.addView(row1);
+
+            LinearLayout row2 = new LinearLayout(activity);
+            row2.setPadding(0, DesignTokens.dp(activity, 6), 0, 0);
+            LinearLayout.LayoutParams r2a = new LinearLayout.LayoutParams(0, -2, 1f);
+            if (trailingBtn != null) r2a.setMarginEnd(DesignTokens.dp(activity, 6));
+            row2.addView(addBtn, r2a);
+            if (trailingBtn != null) {
+                row2.addView(trailingBtn, new LinearLayout.LayoutParams(0, -2, isActive ? 1f : 0.6f));
+            }
+            card.addView(row2);
+        } else {
+            LinearLayout actions = new LinearLayout(activity);
+            actions.setPadding(0, DesignTokens.dp(activity, 10), 0, 0);
+            LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, -2, 1f);
+            b1.setMarginEnd(DesignTokens.dp(activity, 6));
+            actions.addView(loadBtn, b1);
+
+            LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(-2, -2);
+            b2.setMarginEnd(DesignTokens.dp(activity, 6));
+            actions.addView(assessBtn, b2);
+            actions.addView(addBtn);
+
+            if (trailingBtn != null) {
+                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(-2, -2);
+                tlp.setMarginStart(DesignTokens.dp(activity, 6));
+                actions.addView(trailingBtn, tlp);
+            }
+            card.addView(actions);
+        }
 
         if (hasSaf) {
             Button stageBtn = UiKit.secondaryButton(activity, t, "Copy to Internal App Flash (Fast OOC)");
@@ -401,7 +513,12 @@ final class ModelsScreen {
                 stageBtn.setText("Copying to /data/files/models…");
                 activity.engine().stageSourcesToInternalAsync(spec, (staged, err) -> activity.postIfActive(() -> {
                     if (staged != null) {
+                        removeBundleFromCatalog(spec.id);
                         saveBundleToCatalog(staged);
+                        BundleSpec cur = activity.engine().activeSpec();
+                        if (cur != null && cur.id.equals(spec.id)) {
+                            activity.loadBundleIntoEngine(staged);
+                        }
                         refreshCatalog();
                         activity.showFeedback("Copied to internal flash.", false);
                     } else {
@@ -414,6 +531,90 @@ final class ModelsScreen {
             card.addView(stageBtn, stLp);
         }
         return card;
+    }
+
+    private boolean hasInternalFiles(BundleSpec spec) {
+        String intDir = StorageInspector.internalModelsDir(activity).getAbsolutePath();
+        for (BundleSource s : spec.sources) {
+            if (!s.filePath.isEmpty() && s.filePath.startsWith(intDir)) return true;
+        }
+        return false;
+    }
+
+    private void confirmRemoveBundle(BundleSpec spec) {
+        boolean deleteInternal = hasInternalFiles(spec);
+        new android.app.AlertDialog.Builder(activity)
+            .setTitle("Remove model bundle?")
+            .setMessage(deleteInternal
+                ? "Remove " + spec.displayName + " from catalog and delete copied files in internal app flash?"
+                : "Remove " + spec.displayName + " from saved catalog?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Remove", (d, w) -> {
+                if (deleteInternal) {
+                    String intDir = StorageInspector.internalModelsDir(activity).getAbsolutePath();
+                    for (BundleSource s : spec.sources) {
+                        if (!s.filePath.isEmpty() && s.filePath.startsWith(intDir)) {
+                            new java.io.File(s.filePath).delete();
+                        }
+                    }
+                }
+                removeBundleFromCatalog(spec.id);
+                refreshCatalog();
+                activity.showFeedback("Bundle removed.", false);
+            })
+            .show();
+    }
+
+    private void showAddRemoteUrlDialog() {
+        EditText urlInput = UiKit.searchInput(activity, t, "https://.../model.gguf");
+        urlInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int p = DesignTokens.dp(activity, 16);
+        box.setPadding(p, p, p, p);
+        TextView note = UiKit.label(activity,
+            "Streams tensors via HTTP Range into local block cache (never treats remote storage as RAM). HTTPS recommended.",
+            12, t.textSecondary, false);
+        note.setPadding(0, 0, 0, DesignTokens.dp(activity, 8));
+        box.addView(note);
+        box.addView(urlInput);
+        new android.app.AlertDialog.Builder(activity)
+            .setTitle("Add Remote GGUF URL")
+            .setView(box)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Add & Load", (d, w) -> {
+                String url = urlInput.getText().toString().trim();
+                if (!url.startsWith("https://") && !url.startsWith("http://")) {
+                    activity.showFeedback("Enter a valid https:// or http:// GGUF URL.", true);
+                    return;
+                }
+                String name = url.substring(url.lastIndexOf('/') + 1);
+                if (name.isEmpty() || !name.toLowerCase(Locale.ROOT).endsWith(".gguf")) {
+                    name = "remote-model.gguf";
+                }
+                ArrayList<BundleSource> srcs = new ArrayList<>();
+                srcs.add(BundleSource.fromFilePath(url, name, 0L));
+                activity.preferences().edit().putBoolean("allow_remote_streaming", true).apply();
+                String prof = activity.preferences().getString("operating_profile", "balanced");
+                if ("offline-only".equals(prof)) {
+                    prof = "cloud-assisted";
+                    activity.preferences().edit().putString("operating_profile", prof).apply();
+                }
+                BundleSpec spec = new BundleSpec(
+                    "url:" + url, name, srcs, OperatingProfile.fromWire(prof),
+                    com.pocketnpu.engine.MtpPolicy.fromWire(activity.preferences().getString("mtp_policy", "auto")),
+                    StorageInspector.cacheDir(activity).getAbsolutePath(),
+                    activity.preferences().getString("kv_override", ""),
+                    activity.preferences().getInt("context_length", 2048),
+                    true,
+                    false
+                );
+                saveBundleToCatalog(spec);
+                activity.loadBundleIntoEngine(spec);
+                refreshCatalog();
+                activity.navigateTo(MainActivity.Tab.CHAT);
+            })
+            .show();
     }
 
     private void renderInspectSummary(BundleInspectResult r, TextView tv) {
@@ -451,6 +652,18 @@ final class ModelsScreen {
             for (int i = 0; i < cur.length() && next.length() < 16; i++) {
                 JSONObject o = cur.optJSONObject(i);
                 if (o != null && !spec.id.equals(o.optString("id"))) next.put(o);
+            }
+            activity.preferences().edit().putString("saved_catalog_json", next.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    private void removeBundleFromCatalog(String id) {
+        try {
+            JSONArray cur = new JSONArray(activity.preferences().getString("saved_catalog_json", "[]"));
+            JSONArray next = new JSONArray();
+            for (int i = 0; i < cur.length(); i++) {
+                JSONObject o = cur.optJSONObject(i);
+                if (o != null && !id.equals(o.optString("id"))) next.put(o);
             }
             activity.preferences().edit().putString("saved_catalog_json", next.toString()).apply();
         } catch (Exception ignored) {}

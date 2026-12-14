@@ -652,6 +652,183 @@ pub fn rope_apply_batch(
     Ok(())
 }
 
+/// Apply YaRN/linear-scaled or standard RoPE across a contiguous batch `[seq_len, n_heads * head_dim]`.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_apply_ext_batch(
+    batch: &mut [f32],
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    start_pos: usize,
+    freq_base: f32,
+    style: RopeStyle,
+    yarn: Option<&crate::gguf::RopeYarnParams>,
+) -> Result<(), KernelError> {
+    let Some(y) = yarn else {
+        return rope_apply_batch(
+            batch, seq_len, n_heads, head_dim, rope_dim, start_pos, freq_base, style,
+        );
+    };
+    let stride = n_heads.saturating_mul(head_dim);
+    let expected = seq_len.saturating_mul(stride);
+    if batch.len() != expected {
+        return Err(KernelError::LengthMismatch {
+            expected,
+            actual: batch.len(),
+        });
+    }
+    if rope_dim == 0 || !rope_dim.is_multiple_of(2) || rope_dim > head_dim {
+        return Err(KernelError::InvalidRowGeometry {
+            quant: QuantType::F32,
+            cols: head_dim,
+            expected_min_bytes: 2,
+            actual_bytes: rope_dim,
+        });
+    }
+    let half = rope_dim / 2;
+    let corr_dim = |n_rot: f32| -> f32 {
+        (rope_dim as f32) * ((y.orig_ctx_len as f32) / (n_rot * 2.0 * std::f32::consts::PI)).ln()
+            / (2.0 * freq_base.ln())
+    };
+    let low = corr_dim(y.beta_fast).floor().max(0.0);
+    let high = corr_dim(y.beta_slow).ceil().min((rope_dim - 1) as f32);
+    let span = (high - low).max(0.001);
+    let mscale_ext = if y.ext_factor != 0.0 {
+        y.attn_factor * (1.0 + 0.1 * (1.0 / y.freq_scale).ln())
+    } else {
+        y.attn_factor
+    };
+    let mut cos_buf = vec![0.0f32; half];
+    let mut sin_buf = vec![0.0f32; half];
+
+    for t in 0..seq_len {
+        let pos = (start_pos + t) as f32;
+        for p in 0..half {
+            let theta_extrap = pos * freq_base.powf(-((2 * p) as f32) / (rope_dim as f32));
+            let theta_interp = y.freq_scale * theta_extrap;
+            let theta = if y.ext_factor != 0.0 {
+                let ramp = (1.0 - (((p as f32) - low) / span).clamp(0.0, 1.0)) * y.ext_factor;
+                theta_interp * (1.0 - ramp) + theta_extrap * ramp
+            } else {
+                theta_interp
+            };
+            cos_buf[p] = theta.cos() * mscale_ext;
+            sin_buf[p] = theta.sin() * mscale_ext;
+        }
+        let tok = &mut batch[t * stride..(t + 1) * stride];
+        for h in 0..n_heads {
+            let head = &mut tok[h * head_dim..(h + 1) * head_dim];
+            match style {
+                RopeStyle::LlamaInterleaved => {
+                    for p in 0..half {
+                        let i0 = 2 * p;
+                        let x0 = head[i0];
+                        let x1 = head[i0 + 1];
+                        let c = cos_buf[p];
+                        let s = sin_buf[p];
+                        head[i0] = x0 * c - x1 * s;
+                        head[i0 + 1] = x0 * s + x1 * c;
+                    }
+                }
+                RopeStyle::QwenNeoXHalf => {
+                    for p in 0..half {
+                        let x0 = head[p];
+                        let x1 = head[p + half];
+                        let c = cos_buf[p];
+                        let s = sin_buf[p];
+                        head[p] = x0 * c - x1 * s;
+                        head[p + half] = x0 * s + x1 * c;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Apply Pixtral/Kimi/Llama4-style 2D RoPE on adjacent pairs (`mtmd_graph::build_rope_2d`).
+///
+/// First half `[0..head_dim/2)` rotates adjacent pairs `(2k, 2k+1)` by `pos_h[t]` using even
+/// frequencies `freq_base^(-4k/head_dim)`; second half `[head_dim/2..head_dim)` rotates adjacent
+/// pairs by `pos_w[t]` using odd (`interleave_freq = true`, Pixtral) or even inv_freq.
+#[allow(clippy::too_many_arguments)]
+pub fn rope_pixtral_2d_apply_batch(
+    batch: &mut [f32],
+    seq_len: usize,
+    n_heads: usize,
+    head_dim: usize,
+    pos_h: &[usize],
+    pos_w: &[usize],
+    freq_base: f32,
+    interleave_freq: bool,
+) -> Result<(), KernelError> {
+    let stride = n_heads.saturating_mul(head_dim);
+    if batch.len() != seq_len.saturating_mul(stride)
+        || pos_h.len() != seq_len
+        || pos_w.len() != seq_len
+    {
+        return Err(KernelError::LengthMismatch {
+            expected: seq_len * stride,
+            actual: batch.len(),
+        });
+    }
+    if head_dim < 4 || !head_dim.is_multiple_of(4) {
+        return Err(KernelError::InvalidRowGeometry {
+            quant: QuantType::F32,
+            cols: head_dim,
+            expected_min_bytes: 4,
+            actual_bytes: head_dim,
+        });
+    }
+    let half = head_dim / 2;
+    let quarter = head_dim / 4;
+    let inv_freq_h: Vec<f32> = (0..quarter)
+        .map(|k| freq_base.powf(-((4 * k) as f32) / (head_dim as f32)))
+        .collect();
+    let inv_freq_w: Vec<f32> = (0..quarter)
+        .map(|k| {
+            let exp_idx = if interleave_freq { 4 * k + 2 } else { 4 * k };
+            freq_base.powf(-(exp_idx as f32) / (head_dim as f32))
+        })
+        .collect();
+    let mut cos_h = vec![0.0f32; quarter];
+    let mut sin_h = vec![0.0f32; quarter];
+    let mut cos_w = vec![0.0f32; quarter];
+    let mut sin_w = vec![0.0f32; quarter];
+
+    for t in 0..seq_len {
+        let ph = pos_h[t] as f32;
+        let pw = pos_w[t] as f32;
+        for k in 0..quarter {
+            let ah = ph * inv_freq_h[k];
+            let aw = pw * inv_freq_w[k];
+            cos_h[k] = ah.cos();
+            sin_h[k] = ah.sin();
+            cos_w[k] = aw.cos();
+            sin_w[k] = aw.sin();
+        }
+        let tok = &mut batch[t * stride..(t + 1) * stride];
+        for h in 0..n_heads {
+            let head = &mut tok[h * head_dim..(h + 1) * head_dim];
+            for k in 0..quarter {
+                let i0 = 2 * k;
+                let x0 = head[i0];
+                let x1 = head[i0 + 1];
+                head[i0] = x0 * cos_h[k] - x1 * sin_h[k];
+                head[i0 + 1] = x0 * sin_h[k] + x1 * cos_h[k];
+
+                let j0 = half + 2 * k;
+                let y0 = head[j0];
+                let y1 = head[j0 + 1];
+                head[j0] = y0 * cos_w[k] - y1 * sin_w[k];
+                head[j0 + 1] = y0 * sin_w[k] + y1 * cos_w[k];
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compute SwiGLU pointwise nonlinearity: `out[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i]`.
 pub fn silu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<(), KernelError> {
     let n = gate.len();

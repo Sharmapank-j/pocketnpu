@@ -59,13 +59,23 @@ public final class BundleSource {
         return new BundleSource(src.name, src.uriString, src.filePath, hint, src.sizeBytes);
     }
 
+    private static final java.util.regex.Pattern SHARD_PATTERN =
+        java.util.regex.Pattern.compile(".*-\\d{5}-of-\\d{5}(?:\\.gguf)?$");
+
     public static RoleHint inferRole(String filename) {
         if (filename == null) return RoleHint.AUTO;
         String lower = filename.toLowerCase(java.util.Locale.ROOT);
         if (lower.endsWith(".pnpu-exp")) return RoleHint.EXP_STORE;
-        if (lower.contains("mmproj")) return RoleHint.MMPROJ;
-        if (lower.startsWith("mtp-") || lower.contains("-mtp") || lower.contains("mtp.")) return RoleHint.MTP;
-        if (lower.contains("-00002-of-") || lower.contains("-00003-of-") || lower.contains("ple")) {
+        if (lower.startsWith("mmproj") || lower.contains("-mmproj") || lower.contains("_mmproj")) {
+            return RoleHint.MMPROJ;
+        }
+        if (lower.startsWith("mtp-") || lower.startsWith("mtp_") || lower.contains("-mtp") || lower.endsWith("mtp.gguf")) {
+            return RoleHint.MTP;
+        }
+        if (lower.startsWith("ple-") || lower.startsWith("ple_") || lower.contains("-ple-") || lower.contains("-ple.") || lower.contains("_ple")) {
+            return RoleHint.PLE;
+        }
+        if (SHARD_PATTERN.matcher(lower).matches() && !lower.contains("-00001-of-")) {
             return RoleHint.SHARD;
         }
         return RoleHint.AUTO;

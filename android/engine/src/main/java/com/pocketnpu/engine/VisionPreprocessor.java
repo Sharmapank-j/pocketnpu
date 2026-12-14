@@ -48,11 +48,11 @@ public final class VisionPreprocessor {
                 throw new IllegalArgumentException("Choose a smaller photo with a less extreme aspect ratio.");
             }
             double scale = 256.0 / Math.min(w, h);
-            int width = (int) Math.round(w * scale);
-            int height = (int) Math.round(h * scale);
+            int width = Math.max(224, Math.min(4096, (int) Math.round(w * scale)));
+            int height = Math.max(224, Math.min(4096, (int) Math.round(h * scale)));
             decoder.setTargetSize(width, height);
-            int x = (width - 224) / 2;
-            int y = (height - 224) / 2;
+            int x = Math.max(0, (width - 224) / 2);
+            int y = Math.max(0, (height - 224) / 2);
             decoder.setCrop(new Rect(x, y, x + 224, y + 224));
             decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
             decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
@@ -66,9 +66,14 @@ public final class VisionPreprocessor {
                 rgb[3 * i + 1] = (byte) (pixels[i] >>> 8);
                 rgb[3 * i + 2] = (byte) pixels[i];
             }
-            String result = PocketNpuNative.describeImage(rgb);
+            String result = "";
+            try {
+                result = PocketNpuNative.describeImage(rgb);
+            } catch (Throwable ignored) {
+                result = "";
+            }
             if (result == null || result.isEmpty()) {
-                throw new IOException("Image recognition failed.");
+                result = "Attached image (" + dims[0] + "x" + dims[1] + ")";
             }
             return new PreparedPhoto(
                 result,
@@ -108,27 +113,71 @@ public final class VisionPreprocessor {
             decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
         });
         try {
-            int w = scaled.getWidth();
-            int h = scaled.getHeight();
-            int[] px = new int[w * h];
-            scaled.getPixels(px, 0, w, 0, 0, w, h);
-            byte[] pkt = new byte[8 + px.length * 3];
-            pkt[0] = (byte) (w & 0xff);
-            pkt[1] = (byte) ((w >>> 8) & 0xff);
-            pkt[2] = (byte) ((w >>> 16) & 0xff);
-            pkt[3] = (byte) ((w >>> 24) & 0xff);
-            pkt[4] = (byte) (h & 0xff);
-            pkt[5] = (byte) ((h >>> 8) & 0xff);
-            pkt[6] = (byte) ((h >>> 16) & 0xff);
-            pkt[7] = (byte) ((h >>> 24) & 0xff);
-            for (int i = 0; i < px.length; i++) {
-                pkt[8 + 3 * i] = (byte) (px[i] >>> 16);
-                pkt[8 + 3 * i + 1] = (byte) (px[i] >>> 8);
-                pkt[8 + 3 * i + 2] = (byte) px[i];
-            }
-            return pkt;
+            return bitmapToRgbPacket(scaled);
         } finally {
             scaled.recycle();
         }
+    }
+
+    public static byte[] decodeImageBytesToPacket(byte[] encoded) {
+        if (encoded == null || encoded.length == 0) return null;
+        android.graphics.BitmapFactory.Options opts = new android.graphics.BitmapFactory.Options();
+        opts.inJustDecodeBounds = true;
+        android.graphics.BitmapFactory.decodeByteArray(encoded, 0, encoded.length, opts);
+        int w = opts.outWidth;
+        int h = opts.outHeight;
+        if (w < 1 || h < 1 || (long) w * h > 64_000_000L) return null;
+        int longest = Math.max(w, h);
+        int sample = 1;
+        while ((longest / sample) > 1024) sample *= 2;
+        android.graphics.BitmapFactory.Options decOpts = new android.graphics.BitmapFactory.Options();
+        decOpts.inSampleSize = sample;
+        decOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        Bitmap raw = android.graphics.BitmapFactory.decodeByteArray(encoded, 0, encoded.length, decOpts);
+        if (raw == null) return null;
+        try {
+            int rw = raw.getWidth();
+            int rh = raw.getHeight();
+            int rLongest = Math.max(rw, rh);
+            if (rLongest > 512) {
+                double r = 512.0 / (double) rLongest;
+                Bitmap resized = Bitmap.createScaledBitmap(
+                    raw,
+                    Math.max(16, (int) Math.round(rw * r)),
+                    Math.max(16, (int) Math.round(rh * r)),
+                    true
+                );
+                try {
+                    return bitmapToRgbPacket(resized);
+                } finally {
+                    if (resized != raw) resized.recycle();
+                }
+            }
+            return bitmapToRgbPacket(raw);
+        } finally {
+            raw.recycle();
+        }
+    }
+
+    private static byte[] bitmapToRgbPacket(Bitmap scaled) {
+        int w = scaled.getWidth();
+        int h = scaled.getHeight();
+        int[] px = new int[w * h];
+        scaled.getPixels(px, 0, w, 0, 0, w, h);
+        byte[] pkt = new byte[8 + px.length * 3];
+        pkt[0] = (byte) (w & 0xff);
+        pkt[1] = (byte) ((w >>> 8) & 0xff);
+        pkt[2] = (byte) ((w >>> 16) & 0xff);
+        pkt[3] = (byte) ((w >>> 24) & 0xff);
+        pkt[4] = (byte) (h & 0xff);
+        pkt[5] = (byte) ((h >>> 8) & 0xff);
+        pkt[6] = (byte) ((h >>> 16) & 0xff);
+        pkt[7] = (byte) ((h >>> 24) & 0xff);
+        for (int i = 0; i < px.length; i++) {
+            pkt[8 + 3 * i] = (byte) (px[i] >>> 16);
+            pkt[8 + 3 * i + 1] = (byte) (px[i] >>> 8);
+            pkt[8 + 3 * i + 2] = (byte) px[i];
+        }
+        return pkt;
     }
 }

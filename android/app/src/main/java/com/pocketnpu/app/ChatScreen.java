@@ -249,9 +249,46 @@ final class ChatScreen {
 
         refreshHeaderAndTelemetry();
         refreshTelemetryVisibility();
+        restoreViewsAfterRebuild();
         updateActions();
-        if (chatId != 0) loadChat(chatId);
         return root;
+    }
+
+    private void restoreViewsAfterRebuild() {
+        if (messages == null) return;
+        if (chatId != 0 && history.isEmpty() && !busy) {
+            loadChat(chatId);
+            return;
+        }
+        if (!history.isEmpty()) {
+            welcome.setVisibility(View.GONE);
+            for (JSONObject item : history) {
+                boolean isUsr = "user".equals(item.optString("role"));
+                String body = item.optString("prompt_raw", item.optString("content"));
+                String src = item.optString("sources");
+                if (isUsr) {
+                    addUserBubble(body, src);
+                } else {
+                    LinearLayout row = createAssistantContainer();
+                    String prevPending = pendingSources;
+                    pendingSources = src;
+                    renderFinalAssistantRow(row, body);
+                    pendingSources = prevPending;
+                }
+            }
+        }
+        if (!toolAttachment.isEmpty() && attachedChip != null) {
+            attachedChip.setVisibility(View.VISIBLE);
+        }
+        if (photoPacket != null || !photoEvidence.isEmpty()) {
+            BundleInspectResult ins = activity.engine().activeInspect();
+            boolean vit = ins != null && ins.hasMmproj;
+            photoChip.setText((vit ? "Vision ViT · " : "Classifier · ") + "Attached photo   ×");
+            photoChip.setVisibility(View.VISIBLE);
+        }
+        if (pendingDraft != null && !pendingDraft.isEmpty() && input != null) {
+            input.setText(pendingDraft);
+        }
     }
 
     private View buildWelcomeView() {
@@ -377,7 +414,8 @@ final class ChatScreen {
         }
         String text = res.text;
         String feedback = "cancelled".equals(res.stopReason) ? "Generation stopped."
-            : "context_full".equals(res.stopReason) ? "Context full. Start a new chat or shorten prompt."
+            : ("context_full".equals(res.stopReason) || "context_limit".equals(res.stopReason))
+                ? "Context full. Start a new chat or shorten prompt."
             : res.omittedTurns > 0 ? "Earlier messages trimmed outside context."
             : "";
         if (text.trim().isEmpty()) {
@@ -392,8 +430,10 @@ final class ChatScreen {
         }
         String evidence = photoEvidence;
         clearPhoto();
-        history.add(msgJson("user", withPhoto(pendingUser, evidence)));
-        history.add(msgJson("assistant", text));
+        try {
+            history.add(msgJson("user", withPhoto(pendingUser, evidence)).put("prompt_raw", pendingUser).put("sources", evidence));
+            history.add(msgJson("assistant", text).put("sources", pendingSources));
+        } catch (JSONException ignored) {}
         if (history.size() > MAX_HISTORY_TURNS * 2) history.subList(0, 2).clear();
 
         refreshHeaderAndTelemetry();
@@ -424,8 +464,8 @@ final class ChatScreen {
 
     private void sendMessage() {
         String draft = input.getText().toString().trim();
-        if (busy || readingPhoto || loadingChat || (draft.isEmpty() && photoEvidence.isEmpty())) return;
-        if (photoEvidence.isEmpty() && toolAttachment.isEmpty() && activity.phoneActions().command(draft)) return;
+        if (busy || readingPhoto || loadingChat || (draft.isEmpty() && photoPacket == null && photoEvidence.isEmpty())) return;
+        if (photoPacket == null && photoEvidence.isEmpty() && toolAttachment.isEmpty() && activity.phoneActions().command(draft)) return;
         if (!activity.engine().isSessionReady()) {
             activity.showFeedback("Select or load a GGUF model first.", false);
             activity.navigateTo(MainActivity.Tab.MODELS);
@@ -436,7 +476,10 @@ final class ChatScreen {
             return;
         }
         String question = draft.isEmpty() ? "What is shown in this photo?" : draft;
-        String text = withPhoto(question, photoEvidence);
+        BundleInspectResult ins = activity.engine().activeInspect();
+        boolean vit = ins != null && ins.hasMmproj;
+        String text = vit ? question : withPhoto(question, photoEvidence);
+        String displayAttachment = vit ? "Vision image attached" : photoEvidence;
         pendingDraft = draft;
         pendingUser = question;
         pendingTool = toolAttachment;
@@ -444,7 +487,7 @@ final class ChatScreen {
         busy = true;
         preparing = true;
         welcome.setVisibility(View.GONE);
-        activeUserRow = addUserBubble(question, photoEvidence);
+        activeUserRow = addUserBubble(question, displayAttachment);
         activeStreamRow = createAssistantContainer();
         activeStreamRow.setVisibility(View.GONE);
         streamBuf.setLength(0);
@@ -582,13 +625,30 @@ final class ChatScreen {
         acts.addView(microAction("Copy", v -> UiKit.copyToClipboard(activity, "Reply", text)));
         acts.addView(microAction("Share", v -> activity.phoneActions().shareReply(text, v)));
         acts.addView(microAction("Regenerate", v -> {
-            if (!busy && !history.isEmpty() && history.size() >= 2) {
-                String lastPrompt = history.get(history.size() - 2).optString("content", "");
-                history.subList(history.size() - 2, history.size()).clear();
-                resetOnNextTurn = true;
-                input.setText(lastPrompt);
-                sendMessage();
+            if (busy || loadingChat || readingPhoto) return;
+            int childIdx = messages.indexOfChild(row);
+            if (childIdx < 2 || (childIdx % 2) != 0) return;
+            int visibleTurns = (messages.getChildCount() - 1) / 2;
+            int clickedVisibleTurn = (childIdx / 2) - 1;
+            int histTurns = history.size() / 2;
+            int histIdx = clickedVisibleTurn + (histTurns - visibleTurns);
+            if (histIdx < 0 || histIdx * 2 + 1 >= history.size()) return;
+            JSONObject usrMsg = history.get(histIdx * 2);
+            String lastPrompt = usrMsg.optString("prompt_raw", usrMsg.optString("content", ""));
+            int removeTurns = histTurns - histIdx;
+            history.subList(histIdx * 2, history.size()).clear();
+            while (messages.getChildCount() > childIdx - 1) {
+                messages.removeViewAt(messages.getChildCount() - 1);
             }
+            if (messages.getChildCount() <= 1) welcome.setVisibility(View.VISIBLE);
+            long targetChat = chatId;
+            if (targetChat != 0 && removeTurns > 0) {
+                activity.runLocal(() -> activity.storage().deleteTrailingTurns(targetChat, removeTurns));
+            }
+            if (history.isEmpty()) chatId = 0;
+            resetOnNextTurn = true;
+            input.setText(lastPrompt);
+            sendMessage();
         }));
         row.addView(acts);
     }
@@ -653,8 +713,16 @@ final class ChatScreen {
         sv.addView(list);
         box.addView(sv, -1, dp(320));
 
-        AlertDialog dlg = new AlertDialog.Builder(activity).setTitle("Conversation History").setView(box).setNegativeButton("Close", null).create();
-        Runnable refreshList = () -> {
+        AlertDialog.Builder hDlg = new AlertDialog.Builder(activity)
+            .setTitle("Conversation History")
+            .setView(box)
+            .setNegativeButton("Close", null);
+        if (!history.isEmpty()) {
+            hDlg.setPositiveButton("Export Markdown", (d, w) -> exportCurrentChat());
+        }
+        AlertDialog dlg = hDlg.create();
+        final Runnable[] refreshRef = new Runnable[1];
+        refreshRef[0] = () -> {
             String term = q.getText().toString();
             activity.runLocal(() -> {
                 ArrayList<ChatStorage.Entry> rows = activity.storage().searchChats(term);
@@ -673,13 +741,21 @@ final class ChatScreen {
                         row.addView(UiKit.label(activity, e.detail, 11, t.textSecondary, false));
                         row.setOnClickListener(v -> { dlg.dismiss(); loadChat(e.id); });
                         row.setOnLongClickListener(v -> {
-                            activity.runLocal(() -> {
-                                activity.storage().deleteChat(e.id);
-                                activity.postIfActive(() -> {
-                                    if (chatId == e.id) resetChat();
-                                    dlg.dismiss();
-                                });
-                            });
+                            new AlertDialog.Builder(activity)
+                                .setTitle("Delete conversation?")
+                                .setMessage(e.name)
+                                .setNegativeButton("Cancel", null)
+                                .setPositiveButton("Delete", (cd, cw) -> activity.runLocal(() -> {
+                                    activity.storage().deleteChat(e.id);
+                                    activity.postIfActive(() -> {
+                                        if (chatId == e.id) resetChat();
+                                        activity.showFeedback("Conversation deleted.", false);
+                                        if (dlg.isShowing() && refreshRef[0] != null) {
+                                            refreshRef[0].run();
+                                        }
+                                    });
+                                }))
+                                .show();
                             return true;
                         });
                         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
@@ -691,11 +767,11 @@ final class ChatScreen {
         };
         q.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int a, int b, int c) {}
-            public void onTextChanged(CharSequence s, int a, int b, int c) { refreshList.run(); }
+            public void onTextChanged(CharSequence s, int a, int b, int c) { refreshRef[0].run(); }
             public void afterTextChanged(Editable s) {}
         });
         dlg.show();
-        refreshList.run();
+        refreshRef[0].run();
     }
 
     void loadChat(long id) {
@@ -872,7 +948,17 @@ final class ChatScreen {
         modeChip.setVisibility(actionMode ? View.VISIBLE : View.GONE);
         sharedChip.setVisibility((sharedImage != null || !sharedText.isEmpty()) ? View.VISIBLE : View.GONE);
         sharedChip.setText(sharedImage != null ? "Attach shared photo" : "Insert shared text");
-        boolean canSend = !loadingChat && !readingPhoto && (busy ? !saving : (!input.getText().toString().trim().isEmpty() || !photoEvidence.isEmpty()));
+        boolean hasPhoto = photoPacket != null || !photoEvidence.isEmpty();
+        if (hasPhoto && photoChip.getVisibility() == View.VISIBLE) {
+            BundleInspectResult ins = activity.engine().activeInspect();
+            boolean vit = ins != null && ins.hasMmproj;
+            String currentLabel = photoChip.getText().toString();
+            int dot = currentLabel.indexOf(" · ");
+            if (dot >= 0) {
+                photoChip.setText((vit ? "Vision ViT" : "Classifier") + currentLabel.substring(dot));
+            }
+        }
+        boolean canSend = !loadingChat && !readingPhoto && (busy ? !saving : (!input.getText().toString().trim().isEmpty() || hasPhoto));
         sendBtn.setImageResource(busy ? R.drawable.chat_stop : R.drawable.chat_send);
         String action = saving ? "Saving" : busy ? "Stop" : "Send";
         sendBtn.setContentDescription(action);
@@ -946,6 +1032,33 @@ final class ChatScreen {
     private void hideKeyboard() {
         InputMethodManager imm = (InputMethodManager) activity.getSystemService(MainActivity.INPUT_METHOD_SERVICE);
         if (imm != null && input != null) imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
+    }
+
+    private void exportCurrentChat() {
+        long targetId = chatId;
+        if (targetId != 0) {
+            activity.runLocal(() -> {
+                String md = activity.storage().exportChatMarkdown(targetId);
+                activity.postIfActive(() -> shareExportedMarkdown(md));
+            });
+            return;
+        }
+        StringBuilder md = new StringBuilder("# PocketNPU Conversation\n\n");
+        for (JSONObject m : history) {
+            String role = "user".equals(m.optString("role")) ? "User" : "PocketNPU";
+            md.append("## ").append(role).append("\n\n")
+              .append(m.optString("prompt_raw", m.optString("content", ""))).append("\n\n");
+        }
+        shareExportedMarkdown(md.toString().trim());
+    }
+
+    private void shareExportedMarkdown(String md) {
+        if (md.isEmpty()) {
+            activity.showFeedback("Nothing to export.", false);
+            return;
+        }
+        UiKit.copyToClipboard(activity, "Markdown chat", md);
+        activity.phoneActions().shareReply(md, newChatBtn);
     }
 
     private int dp(float v) { return DesignTokens.dp(activity, v); }

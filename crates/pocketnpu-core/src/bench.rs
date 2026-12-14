@@ -1000,12 +1000,24 @@ unsafe fn f32_dot_row_neon(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// 4-row-reusing F32 micro-tile loading `b` once for 4 activation vectors simultaneously.
-fn f32_dot_row_4m(a0: &[f32], a1: &[f32], a2: &[f32], a3: &[f32], b: &[f32]) -> [f32; 4] {
+pub fn f32_dot_row_4m(a0: &[f32], a1: &[f32], a2: &[f32], a3: &[f32], b: &[f32]) -> [f32; 4] {
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { f32_dot_row_4m_neon(a0, a1, a2, a3, b) }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if crate::kernels_x86::has_avx2_fma() {
+            return unsafe { crate::kernels_x86::f32_dot_row_4m_avx2_fma(a0, a1, a2, a3, b) };
+        }
+        [
+            f32_dot_row_scalar(a0, b),
+            f32_dot_row_scalar(a1, b),
+            f32_dot_row_scalar(a2, b),
+            f32_dot_row_scalar(a3, b),
+        ]
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         [
             f32_dot_row_scalar(a0, b),

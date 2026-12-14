@@ -152,6 +152,51 @@ final class ChatStorage extends SQLiteOpenHelper {
         getWritableDatabase().delete("chats", "_id=?", args(id));
     }
 
+    void deleteTrailingTurns(long chatId, int turnsToDelete) {
+        if (chatId == 0 || turnsToDelete <= 0) return;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            int msgLimit = turnsToDelete * 2;
+            db.execSQL(
+                "DELETE FROM messages WHERE chat=? AND _id IN ("
+                + "SELECT _id FROM messages WHERE chat=? ORDER BY _id DESC LIMIT ?)",
+                new Object[] {chatId, chatId, msgLimit}
+            );
+            try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM messages WHERE chat=?", args(chatId))) {
+                if (c.moveToFirst() && c.getInt(0) == 0) {
+                    db.delete("chats", "_id=?", args(chatId));
+                }
+            }
+            db.setTransactionSuccessful();
+        } finally {
+            db.endTransaction();
+        }
+    }
+
+    String exportChatMarkdown(long chatId) {
+        if (chatId == 0) return "";
+        String title = "PocketNPU Conversation";
+        try (Cursor c = getReadableDatabase().query("chats", new String[] {"title"}, "_id=?", args(chatId), null, null, null)) {
+            if (c.moveToFirst()) title = c.getString(0);
+        }
+        StringBuilder md = new StringBuilder("# ").append(title).append("\n\n");
+        ArrayList<JSONObject> msgs = readChat(chatId);
+        for (JSONObject m : msgs) {
+            String role = "user".equals(m.optString("role")) ? "User" : "PocketNPU";
+            md.append("## ").append(role).append("\n\n").append(m.optString("content", "")).append("\n\n");
+            String src = m.optString("sources", "");
+            if (!src.isEmpty()) {
+                md.append("_Sources: ").append(src).append("_\n\n");
+            }
+        }
+        return md.toString().trim();
+    }
+
+    void clearAllDocuments() {
+        getWritableDatabase().delete("documents", null, null);
+    }
+
     ArrayList<Entry> documents() {
         ArrayList<Entry> result = new ArrayList<>();
         try (Cursor cursor = getReadableDatabase().query("documents",

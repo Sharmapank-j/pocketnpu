@@ -28,7 +28,8 @@ use crate::mtp::{
 use crate::pack::MappedPnpuPack;
 use crate::pool::ClusterPool;
 use crate::runner::{
-    generate_from_mapped_with_session_cancellable, GenerationConfig, GenerationResult,
+    generate_from_mapped_with_session_cancellable,
+    generate_multimodal_from_mapped_with_session_cancellable, GenerationConfig, GenerationResult,
     PrefixKvState, RunnerError,
 };
 use crate::sampler::{sample_next_token, SamplingParams, SimpleRng};
@@ -506,26 +507,104 @@ impl BundleInferenceSession {
                     show_special,
                 };
                 let mut mmproj_fallback_note = None;
-                if !images.is_empty() {
-                    mmproj_fallback_note = Some(
-                        "Vision mmproj streaming is disabled for classic dense model; used text prompt path".into(),
-                    );
-                    if gen_cfg.raw_prompt && gen_cfg.prompt.is_empty() {
-                        gen_cfg.prompt = "Describe the context.".into();
+                let mut multimodal_tokens_used = 0usize;
+                let encoded_images = if !images.is_empty() {
+                    let t_cfg = mapped
+                        .meta()
+                        .transformer_config()
+                        .map_err(|e| RuntimeError::Loader(LoaderError::Gguf(e)))?;
+                    let vit_cores: Vec<usize> = self
+                        .plan
+                        .prefill_shares
+                        .iter()
+                        .filter(|s| s.weight_permille > 0)
+                        .map(|s| s.core_id)
+                        .collect();
+                    let vit_pool = (!vit_cores.is_empty())
+                        .then(|| ClusterPool::for_inference(&vit_cores, false, false))
+                        .or_else(|| {
+                            (!self.plan.decode_cores.is_empty()).then(|| {
+                                ClusterPool::for_inference(&self.plan.decode_cores, false, false)
+                            })
+                        });
+                    let vision_opts = VisionEncodeOptions {
+                        staging_arena_bytes: schedule_snap
+                            .staging_arena_bytes
+                            .max(16 * 1024 * 1024),
+                        ..VisionEncodeOptions::default()
+                    };
+                    let list = encode_images_and_unload(
+                        &self.bundle,
+                        t_cfg.embed_dim,
+                        images,
+                        vision_opts,
+                        self.cfg.allow_mmproj_text_fallback,
+                        vit_pool.as_ref(),
+                        None,
+                    )?;
+                    drop(vit_pool);
+                    if list.is_empty() {
+                        mmproj_fallback_note = Some(
+                            "Image omitted cleanly (bundle lacks mmproj projector; falling back to text-only)"
+                                .into(),
+                        );
+                        if gen_cfg.raw_prompt && gen_cfg.prompt.is_empty() {
+                            gen_cfg.prompt = "Describe the context.".into();
+                        }
                     }
-                }
-                let generation = generate_from_mapped_with_session_cancellable(
-                    mapped,
-                    pack.as_ref(),
-                    tokenizer_data,
-                    &self.plan,
-                    &self.hw,
-                    &gen_cfg,
-                    Some(prefix_state),
-                    prefill_backend,
-                    on_piece,
-                    cancelled,
-                )?;
+                    list
+                } else {
+                    Vec::new()
+                };
+
+                let generation = if !encoded_images.is_empty() {
+                    let tokenizer = Tokenizer::from_gguf_data(tokenizer_data)?;
+                    let t_cfg = mapped
+                        .meta()
+                        .transformer_config()
+                        .map_err(|e| RuntimeError::Loader(LoaderError::Gguf(e)))?;
+                    let (prefix_toks, suffix_toks) = resolve_multimodal_text_parts(
+                        &tokenizer,
+                        &t_cfg.arch,
+                        None,
+                        raw_prompt,
+                        chat_messages,
+                    )?;
+                    let (_img_id, before_img, after_img) = resolve_vision_markers(&tokenizer, None);
+                    for enc in &encoded_images {
+                        multimodal_tokens_used += enc.n_tokens;
+                    }
+                    generate_multimodal_from_mapped_with_session_cancellable(
+                        mapped,
+                        pack.as_ref(),
+                        tokenizer_data,
+                        &self.plan,
+                        &self.hw,
+                        &gen_cfg,
+                        &prefix_toks,
+                        &before_img,
+                        &encoded_images,
+                        &after_img,
+                        &suffix_toks,
+                        Some(prefix_state),
+                        prefill_backend,
+                        on_piece,
+                        cancelled,
+                    )?
+                } else {
+                    generate_from_mapped_with_session_cancellable(
+                        mapped,
+                        pack.as_ref(),
+                        tokenizer_data,
+                        &self.plan,
+                        &self.hw,
+                        &gen_cfg,
+                        Some(prefix_state),
+                        prefill_backend,
+                        on_piece,
+                        cancelled,
+                    )?
+                };
                 Ok(BundleTurnReport {
                     generation,
                     schedule: schedule_snap,
@@ -535,7 +614,7 @@ impl BundleInferenceSession {
                     mtp_accepted: None,
                     mtp_acceptance_rate: None,
                     mtp_disabled_reason: None,
-                    multimodal_tokens_used: 0,
+                    multimodal_tokens_used,
                     mmproj_fallback_note,
                     low_memory_trims: 0,
                     low_memory_reclaimed_bytes: 0,
@@ -591,31 +670,13 @@ impl BundleInferenceSession {
                     Vec::new()
                 };
 
-                // 2. Build prompt token stream (switching cleanly between raw and adaptive ChatML).
-                let prompt_tokens = if let Some(raw) = raw_prompt {
-                    let ids = tokenizer.encode_data(raw);
-                    if ids.is_empty() {
-                        return Err(RuntimeError::InvalidRequest("Prompt is empty".into()));
-                    }
-                    ids
-                } else {
-                    if chat_messages.is_empty() {
-                        return Err(RuntimeError::InvalidRequest(
-                            "No chat messages provided".into(),
-                        ));
-                    }
-                    tokenizer.encode_chatml_thinking_messages(
-                        chat_messages,
-                        Some(self.cfg.enable_thinking),
-                    )
-                };
-
-                let t_start = Instant::now();
+                let mut t_start = Instant::now();
                 let chunk_sz = schedule_snap.chunk_size.clamp(16, 512);
                 let mut thermal =
                     ThermalThrottleController::new(&self.hw.thermal, Duration::from_millis(500));
                 let mut reused_prompt_tokens = 0usize;
                 let mut multimodal_tokens_used = 0usize;
+                let prompt_token_count;
                 let mut tail_hc = vec![0.0f32; model.config.hc * model.config.n_embd];
                 let mut logits = vec![0.0f32; model.config.vocab_size];
 
@@ -628,42 +689,43 @@ impl BundleInferenceSession {
                         mst.reset();
                     }
 
-                    let img_tok_id = tokenizer
-                        .token_id("<|image_pad|>")
-                        .or_else(|| {
-                            model
-                                .config
-                                .engram_cfg
-                                .as_ref()
-                                .map(|e| e.image_token_id as usize)
-                        })
-                        .unwrap_or(0);
-                    let vs_tok = tokenizer.token_id("<|vision_start|>");
-                    let ve_tok = tokenizer.token_id("<|vision_end|>");
+                    let (img_tok_id, before_img, after_img) = resolve_vision_markers(
+                        tokenizer,
+                        model
+                            .config
+                            .engram_cfg
+                            .as_ref()
+                            .map(|e| e.image_token_id as usize),
+                    );
+                    let (mm_prefix, mm_suffix) = resolve_multimodal_text_parts(
+                        tokenizer,
+                        &model.bundle.primary().meta.arch,
+                        Some(self.cfg.enable_thinking),
+                        raw_prompt,
+                        chat_messages,
+                    )?;
+                    t_start = Instant::now();
 
                     let mut segments: Vec<MultimodalPromptSegment<'_>> = Vec::new();
-                    let mut vs_buf = Vec::new();
-                    if let Some(vs) = vs_tok {
-                        vs_buf.push(vs);
+                    if !mm_prefix.is_empty() {
+                        segments.push(MultimodalPromptSegment::Text(&mm_prefix));
                     }
                     for enc in &encoded_images {
-                        if !vs_buf.is_empty() {
-                            segments.push(MultimodalPromptSegment::Text(&vs_buf));
+                        if !before_img.is_empty() {
+                            segments.push(MultimodalPromptSegment::Text(&before_img));
                         }
                         segments.push(MultimodalPromptSegment::Image {
                             image_token_id: img_tok_id,
                             encoded: enc,
                         });
+                        if !after_img.is_empty() {
+                            segments.push(MultimodalPromptSegment::Text(&after_img));
+                        }
                         multimodal_tokens_used += enc.n_tokens;
                     }
-                    let mut ve_plus_text = Vec::new();
-                    if ve_tok.is_some() && !encoded_images.is_empty() {
-                        if let Some(ve) = ve_tok {
-                            ve_plus_text.push(ve);
-                        }
+                    if !mm_suffix.is_empty() {
+                        segments.push(MultimodalPromptSegment::Text(&mm_suffix));
                     }
-                    ve_plus_text.extend_from_slice(&prompt_tokens);
-                    segments.push(MultimodalPromptSegment::Text(&ve_plus_text));
 
                     let d = model.config.n_embd;
                     let mut row_scratch = Vec::new();
@@ -679,6 +741,7 @@ impl BundleInferenceSession {
                         )
                     })?;
                     let total_p = prepared.token_ids.len();
+                    prompt_token_count = total_p;
                     if total_p + max_tokens > state.kv.max_seq_len() {
                         return Err(RuntimeError::Runner(RunnerError::ContextLimit {
                             prompt_tokens: total_p,
@@ -727,6 +790,24 @@ impl BundleInferenceSession {
                     *next_mrope_pos = prepared.next_pos_cursor;
                     *cached_tokens = prepared.token_ids;
                 } else {
+                    let prompt_tokens = if let Some(raw) = raw_prompt {
+                        let ids = tokenizer.encode_data(raw);
+                        if ids.is_empty() {
+                            return Err(RuntimeError::InvalidRequest("Prompt is empty".into()));
+                        }
+                        ids
+                    } else {
+                        if chat_messages.is_empty() {
+                            return Err(RuntimeError::InvalidRequest(
+                                "No chat messages provided".into(),
+                            ));
+                        }
+                        tokenizer.encode_chatml_thinking_messages(
+                            chat_messages,
+                            Some(self.cfg.enable_thinking),
+                        )
+                    };
+                    prompt_token_count = prompt_tokens.len();
                     // Check longest common token prefix with cached conversation state.
                     let lcp = cached_tokens
                         .iter()
@@ -782,7 +863,7 @@ impl BundleInferenceSession {
                                 mtp.as_ref().map(|_| mtp_controller.clone()),
                                 schedule_snap,
                                 bundle_report,
-                                prompt_tokens.len(),
+                                prompt_token_count,
                                 reused_prompt_tokens,
                                 Vec::new(),
                                 String::new(),
@@ -944,7 +1025,7 @@ impl BundleInferenceSession {
                 }
                 let decode_ms = t_dec_start.elapsed().as_secs_f64() * 1000.0;
                 let ttft_ms = first_token_ms.unwrap_or_default();
-                let prompt_toks = cached_tokens.len().max(prompt_tokens.len());
+                let prompt_toks = cached_tokens.len().max(prompt_token_count);
 
                 Ok(finish_hybrid_report(
                     model,
@@ -1095,6 +1176,67 @@ pub struct SessionMetricsSnapshot {
     pub max_context_len: usize,
     pub host_available_mib: u64,
     pub tensor_store: Option<TensorStoreMetrics>,
+}
+
+fn resolve_vision_markers(
+    tokenizer: &Tokenizer,
+    img_tok_fallback: Option<usize>,
+) -> (usize, Vec<usize>, Vec<usize>) {
+    if let (Some(img), Some(end)) = (tokenizer.token_id("[IMG]"), tokenizer.token_id("[IMG_END]")) {
+        return (img, Vec::new(), vec![end]);
+    }
+    if let (Some(vs), Some(ve)) = (
+        tokenizer.token_id("<|vision_start|>"),
+        tokenizer.token_id("<|vision_end|>"),
+    ) {
+        let img = tokenizer
+            .token_id("<|image_pad|>")
+            .or(img_tok_fallback)
+            .unwrap_or(0);
+        return (img, vec![vs], vec![ve]);
+    }
+    let img = tokenizer
+        .token_id("<|image|>")
+        .or_else(|| tokenizer.token_id("<image>"))
+        .or(img_tok_fallback)
+        .unwrap_or(0);
+    let before = tokenizer
+        .token_id("<|image_start|>")
+        .or_else(|| tokenizer.token_id("<img>"))
+        .into_iter()
+        .collect();
+    let after = tokenizer
+        .token_id("<|image_end|>")
+        .or_else(|| tokenizer.token_id("</img>"))
+        .into_iter()
+        .collect();
+    (img, before, after)
+}
+
+fn resolve_multimodal_text_parts(
+    tokenizer: &Tokenizer,
+    arch: &str,
+    enable_thinking: Option<bool>,
+    raw_prompt: Option<&str>,
+    chat_messages: &[ChatMessage],
+) -> Result<(Vec<usize>, Vec<usize>), RuntimeError> {
+    if let Some(raw) = raw_prompt {
+        let mut prefix = Vec::new();
+        if tokenizer.default_add_bos() {
+            if let Some(bos) = tokenizer.bos_token_id() {
+                prefix.push(bos);
+            }
+        }
+        let suffix = tokenizer.encode(raw, false);
+        Ok((prefix, suffix))
+    } else {
+        if chat_messages.is_empty() {
+            return Err(RuntimeError::InvalidRequest(
+                "No chat messages provided".into(),
+            ));
+        }
+        Ok(tokenizer.encode_chat_around_image_slot(arch, chat_messages, enable_thinking))
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1656,6 +1798,464 @@ mod tests {
         assert_eq!(rep.generation.arch, "qwen4exp");
         assert!(rep.mmproj_fallback_note.is_some());
         assert!(rep.tensor_store.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multimodal_user_turn_placement_works_for_chatml_and_mistral_tekken() {
+        use crate::gguf::GgufTokenizerData;
+
+        let chatml_tokens = vec![
+            "<|im_start|>".to_string(),
+            "<|im_end|>".to_string(),
+            "<|vision_start|>".to_string(),
+            "<|image_pad|>".to_string(),
+            "<|vision_end|>".to_string(),
+            "system".to_string(),
+            "user".to_string(),
+            "assistant".to_string(),
+            "\u{010A}".to_string(),
+            "Hi".to_string(),
+            "Look".to_string(),
+        ];
+        let chatml_tok = Tokenizer::from_gguf_data(&GgufTokenizerData {
+            model: "gpt2".into(),
+            pre_tokenizer: Some("qwen2".into()),
+            tokens: chatml_tokens.clone(),
+            scores: vec![],
+            merges: vec![],
+            token_types: vec![3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1],
+            bos_token_id: None,
+            eos_token_id: Some(1),
+            unk_token_id: None,
+            add_bos_token: Some(false),
+            add_eos_token: None,
+            chat_template: None,
+        })
+        .unwrap();
+        let (pre, suf) = chatml_tok.encode_chat_around_image_slot(
+            "qwen2",
+            &[
+                ChatMessage {
+                    role: "system".into(),
+                    content: "Hi".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "Look".into(),
+                },
+            ],
+            None,
+        );
+        let pre_str = chatml_tok.decode(&pre, false);
+        let suf_str = chatml_tok.decode(&suf, false);
+        assert!(
+            pre_str.contains("<|im_start|>system") && pre_str.ends_with("<|im_start|>user\n"),
+            "ChatML prefix must end inside user turn, got: {pre_str:?}"
+        );
+        assert!(
+            suf_str.starts_with("Look") && suf_str.contains("<|im_start|>assistant\n"),
+            "ChatML suffix must start with user query and open assistant turn, got: {suf_str:?}"
+        );
+
+        let tekken_tokens = vec![
+            "<unk>".into(),
+            "<s>".into(),
+            "</s>".into(),
+            "[INST]".into(),
+            "[/INST]".into(),
+            "[IMG]".into(),
+            "[IMG_END]".into(),
+            "[SYSTEM_PROMPT]".into(),
+            "[/SYSTEM_PROMPT]".into(),
+            "Sys".into(),
+            "See".into(),
+        ];
+        let tekken_tok = Tokenizer::from_gguf_data(&GgufTokenizerData {
+            model: "gpt2".into(),
+            pre_tokenizer: Some("tekken".into()),
+            tokens: tekken_tokens,
+            scores: vec![],
+            merges: vec![],
+            token_types: vec![3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1],
+            bos_token_id: Some(1),
+            eos_token_id: Some(2),
+            unk_token_id: Some(0),
+            add_bos_token: Some(true),
+            add_eos_token: None,
+            chat_template: None,
+        })
+        .unwrap();
+        let (t_pre, t_suf) = tekken_tok.encode_chat_around_image_slot(
+            "mistral3",
+            &[
+                ChatMessage {
+                    role: "system".into(),
+                    content: "Sys".into(),
+                },
+                ChatMessage {
+                    role: "user".into(),
+                    content: "See".into(),
+                },
+            ],
+            None,
+        );
+        assert_eq!(t_pre.first().copied(), Some(1));
+        assert_eq!(t_pre.last().copied(), Some(3)); // [INST]
+        assert_eq!(t_suf.first().copied(), Some(10)); // "See"
+        assert_eq!(t_suf.last().copied(), Some(4)); // [/INST]
+    }
+
+    #[test]
+    fn classic_dense_model_with_pixtral_mmproj_runs_multimodal_generation() {
+        let dir = std::env::temp_dir().join("pnpu_classic_pixtral_mm_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let llm_path = dir.join("tiny_mistral3.gguf");
+        let mm_path = dir.join("mmproj-tiny-pixtral.gguf");
+
+        let embd = 16usize;
+        let n_heads = 2usize;
+        let n_kv_heads = 1usize;
+        let head_dim = 8usize;
+        let ffn = 32usize;
+        let v_embd = 8usize;
+        let v_heads = 2usize;
+        let v_ffn = 16usize;
+        let p = 2usize;
+        let merge = 2usize;
+        let merge_dim = v_embd * merge * merge;
+
+        let tokens = [
+            "<unk>",
+            "<s>",
+            "</s>",
+            "[INST]",
+            "[/INST]",
+            "[IMG]",
+            "[IMG_END]",
+            "[SYSTEM_PROMPT]",
+            "[/SYSTEM_PROMPT]",
+            "hi",
+            "cat",
+        ];
+        let vocab = tokens.len();
+        let ones = |n: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(n * 4);
+            for _ in 0..n {
+                out.extend_from_slice(&1.0f32.to_le_bytes());
+            }
+            out
+        };
+        let llm_tensors = vec![
+            RawT {
+                name: "token_embd.weight".into(),
+                dims: vec![embd as u64, vocab as u64],
+                bytes: f32_bytes(vocab * embd, 1),
+            },
+            RawT {
+                name: "output_norm.weight".into(),
+                dims: vec![embd as u64],
+                bytes: ones(embd),
+            },
+            RawT {
+                name: "blk.0.attn_norm.weight".into(),
+                dims: vec![embd as u64],
+                bytes: ones(embd),
+            },
+            RawT {
+                name: "blk.0.attn_q.weight".into(),
+                dims: vec![embd as u64, (n_heads * head_dim) as u64],
+                bytes: f32_bytes(n_heads * head_dim * embd, 2),
+            },
+            RawT {
+                name: "blk.0.attn_k.weight".into(),
+                dims: vec![embd as u64, (n_kv_heads * head_dim) as u64],
+                bytes: f32_bytes(n_kv_heads * head_dim * embd, 3),
+            },
+            RawT {
+                name: "blk.0.attn_v.weight".into(),
+                dims: vec![embd as u64, (n_kv_heads * head_dim) as u64],
+                bytes: f32_bytes(n_kv_heads * head_dim * embd, 4),
+            },
+            RawT {
+                name: "blk.0.attn_output.weight".into(),
+                dims: vec![(n_heads * head_dim) as u64, embd as u64],
+                bytes: f32_bytes(embd * n_heads * head_dim, 5),
+            },
+            RawT {
+                name: "blk.0.ffn_norm.weight".into(),
+                dims: vec![embd as u64],
+                bytes: ones(embd),
+            },
+            RawT {
+                name: "blk.0.ffn_gate.weight".into(),
+                dims: vec![embd as u64, ffn as u64],
+                bytes: f32_bytes(ffn * embd, 6),
+            },
+            RawT {
+                name: "blk.0.ffn_up.weight".into(),
+                dims: vec![embd as u64, ffn as u64],
+                bytes: f32_bytes(ffn * embd, 7),
+            },
+            RawT {
+                name: "blk.0.ffn_down.weight".into(),
+                dims: vec![ffn as u64, embd as u64],
+                bytes: f32_bytes(embd * ffn, 8),
+            },
+        ];
+        let kv_str = |s: &str| {
+            let mut v = Vec::new();
+            push_str(&mut v, s);
+            v
+        };
+        let t_types = vec![3, 3, 3, 3, 3, 3, 3, 3, 3, 1, 1];
+        let llm_kv = vec![
+            ("general.architecture", 8, kv_str("mistral3")),
+            ("general.name", 8, kv_str("tiny-mistral3")),
+            ("mistral3.block_count", 4, 1u32.to_le_bytes().to_vec()),
+            (
+                "mistral3.embedding_length",
+                4,
+                (embd as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "mistral3.feed_forward_length",
+                4,
+                (ffn as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "mistral3.attention.head_count",
+                4,
+                (n_heads as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "mistral3.attention.head_count_kv",
+                4,
+                (n_kv_heads as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "mistral3.attention.key_length",
+                4,
+                (head_dim as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "mistral3.attention.layer_norm_rms_epsilon",
+                6,
+                1e-5f32.to_le_bytes().to_vec(),
+            ),
+            (
+                "mistral3.rope.freq_base",
+                6,
+                1_000_000.0f32.to_le_bytes().to_vec(),
+            ),
+            (
+                "mistral3.rope.dimension_count",
+                4,
+                (head_dim as u32).to_le_bytes().to_vec(),
+            ),
+            ("mistral3.rope.scaling.type", 8, kv_str("yarn")),
+            (
+                "mistral3.rope.scaling.factor",
+                6,
+                4.0f32.to_le_bytes().to_vec(),
+            ),
+            (
+                "mistral3.rope.scaling.original_context_length",
+                4,
+                32u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "mistral3.attention.temperature_scale",
+                6,
+                0.1f32.to_le_bytes().to_vec(),
+            ),
+            (
+                "mistral3.vocab_size",
+                4,
+                (vocab as u32).to_le_bytes().to_vec(),
+            ),
+            ("mistral3.context_length", 4, 128u32.to_le_bytes().to_vec()),
+            ("tokenizer.ggml.model", 8, kv_str("gpt2")),
+            ("tokenizer.ggml.pre", 8, kv_str("tekken")),
+            ("tokenizer.ggml.tokens", 9, encode_str_arr(&tokens)),
+            ("tokenizer.ggml.token_type", 9, encode_i32_arr(&t_types)),
+            (
+                "tokenizer.ggml.bos_token_id",
+                4,
+                1u32.to_le_bytes().to_vec(),
+            ),
+            (
+                "tokenizer.ggml.eos_token_id",
+                4,
+                2u32.to_le_bytes().to_vec(),
+            ),
+            ("tokenizer.ggml.add_bos_token", 7, vec![1]),
+        ];
+        write_gguf(&llm_path, &llm_kv, &llm_tensors).unwrap();
+
+        let mm_tensors = vec![
+            RawT {
+                name: "v.patch_embd.weight".into(),
+                dims: vec![p as u64, p as u64, 3, v_embd as u64],
+                bytes: f32_bytes(v_embd * 3 * p * p, 20),
+            },
+            RawT {
+                name: "v.pre_ln.weight".into(),
+                dims: vec![v_embd as u64],
+                bytes: ones(v_embd),
+            },
+            RawT {
+                name: "v.blk.0.ln1.weight".into(),
+                dims: vec![v_embd as u64],
+                bytes: ones(v_embd),
+            },
+            RawT {
+                name: "v.blk.0.attn_q.weight".into(),
+                dims: vec![v_embd as u64, v_embd as u64],
+                bytes: f32_bytes(v_embd * v_embd, 21),
+            },
+            RawT {
+                name: "v.blk.0.attn_k.weight".into(),
+                dims: vec![v_embd as u64, v_embd as u64],
+                bytes: f32_bytes(v_embd * v_embd, 22),
+            },
+            RawT {
+                name: "v.blk.0.attn_v.weight".into(),
+                dims: vec![v_embd as u64, v_embd as u64],
+                bytes: f32_bytes(v_embd * v_embd, 23),
+            },
+            RawT {
+                name: "v.blk.0.attn_out.weight".into(),
+                dims: vec![v_embd as u64, v_embd as u64],
+                bytes: f32_bytes(v_embd * v_embd, 24),
+            },
+            RawT {
+                name: "v.blk.0.ln2.weight".into(),
+                dims: vec![v_embd as u64],
+                bytes: ones(v_embd),
+            },
+            RawT {
+                name: "v.blk.0.ffn_gate.weight".into(),
+                dims: vec![v_embd as u64, v_ffn as u64],
+                bytes: f32_bytes(v_ffn * v_embd, 25),
+            },
+            RawT {
+                name: "v.blk.0.ffn_up.weight".into(),
+                dims: vec![v_embd as u64, v_ffn as u64],
+                bytes: f32_bytes(v_ffn * v_embd, 26),
+            },
+            RawT {
+                name: "v.blk.0.ffn_down.weight".into(),
+                dims: vec![v_ffn as u64, v_embd as u64],
+                bytes: f32_bytes(v_embd * v_ffn, 27),
+            },
+            RawT {
+                name: "mm.input_norm.weight".into(),
+                dims: vec![v_embd as u64],
+                bytes: ones(v_embd),
+            },
+            RawT {
+                name: "mm.patch_merger.weight".into(),
+                dims: vec![merge_dim as u64, v_embd as u64],
+                bytes: f32_bytes(v_embd * merge_dim, 28),
+            },
+            RawT {
+                name: "mm.1.weight".into(),
+                dims: vec![v_embd as u64, embd as u64],
+                bytes: f32_bytes(embd * v_embd, 29),
+            },
+            RawT {
+                name: "mm.2.weight".into(),
+                dims: vec![embd as u64, embd as u64],
+                bytes: f32_bytes(embd * embd, 30),
+            },
+            RawT {
+                name: "v.token_embd.img_break".into(),
+                dims: vec![embd as u64],
+                bytes: f32_bytes(embd, 31),
+            },
+        ];
+        let mm_kv = vec![
+            ("general.architecture", 8, kv_str("clip")),
+            ("general.type", 8, kv_str("mmproj")),
+            ("clip.has_vision_encoder", 7, vec![1]),
+            ("clip.projector_type", 8, kv_str("pixtral")),
+            ("clip.use_silu", 7, vec![1]),
+            (
+                "clip.vision.projection_dim",
+                4,
+                (embd as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "clip.vision.embedding_length",
+                4,
+                (v_embd as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "clip.vision.attention.head_count",
+                4,
+                (v_heads as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "clip.vision.feed_forward_length",
+                4,
+                (v_ffn as u32).to_le_bytes().to_vec(),
+            ),
+            ("clip.vision.block_count", 4, 1u32.to_le_bytes().to_vec()),
+            (
+                "clip.vision.patch_size",
+                4,
+                (p as u32).to_le_bytes().to_vec(),
+            ),
+            (
+                "clip.vision.spatial_merge_size",
+                4,
+                (merge as u32).to_le_bytes().to_vec(),
+            ),
+            ("clip.vision.image_size", 4, 16u32.to_le_bytes().to_vec()),
+        ];
+        write_gguf(&mm_path, &mm_kv, &mm_tensors).unwrap();
+
+        let hw = HardwareProfile::collect();
+        let cfg = BundleSessionConfig {
+            spec: BundleInputSpec {
+                model_inputs: vec![llm_path.to_string_lossy().into_owned()],
+                discover_siblings: true, // Auto-discovers mmproj-tiny-pixtral.gguf without --mmproj
+                ..Default::default()
+            },
+            profile: OperatingProfile::Balanced,
+            mtp_policy: MtpPolicy::ForceDisable,
+            context_len_override: Some(128),
+            allow_mmproj_text_fallback: false,
+            ..Default::default()
+        };
+        let mut session = BundleInferenceSession::open(cfg, hw, None).unwrap();
+        assert!(!session.is_hybrid());
+        assert!(session.bundle.mmproj().is_some());
+
+        let img = RgbImageInput::new(8, 8, vec![96u8; 8 * 8 * 3]).unwrap();
+        let rep = session
+            .generate_turn(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "cat".into(),
+                }],
+                None,
+                &[img],
+                4,
+                &SamplingParams::greedy(),
+                false,
+                None,
+                |_| {},
+                || false,
+            )
+            .unwrap();
+        assert_eq!(rep.generation.arch, "mistral3");
+        assert!(rep.mmproj_fallback_note.is_none());
+        assert!(rep.multimodal_tokens_used > 0);
+        assert!(rep.generation.generated_tokens > 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
