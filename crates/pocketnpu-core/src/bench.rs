@@ -1001,6 +1001,7 @@ unsafe fn f32_dot_row_neon(a: &[f32], b: &[f32]) -> f32 {
 
 /// 4-row-reusing F32 micro-tile loading `b` once for 4 activation vectors simultaneously.
 pub fn f32_dot_row_4m(a0: &[f32], a1: &[f32], a2: &[f32], a3: &[f32], b: &[f32]) -> [f32; 4] {
+    assert!([a0, a1, a2, a3].iter().all(|a| a.len() == b.len()));
     #[cfg(target_arch = "aarch64")]
     {
         unsafe { f32_dot_row_4m_neon(a0, a1, a2, a3, b) }
@@ -1037,37 +1038,33 @@ unsafe fn f32_dot_row_4m_neon(
     b: &[f32],
 ) -> [f32; 4] {
     use core::arch::aarch64::*;
-    let n = b.len();
-    let mut acc0 = vdupq_n_f32(0.0);
-    let mut acc1 = vdupq_n_f32(0.0);
-    let mut acc2 = vdupq_n_f32(0.0);
-    let mut acc3 = vdupq_n_f32(0.0);
-    let p0 = a0.as_ptr();
-    let p1 = a1.as_ptr();
-    let p2 = a2.as_ptr();
-    let p3 = a3.as_ptr();
-    let pb = b.as_ptr();
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let vb = vld1q_f32(pb.add(i));
-        acc0 = vfmaq_f32(acc0, vld1q_f32(p0.add(i)), vb);
-        acc1 = vfmaq_f32(acc1, vld1q_f32(p1.add(i)), vb);
-        acc2 = vfmaq_f32(acc2, vld1q_f32(p2.add(i)), vb);
-        acc3 = vfmaq_f32(acc3, vld1q_f32(p3.add(i)), vb);
+    // Keep the same four accumulators and reduction tree as single-row decode.
+    let rows = [a0, a1, a2, a3];
+    let mut sums = [[vdupq_n_f32(0.0); 4]; 4];
+    let mut i = 0;
+    while i + 16 <= b.len() {
+        for j in 0..4 {
+            let k = i + j * 4;
+            let weight = vld1q_f32(b.as_ptr().add(k));
+            for (sum, row) in sums.iter_mut().zip(rows) {
+                sum[j] = vfmaq_f32(sum[j], vld1q_f32(row.as_ptr().add(k)), weight);
+            }
+        }
+        i += 16;
+    }
+    let mut reduced = sums.map(|s| vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3])));
+    while i + 4 <= b.len() {
+        let weight = vld1q_f32(b.as_ptr().add(i));
+        for (acc, row) in reduced.iter_mut().zip(rows) {
+            *acc = vfmaq_f32(*acc, vld1q_f32(row.as_ptr().add(i)), weight);
+        }
         i += 4;
     }
-    let mut out = [
-        vaddvq_f32(acc0),
-        vaddvq_f32(acc1),
-        vaddvq_f32(acc2),
-        vaddvq_f32(acc3),
-    ];
-    while i < n {
-        let bv = *pb.add(i);
-        out[0] += *p0.add(i) * bv;
-        out[1] += *p1.add(i) * bv;
-        out[2] += *p2.add(i) * bv;
-        out[3] += *p3.add(i) * bv;
+    let mut out = reduced.map(|v| vaddvq_f32(v));
+    while i < b.len() {
+        for (acc, row) in out.iter_mut().zip(rows) {
+            *acc += row[i] * b[i];
+        }
         i += 1;
     }
     out
@@ -1921,6 +1918,24 @@ mod tests {
     use pocketnpu_hw::memory::MemoryProfile;
     use pocketnpu_hw::thermal::ThermalProfile;
     use pocketnpu_hw::SystemIdentity;
+
+    #[test]
+    fn four_row_projection_matches_sequential_decode_exactly() {
+        for n in [3, 16, 41, 63, 128, 1536] {
+            let vector = |offset: usize| {
+                (0..n)
+                    .map(|i| ((i * 13 + offset) % 97) as f32 * 0.013 - 0.4)
+                    .collect::<Vec<_>>()
+            };
+            let b = vector(31);
+            let rows = [vector(0), vector(1), vector(2), vector(3)];
+            let expected = rows.each_ref().map(|row| f32_dot_row(row, &b));
+            assert_eq!(
+                f32_dot_row_4m(&rows[0], &rows[1], &rows[2], &rows[3], &b),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn dot_kernels_match_scalar_reference() {

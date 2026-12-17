@@ -674,6 +674,7 @@ impl BundleInferenceSession {
                 let chunk_sz = schedule_snap.chunk_size.clamp(16, 512);
                 let mut thermal =
                     ThermalThrottleController::new(&self.hw.thermal, Duration::from_millis(500));
+                let mut reader = crate::scheduler::ThermalReader::start(&thermal);
                 let mut reused_prompt_tokens = 0usize;
                 let mut multimodal_tokens_used = 0usize;
                 let prompt_token_count;
@@ -960,7 +961,7 @@ impl BundleInferenceSession {
                             stop_reason = "cancelled";
                             break;
                         }
-                        let pacing = thermal.poll_if_due().clone();
+                        let pacing = reader.poll(&mut thermal);
                         if pacing.pause_ms > 0 {
                             std::thread::sleep(Duration::from_millis(pacing.pause_ms));
                         }

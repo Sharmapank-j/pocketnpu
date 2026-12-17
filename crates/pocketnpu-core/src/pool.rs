@@ -48,7 +48,7 @@ pub struct ClusterPool {
     target_cores: Vec<usize>,
     caller_participates: bool,
     pub(crate) narrow_k_quant_decode: bool,
-    pub(crate) q5_prefill_tiles: bool,
+    pub(crate) k_prefill_tiles: bool,
     shared: Arc<SharedState>,
     pinned_count: Arc<AtomicUsize>,
     observed_cpus: Vec<Arc<AtomicUsize>>,
@@ -57,6 +57,11 @@ pub struct ClusterPool {
 }
 
 impl ClusterPool {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn is_inference(&self) -> bool {
+        self.caller_participates
+    }
+
     /// Spawn one persistent worker thread per requested logical CPU ID and pin affinity.
     pub fn new(target_cores: &[usize]) -> Self {
         Self::build(target_cores, false)
@@ -65,7 +70,7 @@ impl ClusterPool {
     pub(crate) fn for_inference(
         target_cores: &[usize],
         narrow_k_quant_decode: bool,
-        q5_prefill_tiles: bool,
+        k_prefill_tiles: bool,
     ) -> Self {
         let mut pool = Self::build(
             target_cores,
@@ -78,7 +83,7 @@ impl ClusterPool {
             )),
         );
         pool.narrow_k_quant_decode = narrow_k_quant_decode;
-        pool.q5_prefill_tiles = q5_prefill_tiles;
+        pool.k_prefill_tiles = k_prefill_tiles;
         pool
     }
 
@@ -202,7 +207,7 @@ impl ClusterPool {
             target_cores: cores,
             caller_participates,
             narrow_k_quant_decode: false,
-            q5_prefill_tiles: false,
+            k_prefill_tiles: false,
             shared,
             pinned_count,
             observed_cpus,
@@ -353,7 +358,11 @@ impl ClusterPool {
             return;
         }
         let align = chunk_align.max(1);
-        let raw_chunk = (total_items / (workers * 6)).max(16);
+        let raw_chunk = if self.narrow_k_quant_decode {
+            (total_items / (workers * 32)).clamp(4, 64)
+        } else {
+            (total_items / (workers * 6)).max(16)
+        };
         let chunk = raw_chunk.div_ceil(align) * align;
         let next = AtomicUsize::new(0);
         self.execute(|idx, _| loop {
@@ -437,7 +446,98 @@ fn pin_current_thread_to_core(core_id: usize) -> bool {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThread() -> isize;
+    fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
+    fn GetCurrentProcessorNumber() -> u32;
+    fn GetSystemCpuSetInformation(
+        buffer: *mut u8,
+        size: u32,
+        written: *mut u32,
+        process: isize,
+        flags: u32,
+    ) -> i32;
+}
+
+// One representative per physical performance core. On hybrid CPUs an
+// equal split over SMT siblings and efficiency cores stalls each barrier.
+// Leave custom, restricted and multi-group plans alone.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+pub(crate) fn performance_cores(allowed: &[usize]) -> Option<Vec<usize>> {
+    if allowed.len() > 64 || !allowed.iter().copied().eq(0..allowed.len()) {
+        return None;
+    }
+    let mut storage = [0u64; 512];
+    let mut written = 0;
+    let capacity = std::mem::size_of_val(&storage);
+    // SAFETY: storage is 8-byte aligned and sized in bytes for this call.
+    if unsafe {
+        GetSystemCpuSetInformation(
+            storage.as_mut_ptr().cast(),
+            capacity as u32,
+            &mut written,
+            0,
+            0,
+        )
+    } == 0
+        || written as usize > capacity
+    {
+        return None;
+    }
+    let mut bytes =
+        unsafe { std::slice::from_raw_parts(storage.as_ptr().cast::<u8>(), written as usize) };
+    let mut cpus = Vec::new();
+    while !bytes.is_empty() {
+        // SYSTEM_CPU_SET_INFORMATION has a variable stride, followed by
+        // group, logical processor, core and efficiency class at 12/14/15/18.
+        let size = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+        let entry = bytes.get(..size)?;
+        if size < 20 || entry[4..8] != [0; 4] || entry[12..14] != [0; 2] {
+            return None;
+        }
+        cpus.push((entry[14] as usize, entry[15], entry[18]));
+        bytes = &bytes[size..];
+    }
+    if cpus.len() != allowed.len() || cpus.iter().any(|c| !allowed.contains(&c.0)) {
+        return None;
+    }
+    let best = cpus.iter().map(|c| c.2).max()?;
+    if cpus.iter().all(|c| c.2 == best) {
+        return None;
+    }
+    let mut seen = [false; 256];
+    let cores: Vec<_> = cpus
+        .into_iter()
+        .filter(|&(_, id, level)| level == best && !std::mem::replace(&mut seen[id as usize], true))
+        .map(|c| c.0)
+        .collect();
+    (cores.len() >= 2).then_some(cores)
+}
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn bind_windows(core: usize) -> Option<usize> {
+    if core >= usize::BITS as usize {
+        return None;
+    }
+    // The kernel rejects masks outside the process affinity.
+    let old = unsafe { SetThreadAffinityMask(GetCurrentThread(), 1usize << core) };
+    (old != 0).then_some(old)
+}
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn pin_current_thread_to_core(core_id: usize) -> bool {
+    bind_windows(core_id).is_some()
+}
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+fn current_cpu_id() -> Option<usize> {
+    Some(unsafe { GetCurrentProcessorNumber() } as usize)
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    all(target_os = "windows", target_arch = "x86_64")
+)))]
 fn pin_current_thread_to_core(_core_id: usize) -> bool {
     false
 }
@@ -452,13 +552,19 @@ fn current_cpu_id() -> Option<usize> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    all(target_os = "windows", target_arch = "x86_64")
+)))]
 fn current_cpu_id() -> Option<usize> {
     None
 }
 
 /// Limits only the calling thread, and restores its original mask on every exit path.
 pub(crate) struct DecodeAffinity {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    previous: usize,
     #[cfg(all(
         target_arch = "aarch64",
         any(target_os = "android", target_os = "linux")
@@ -489,9 +595,19 @@ impl DecodeAffinity {
                 _thread_local: std::marker::PhantomData,
             })
         }
-        #[cfg(not(all(
-            target_arch = "aarch64",
-            any(target_os = "android", target_os = "linux")
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            Some(Self {
+                previous: bind_windows(*core?)?,
+                _thread_local: std::marker::PhantomData,
+            })
+        }
+        #[cfg(not(any(
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(
+                target_arch = "aarch64",
+                any(target_os = "android", target_os = "linux")
+            )
         )))]
         {
             let _ = core;
@@ -501,6 +617,10 @@ impl DecodeAffinity {
 }
 impl Drop for DecodeAffinity {
     fn drop(&mut self) {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        unsafe {
+            SetThreadAffinityMask(GetCurrentThread(), self.previous);
+        }
         #[cfg(all(
             target_arch = "aarch64",
             any(target_os = "android", target_os = "linux")

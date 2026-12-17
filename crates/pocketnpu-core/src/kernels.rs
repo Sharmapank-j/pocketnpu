@@ -179,13 +179,14 @@ pub fn f32_to_f16(v: f32) -> u16 {
     if unbias > 15 {
         return sign | 0x7C00;
     }
-    if unbias < -24 {
+    if unbias < -25 {
         return sign;
     }
     if unbias < -14 {
         let shift = (-14 - unbias) as u32;
         let m = 0x0080_0000 | mant;
-        let rounded = (m + (1 << (13 + shift - 1))) >> (13 + shift);
+        let bits = 13 + shift;
+        let rounded = (m + ((1 << (bits - 1)) - 1) + ((m >> bits) & 1)) >> bits;
         return sign | (rounded as u16);
     }
 
@@ -311,6 +312,8 @@ pub fn quantize_row_q8_0_into(src: &[f32], dst: &mut [Q8_0ActivationBlock]) {
 }
 
 /// Quantize an activation vector (`f32`) into `Q8_KActivationBlock` superblocks (`256` elements).
+/// Use symmetric magnitude and round midpoints to even.
+/// This keeps the scale and integer codes consistent across scalar and ARM paths.
 pub fn quantize_row_q8_k_into(src: &[f32], dst: &mut [Q8_KActivationBlock]) {
     let n_blocks = src.len().div_ceil(256);
     debug_assert!(dst.len() >= n_blocks);
@@ -331,13 +334,13 @@ pub fn quantize_row_q8_k_into(src: &[f32], dst: &mut [Q8_KActivationBlock]) {
                 amax = av;
             }
         }
-        let d = amax / 127.0;
+
         let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-        blk.d = d;
+        blk.d = if id > 0.0 { id.recip() } else { 0.0 };
         blk.qs = [0i8; 256];
         blk.bsums = [0i32; 16];
         for (j, &v) in src[start..end].iter().enumerate() {
-            let q = (v * id).round().clamp(-127.0, 127.0) as i8;
+            let q = (v * id).round_ties_even().clamp(-127.0, 127.0) as i8;
             blk.qs[j] = q;
             blk.bsums[j / 16] += q as i32;
         }
@@ -438,13 +441,13 @@ unsafe fn quantize_row_q8_k_into_neon(
             for &v in &src[start..end] {
                 amax = amax.max(v.abs());
             }
-            let d = amax / 127.0;
+
             let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-            blk.d = d;
+            blk.d = if id > 0.0 { id.recip() } else { 0.0 };
             blk.qs = [0i8; 256];
             blk.bsums = [0i32; 16];
             for (j, &v) in src[start..end].iter().enumerate() {
-                let q = (v * id).round().clamp(-127.0, 127.0) as i8;
+                let q = (v * id).round_ties_even().clamp(-127.0, 127.0) as i8;
                 blk.qs[j] = q;
                 blk.bsums[j / 16] += q as i32;
             }
@@ -463,23 +466,24 @@ unsafe fn quantize_row_q8_k_into_neon(
             m3 = vmaxq_f32(m3, vabsq_f32(vld1q_f32(p.add(12))));
         }
         let amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
-        blk.d = amax / 127.0;
-        let vid = vdupq_n_f32(if amax > 0.0 { 127.0 / amax } else { 0.0 });
+        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+        blk.d = if id > 0.0 { id.recip() } else { 0.0 };
+        let vid = vdupq_n_f32(id);
         for (g, bsum) in blk.bsums.iter_mut().enumerate() {
             let gp = sp.add(g * 16);
-            let s0 = vcvtaq_s32_f32(vminq_f32(
+            let s0 = vcvtnq_s32_f32(vminq_f32(
                 vmaxq_f32(vmulq_f32(vld1q_f32(gp), vid), vmin),
                 vmax,
             ));
-            let s1 = vcvtaq_s32_f32(vminq_f32(
+            let s1 = vcvtnq_s32_f32(vminq_f32(
                 vmaxq_f32(vmulq_f32(vld1q_f32(gp.add(4)), vid), vmin),
                 vmax,
             ));
-            let s2 = vcvtaq_s32_f32(vminq_f32(
+            let s2 = vcvtnq_s32_f32(vminq_f32(
                 vmaxq_f32(vmulq_f32(vld1q_f32(gp.add(8)), vid), vmin),
                 vmax,
             ));
-            let s3 = vcvtaq_s32_f32(vminq_f32(
+            let s3 = vcvtnq_s32_f32(vminq_f32(
                 vmaxq_f32(vmulq_f32(vld1q_f32(gp.add(12)), vid), vmin),
                 vmax,
             ));
@@ -1380,37 +1384,22 @@ unsafe fn unpack_q5_k_group<const G: usize>(
     use core::arch::aarch64::*;
     let q0 = vld1q_u8(q);
     let q1 = vld1q_u8(q.add(16));
-    let (h_lo0, h_up0, h_lo1, h_up1) = match G {
-        0 => (
-            vandq_u8(vshlq_n_u8::<4>(hi0), v16),
-            vandq_u8(vshlq_n_u8::<3>(hi0), v16),
-            vandq_u8(vshlq_n_u8::<4>(hi1), v16),
-            vandq_u8(vshlq_n_u8::<3>(hi1), v16),
-        ),
-        1 => (
-            vandq_u8(vshlq_n_u8::<2>(hi0), v16),
-            vandq_u8(vshlq_n_u8::<1>(hi0), v16),
-            vandq_u8(vshlq_n_u8::<2>(hi1), v16),
-            vandq_u8(vshlq_n_u8::<1>(hi1), v16),
-        ),
-        2 => (
-            vandq_u8(hi0, v16),
-            vandq_u8(vshrq_n_u8::<1>(hi0), v16),
-            vandq_u8(hi1, v16),
-            vandq_u8(vshrq_n_u8::<1>(hi1), v16),
-        ),
-        _ => (
-            vandq_u8(vshrq_n_u8::<2>(hi0), v16),
-            vandq_u8(vshrq_n_u8::<3>(hi0), v16),
-            vandq_u8(vshrq_n_u8::<2>(hi1), v16),
-            vandq_u8(vshrq_n_u8::<3>(hi1), v16),
-        ),
+    // Each group uses two high-plane bits. SRI inserts the upper nibble
+    // directly under bit 4, then the mask discards unrelated planes.
+    let planes = |h| match G {
+        0 => (vshlq_n_u8::<4>(h), vshlq_n_u8::<3>(h)),
+        1 => (vshlq_n_u8::<2>(h), vshlq_n_u8::<1>(h)),
+        2 => (h, vshrq_n_u8::<1>(h)),
+        _ => (vshrq_n_u8::<2>(h), vshrq_n_u8::<3>(h)),
     };
+    let (l0, u0) = planes(hi0);
+    let (l1, u1) = planes(hi1);
+    let mask = vorrq_u8(mask0f, v16);
     [
-        vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q0, mask0f), h_lo0)),
-        vreinterpretq_s8_u8(vorrq_u8(vandq_u8(q1, mask0f), h_lo1)),
-        vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8::<4>(q0), h_up0)),
-        vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8::<4>(q1), h_up1)),
+        vreinterpretq_s8_u8(vandq_u8(vbslq_u8(v16, l0, q0), mask)),
+        vreinterpretq_s8_u8(vandq_u8(vbslq_u8(v16, l1, q1), mask)),
+        vreinterpretq_s8_u8(vandq_u8(vsriq_n_u8::<4>(u0, q0), mask)),
+        vreinterpretq_s8_u8(vandq_u8(vsriq_n_u8::<4>(u1, q1), mask)),
     ]
 }
 
@@ -1428,15 +1417,12 @@ unsafe fn unpack_q6_k_sub_unsigned(
     let ql0 = vld1q_u8(ql_h.add(off));
     let ql1 = vld1q_u8(ql_h.add(off + 32));
     let qhv = vld1q_u8(qh_h.add(off));
-    let h0 = vandq_u8(vshlq_n_u8::<4>(qhv), mask30);
-    let h1 = vandq_u8(vshlq_n_u8::<2>(qhv), mask30);
-    let h2 = vandq_u8(qhv, mask30);
-    let h3 = vandq_u8(vshrq_n_u8::<2>(qhv), mask30);
+    let mask = vorrq_u8(mask0f, mask30);
     [
-        vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql0, mask0f), h0)),
-        vreinterpretq_s8_u8(vorrq_u8(vandq_u8(ql1, mask0f), h1)),
-        vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8::<4>(ql0), h2)),
-        vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8::<4>(ql1), h3)),
+        vreinterpretq_s8_u8(vandq_u8(vbslq_u8(mask30, vshlq_n_u8::<4>(qhv), ql0), mask)),
+        vreinterpretq_s8_u8(vandq_u8(vbslq_u8(mask30, vshlq_n_u8::<2>(qhv), ql1), mask)),
+        vreinterpretq_s8_u8(vandq_u8(vsriq_n_u8::<4>(qhv, ql0), mask)),
+        vreinterpretq_s8_u8(vandq_u8(vsriq_n_u8::<4>(vshrq_n_u8::<2>(qhv), ql1), mask)),
     ]
 }
 
@@ -2899,7 +2885,7 @@ pub fn vec_dot_q5_k_q8_k(w_raw: &[u8], act: &[Q8_KActivationBlock], cols: usize)
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { vec_dot_q5_k_q8_k_dotprod(w_raw, act, cols) };
+            return unsafe { vec_dot_q5_k_q8_k_dotprod::<false>(w_raw, act, cols) };
         }
         unsafe { vec_dot_q5_k_q8_k_neon(w_raw, act, cols) }
     }
@@ -2947,6 +2933,10 @@ pub fn vec_dot_q5_k_q8_k_m4(
         if std::arch::is_aarch64_feature_detected!("dotprod") {
             return unsafe { vec_dot_q5_k_q8_k_m4_dotprod(w_raw, a0, a1, a2, a3, cols) };
         }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { crate::kernels_x86::dot_q5_batch(w_raw, [a0, a1, a2, a3], cols) };
     }
     [
         vec_dot_q5_k_q8_k(w_raw, a0, cols),
@@ -3032,9 +3022,69 @@ pub fn vec_dot_q5_k_q8_k_m8(
     [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
 }
 
+// Keep the input to a repeated Q5 decode projection in one aligned stream.
+// A 32-element sum fits in i16 even for -128 in every lane.
+#[cfg(target_arch = "aarch64")]
+#[derive(Debug, Clone)]
+#[repr(C, align(16))]
+struct Q5DecodeBlock {
+    qs: [i8; 256],
+    sums: [i16; 8],
+    d: f32,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl From<&Q8_KActivationBlock> for Q5DecodeBlock {
+    fn from(a: &Q8_KActivationBlock) -> Self {
+        let sums = std::array::from_fn(|i| (a.bsums[2 * i] + a.bsums[2 * i + 1]) as i16);
+        Self {
+            qs: a.qs,
+            sums,
+            d: a.d,
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+trait Q5Input {
+    unsafe fn parts(&self) -> (&[i8; 256], f32, core::arch::aarch64::int16x8_t);
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Q5Input for Q5DecodeBlock {
+    #[inline(always)]
+    unsafe fn parts(&self) -> (&[i8; 256], f32, core::arch::aarch64::int16x8_t) {
+        (
+            &self.qs,
+            self.d,
+            core::arch::aarch64::vld1q_s16(self.sums.as_ptr()),
+        )
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Q5Input for Q8_KActivationBlock {
+    #[inline(always)]
+    unsafe fn parts(&self) -> (&[i8; 256], f32, core::arch::aarch64::int16x8_t) {
+        use core::arch::aarch64::*;
+        let sums = self.bsums.as_ptr();
+        let lo = vpaddq_s32(vld1q_s32(sums), vld1q_s32(sums.add(4)));
+        let hi = vpaddq_s32(vld1q_s32(sums.add(8)), vld1q_s32(sums.add(12)));
+        (
+            &self.qs,
+            self.d,
+            vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi)),
+        )
+    }
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-unsafe fn vec_dot_q5_k_q8_k_dotprod(w_raw: &[u8], act: &[Q8_KActivationBlock], cols: usize) -> f32 {
+unsafe fn vec_dot_q5_k_q8_k_dotprod<const GROUPED: bool>(
+    w_raw: &[u8],
+    act: &[impl Q5Input],
+    cols: usize,
+) -> f32 {
     use core::arch::aarch64::*;
     let nb = cols.div_ceil(256);
     let mut sumf = 0.0f32;
@@ -3051,12 +3101,13 @@ unsafe fn vec_dot_q5_k_q8_k_dotprod(w_raw: &[u8], act: &[Q8_KActivationBlock], c
         let bp = block.as_ptr();
         if b + 2 < nb {
             prefetch_l1(bp.add(352));
+            if GROUPED {
+                prefetch_l1(bp.add(416));
+                prefetch_l1(bp.add(480));
+            }
         }
         let (scales, mins) = decode_q5_k_scales_mins(bp);
-        let sums = a.bsums.as_ptr();
-        let sums_lo = vpaddq_s32(vld1q_s32(sums), vld1q_s32(sums.add(4)));
-        let sums_hi = vpaddq_s32(vld1q_s32(sums.add(8)), vld1q_s32(sums.add(12)));
-        let bsums16 = vcombine_s16(vqmovn_s32(sums_lo), vqmovn_s32(sums_hi));
+        let (qs, ad, bsums16) = a.parts();
         let min_sum = vaddvq_s32(vmlal_high_s16(
             vmull_s16(vget_low_s16(mins), vget_low_s16(bsums16)),
             mins,
@@ -3068,7 +3119,7 @@ unsafe fn vec_dot_q5_k_q8_k_dotprod(w_raw: &[u8], act: &[Q8_KActivationBlock], c
             ($g:literal) => {{
                 let [lo0, lo1, up0, up1] =
                     unpack_q5_k_group::<$g>(bp.add(48 + 32 * $g), hi0, hi1, mask0f, v16);
-                let x = a.qs.as_ptr().add(64 * $g);
+                let x = qs.as_ptr().add(64 * $g);
                 let lo = vdotq_s32(
                     vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(x)),
                     lo1,
@@ -3084,13 +3135,31 @@ unsafe fn vec_dot_q5_k_q8_k_dotprod(w_raw: &[u8], act: &[Q8_KActivationBlock], c
         }
         let dots_lo = vpaddq_s32(group!(0), group!(1));
         let dots_hi = vpaddq_s32(group!(2), group!(3));
-        let dots = vmlaq_s32(
-            vmulq_s32(dots_lo, vmovl_s16(vget_low_s16(scales))),
-            dots_hi,
-            vmovl_high_s16(scales),
-        );
-        let (d, dmin) = f16_pair_to_f32_hw(bp);
-        sumf += d * a.d * (vaddvq_s32(dots) as f32) - dmin * a.d * (min_sum as f32);
+        // Inference on the two big cores uses the same four 64-value
+        // reductions and fused minimum correction as the prompt kernel.
+        // Keep the raw dot API's single integer reduction for scalar parity.
+        if GROUPED {
+            let (d, dmin) = f16_pair_to_f32_hw(bp);
+            let pairs = vpaddq_s32(
+                vmulq_s32(dots_lo, vmovl_s16(vget_low_s16(scales))),
+                vmulq_s32(dots_hi, vmovl_high_s16(scales)),
+            );
+            let values = vcvtq_f32_s32(pairs);
+            let scale = d * ad;
+            sumf = scale.mul_add(vgetq_lane_f32::<0>(values), sumf);
+            sumf = scale.mul_add(vgetq_lane_f32::<1>(values), sumf);
+            sumf = scale.mul_add(vgetq_lane_f32::<2>(values), sumf);
+            sumf = scale.mul_add(vgetq_lane_f32::<3>(values), sumf);
+            sumf = (-dmin * ad).mul_add(min_sum as f32, sumf);
+        } else {
+            let dots = vmlaq_s32(
+                vmulq_s32(dots_lo, vmovl_s16(vget_low_s16(scales))),
+                dots_hi,
+                vmovl_high_s16(scales),
+            );
+            let (d, dmin) = f16_pair_to_f32_hw(bp);
+            sumf += d * ad * (vaddvq_s32(dots) as f32) - dmin * ad * (min_sum as f32);
+        }
     }
     sumf
 }
@@ -3506,6 +3575,10 @@ pub fn vec_dot_q6_k_q8_k_m4(
             return unsafe { vec_dot_q6_k_q8_k_m4_dotprod(w_raw, a0, a1, a2, a3, cols) };
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { crate::kernels_x86::dot_q6_batch(w_raw, [a0, a1, a2, a3], cols) };
+    }
     [
         vec_dot_q6_k_q8_k(w_raw, a0, cols),
         vec_dot_q6_k_q8_k(w_raw, a1, cols),
@@ -3619,7 +3692,7 @@ unsafe fn vec_dot_q6_k_q8_k_dotprod(w_raw: &[u8], act: &[Q8_KActivationBlock], c
         let qhp = blk_ptr.add(128);
         let scp = blk_ptr.add(192);
         let d_w = f16_one_to_f32_hw(blk_ptr.add(208));
-        let bias_sub = q6_k_bsum_dot(scp, a.bsums.as_ptr());
+        let bias = vdupq_n_s8(32);
         let mut total = vdupq_n_s32(0);
 
         for half in 0..2 {
@@ -3632,10 +3705,10 @@ unsafe fn vec_dot_q6_k_q8_k_dotprod(w_raw: &[u8], act: &[Q8_KActivationBlock], c
                 let off = sub * 16;
                 let [q1, q2, q3, q4] = unpack_q6_k_sub_unsigned(ql_h, qh_h, off, mask0f, mask30);
                 let z = vdupq_n_s32(0);
-                let s0 = vdotq_s32(z, q1, vld1q_s8(a_h.add(off)));
-                let s1 = vdotq_s32(z, q2, vld1q_s8(a_h.add(off + 32)));
-                let s2 = vdotq_s32(z, q3, vld1q_s8(a_h.add(off + 64)));
-                let s3 = vdotq_s32(z, q4, vld1q_s8(a_h.add(off + 96)));
+                let s0 = vdotq_s32(z, vsubq_s8(q1, bias), vld1q_s8(a_h.add(off)));
+                let s1 = vdotq_s32(z, vsubq_s8(q2, bias), vld1q_s8(a_h.add(off + 32)));
+                let s2 = vdotq_s32(z, vsubq_s8(q3, bias), vld1q_s8(a_h.add(off + 64)));
+                let s3 = vdotq_s32(z, vsubq_s8(q4, bias), vld1q_s8(a_h.add(off + 96)));
 
                 let dots = vpaddq_s32(vpaddq_s32(s0, s1), vpaddq_s32(s2, s3));
                 let lo = vget_low_s16(scales);
@@ -3648,7 +3721,7 @@ unsafe fn vec_dot_q6_k_q8_k_dotprod(w_raw: &[u8], act: &[Q8_KActivationBlock], c
                 total = vmlaq_s32(total, dots, vmovl_s16(group_scales));
             }
         }
-        sumf += d_w * a.d * ((vaddvq_s32(total) - bias_sub) as f32);
+        sumf += d_w * a.d * (vaddvq_s32(total) as f32);
     }
     sumf
 }
@@ -3993,52 +4066,74 @@ fn pack_q8_k_activation_tiles(rows: &[Q8_KActivationBlock], stride: usize, tiles
 /// Four prompt tokens share an unpacked weight block. Each SDOT lane accumulates one token.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-unsafe fn q5_k_prefill_quad(weights: &[u8], acts: &[Q8KQuad]) -> [f32; 4] {
+unsafe fn q5_k_prefill_quad<const TAIL: bool>(
+    weights: &[u8],
+    acts: &[Q8KQuad],
+    tail: &[Q8_KActivationBlock],
+) -> ([f32; 4], f32) {
     use core::arch::aarch64::*;
     let zero = vdupq_n_s32(0);
     let mask0f = vdupq_n_u8(15);
     let v16 = vdupq_n_u8(16);
     let mut output = vdupq_n_f32(0.0);
 
-    for (weights, act) in weights.as_chunks::<176>().0.iter().zip(acts) {
+    let mut extra = 0.0f32;
+    for (index, (weights, act)) in weights.as_chunks::<176>().0.iter().zip(acts).enumerate() {
+        let mut dots = [zero; 4];
         let ptr = weights.as_ptr();
         let (scales, minima) = decode_q5_k_scales_mins(ptr);
         let hi0 = vld1q_u8(ptr.add(16));
         let hi1 = vld1q_u8(ptr.add(32));
-        let mut scaled = zero;
+        let (d, dmin) = f16_pair_to_f32_hw(ptr);
+        let ad = vld1q_f32(act.scales.as_ptr());
+        let scale = vmulq_n_f32(ad, d);
         let mut correction = zero;
 
         macro_rules! half {
             ($start:expr, $a:expr, $b:expr) => {{
                 let p = act.quants.as_ptr().add($start);
                 let mut sum = zero;
+                let mut second = zero;
                 macro_rules! accumulate {
                     ($lane:literal) => {{
                         sum = vdotq_laneq_s32::<$lane>(sum, vld1q_s8(p.add($lane).cast()), $a);
-                        sum = vdotq_laneq_s32::<$lane>(sum, vld1q_s8(p.add(4 + $lane).cast()), $b);
+                        second =
+                            vdotq_laneq_s32::<$lane>(second, vld1q_s8(p.add(4 + $lane).cast()), $b);
                     }};
                 }
                 accumulate!(0);
                 accumulate!(1);
                 accumulate!(2);
                 accumulate!(3);
-                sum
+                vaddq_s32(sum, second)
             }};
         }
         macro_rules! group {
             ($group:literal) => {{
                 let [lo0, lo1, up0, up1] =
                     unpack_q5_k_group::<$group>(ptr.add(48 + 32 * $group), hi0, hi1, mask0f, v16);
-                scaled = vmlaq_n_s32(
-                    scaled,
+                // A final unpaired row can reuse the unpacked weights.
+                if TAIL {
+                    let x = tail[index].qs.as_ptr().add(64 * $group);
+                    let lo = vdotq_s32(vdotq_s32(zero, lo0, vld1q_s8(x)), lo1, vld1q_s8(x.add(16)));
+                    let hi = vdotq_s32(
+                        vdotq_s32(zero, up0, vld1q_s8(x.add(32))),
+                        up1,
+                        vld1q_s8(x.add(48)),
+                    );
+                    dots[$group] = vpaddq_s32(lo, hi);
+                }
+                let scaled = vmlaq_n_s32(
+                    zero,
                     half!(16 * $group, lo0, lo1),
                     i32::from(vgetq_lane_s16::<{ 2 * $group }>(scales)),
                 );
-                scaled = vmlaq_n_s32(
+                let scaled = vmlaq_n_s32(
                     scaled,
                     half!(16 * $group + 8, up0, up1),
                     i32::from(vgetq_lane_s16::<{ 2 * $group + 1 }>(scales)),
                 );
+                output = vfmaq_f32(output, scale, vcvtq_f32_s32(scaled));
                 correction = vmlaq_n_s32(
                     correction,
                     vld1q_s32(act.sums[2 * $group].as_ptr()),
@@ -4055,15 +4150,81 @@ unsafe fn q5_k_prefill_quad(weights: &[u8], acts: &[Q8KQuad]) -> [f32; 4] {
         group!(1);
         group!(2);
         group!(3);
-        let (d, dmin) = f16_pair_to_f32_hw(ptr);
-        let ad = vld1q_f32(act.scales.as_ptr());
-        let weighted = vmulq_f32(vmulq_n_f32(ad, d), vcvtq_f32_s32(scaled));
-        let offset = vmulq_f32(vmulq_n_f32(ad, dmin), vcvtq_f32_s32(correction));
-        output = vaddq_f32(output, vsubq_f32(weighted, offset));
+        if TAIL {
+            let a = &tail[index];
+            let x = a.bsums.as_ptr();
+            let paired = vcombine_s16(
+                vmovn_s32(vpaddq_s32(vld1q_s32(x), vld1q_s32(x.add(4)))),
+                vmovn_s32(vpaddq_s32(vld1q_s32(x.add(8)), vld1q_s32(x.add(12)))),
+            );
+            let offset = vaddvq_s32(vmlal_high_s16(
+                vmull_s16(vget_low_s16(minima), vget_low_s16(paired)),
+                minima,
+                paired,
+            ));
+            let groups = vcvtq_f32_s32(vpaddq_s32(
+                vmulq_s32(
+                    vpaddq_s32(dots[0], dots[1]),
+                    vmovl_s16(vget_low_s16(scales)),
+                ),
+                vmulq_s32(vpaddq_s32(dots[2], dots[3]), vmovl_high_s16(scales)),
+            ));
+            let scale = d * a.d;
+            extra = scale.mul_add(vgetq_lane_f32::<0>(groups), extra);
+            extra = scale.mul_add(vgetq_lane_f32::<1>(groups), extra);
+            extra = scale.mul_add(vgetq_lane_f32::<2>(groups), extra);
+            extra = scale.mul_add(vgetq_lane_f32::<3>(groups), extra);
+            extra = (-dmin * a.d).mul_add(offset as f32, extra);
+        }
+        output = vfmsq_f32(output, vmulq_n_f32(ad, dmin), vcvtq_f32_s32(correction));
     }
     let mut values = [0.0; 4];
     vst1q_f32(values.as_mut_ptr(), output);
-    values
+    (values, extra)
+}
+
+/// Each SDOT lane corresponds to one prompt row. The signed Q6 values
+/// and per-group scales are shared by all four rows.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn q6_k_prefill_quad(weights: &[u8], acts: &[Q8KQuad]) -> [f32; 4] {
+    use core::arch::aarch64::*;
+    let zero = vdupq_n_s32(0);
+    let mut output = vdupq_n_f32(0.0);
+    for (block, act) in weights.as_chunks::<210>().0.iter().zip(acts) {
+        let w = block.as_ptr();
+        let mut total = zero;
+        for half in 0..2 {
+            for sub in 0..2 {
+                let values = unpack_q6_k_sub_unsigned(
+                    w.add(64 * half),
+                    w.add(128 + 32 * half),
+                    16 * sub,
+                    vdupq_n_u8(15),
+                    vdupq_n_u8(48),
+                );
+                for (group, value) in values.into_iter().enumerate() {
+                    let index = 8 * half + 2 * group + sub;
+                    let q = vsubq_s8(value, vdupq_n_s8(32));
+                    let x = act.quants.as_ptr().add(index * 4);
+                    let a = vdotq_laneq_s32::<0>(zero, vld1q_s8(x.cast()), q);
+                    let b = vdotq_laneq_s32::<1>(zero, vld1q_s8(x.add(1).cast()), q);
+                    let a = vdotq_laneq_s32::<2>(a, vld1q_s8(x.add(2).cast()), q);
+                    let b = vdotq_laneq_s32::<3>(b, vld1q_s8(x.add(3).cast()), q);
+                    let scale = i32::from(block[192 + index] as i8);
+                    total = vmlaq_n_s32(total, vaddq_s32(a, b), scale);
+                }
+            }
+        }
+        let d = vmulq_n_f32(
+            vld1q_f32(act.scales.as_ptr()),
+            f16_one_to_f32_hw(w.add(208)),
+        );
+        output = vfmaq_f32(output, d, vcvtq_f32_s32(total));
+    }
+    let mut result = [0.0; 4];
+    vst1q_f32(result.as_mut_ptr(), output);
+    result
 }
 
 /// Pre-allocated activation quantization scratch buffers reused across all layers per token.
@@ -4073,6 +4234,8 @@ pub struct ActivationScratch {
     pub q8_k: Vec<Q8_KActivationBlock>,
     #[cfg(target_arch = "aarch64")]
     q8_k_quads: Vec<Q8KQuad>,
+    #[cfg(target_arch = "aarch64")]
+    q5_decode: Vec<Q5DecodeBlock>,
 }
 
 impl ActivationScratch {
@@ -4085,6 +4248,8 @@ impl ActivationScratch {
             q8_k: vec![Q8_KActivationBlock::default(); b * c.div_ceil(256)],
             #[cfg(target_arch = "aarch64")]
             q8_k_quads: Vec::new(),
+            #[cfg(target_arch = "aarch64")]
+            q5_decode: Vec::new(),
         }
     }
 }
@@ -4340,12 +4505,12 @@ pub fn quantized_gemm_batch_shared(
     }
 
     #[cfg(target_arch = "aarch64")]
-    let q5_quads = if m_rows >= 4
-        && projections
-            .iter()
-            .any(|p| p.quant == QuantType::Q5_K && p.packed_payload.is_none())
+    let k_quads = if m_rows >= 4
+        && projections.iter().any(|p| {
+            matches!(p.quant, QuantType::Q5_K | QuantType::Q6_K) && p.packed_payload.is_none()
+        })
         && std::arch::is_aarch64_feature_detected!("dotprod")
-        && pool.is_some_and(|p| p.q5_prefill_tiles)
+        && pool.is_some_and(|p| p.k_prefill_tiles)
     {
         let len = (m_rows / 4) * stride_q8_k;
         scratch.q8_k_quads.resize_with(len, Q8KQuad::default);
@@ -4360,6 +4525,26 @@ pub fn quantized_gemm_batch_shared(
     let q8_k_slice = &scratch.q8_k;
 
     let narrow_k_quant_decode = pool.is_some_and(|p| p.narrow_k_quant_decode);
+    // The Q5_K offset uses eight sums of 32 signed activations. Compute
+    // them once per token, instead of reducing them in every weight row.
+    #[cfg(target_arch = "aarch64")]
+    if m_rows == 1
+        && narrow_k_quant_decode
+        && projections
+            .iter()
+            .any(|p| p.quant == QuantType::Q5_K && p.packed_payload.is_none())
+    {
+        scratch.q5_decode.clear();
+        scratch
+            .q5_decode
+            .extend(q8_k_slice[..stride_q8_k].iter().map(Q5DecodeBlock::from));
+    }
+    #[cfg(target_arch = "aarch64")]
+    let q5_decode = scratch.q5_decode.as_slice();
+    #[cfg(target_arch = "x86_64")]
+    let use_k_simd = pool.is_some_and(|p| p.is_inference())
+        && crate::kernels_x86::has_avx2_fma()
+        && std::arch::is_x86_feature_detected!("f16c");
     let worker_fn = |row_range: std::ops::Range<usize>| {
         let mut dequant_scratch = if needs_f32 {
             vec![0.0f32; cols]
@@ -4493,6 +4678,136 @@ pub fn quantized_gemm_batch_shared(
             }
 
             let w_ptr = meta.weights_addr as *const u8;
+            #[cfg(target_arch = "x86_64")]
+            if use_k_simd && matches!(meta.quant, QuantType::Q5_K | QuantType::Q6_K) && cols > 0 {
+                let remaining = meta.end_row.min(row_range.end) - global_r;
+                let count = if m_rows <= 5 {
+                    remaining
+                } else {
+                    remaining.min(8)
+                };
+                // All shape checks precede worker dispatch. Each worker writes
+                // only its assigned strip, with one output stride per token.
+                unsafe {
+                    let weights = std::slice::from_raw_parts(
+                        w_ptr.add(r * meta.row_bytes),
+                        count * meta.row_bytes,
+                    );
+                    if meta.quant == QuantType::Q5_K {
+                        crate::kernels_x86::project_k::<true>(
+                            weights,
+                            q8_k_slice,
+                            cols,
+                            m_rows,
+                            out_ptr.add(r),
+                            meta.rows,
+                        );
+                    } else {
+                        crate::kernels_x86::project_k::<false>(
+                            weights,
+                            q8_k_slice,
+                            cols,
+                            m_rows,
+                            out_ptr.add(r),
+                            meta.rows,
+                        );
+                    }
+                }
+                global_r += count;
+                continue;
+            }
+            // Reuse one activation tile across a small group of weight rows
+            // before advancing through long prompts. Both inputs stay close
+            // to L1 size for common projections. Handle tails in the same run.
+            #[cfg(target_arch = "aarch64")]
+            if let Some(quads) =
+                k_quads.filter(|_| matches!(meta.quant, QuantType::Q5_K | QuantType::Q6_K))
+            {
+                let count = (meta.end_row.min(row_range.end) - global_r).min(8);
+                // The projection sizes and DOTPROD support were checked before
+                // dispatch. Workers own disjoint rows in every output token.
+                unsafe {
+                    let weights = std::slice::from_raw_parts(
+                        w_ptr.add(r * meta.row_bytes),
+                        count * meta.row_bytes,
+                    );
+                    let mut m = 0;
+                    for quad in quads.chunks_exact(stride_q8_k) {
+                        let with_tail = meta.quant == QuantType::Q5_K && m_rows - m == 5;
+
+                        for (j, row) in weights.chunks_exact(meta.row_bytes).enumerate() {
+                            let values = if meta.quant == QuantType::Q5_K {
+                                if with_tail {
+                                    let (values, last) = q5_k_prefill_quad::<true>(
+                                        row,
+                                        quad,
+                                        &q8_k_slice[(m + 4) * stride_q8_k..(m + 5) * stride_q8_k],
+                                    );
+                                    *out_ptr.add((m + 4) * meta.rows + r + j) = last;
+                                    values
+                                } else {
+                                    q5_k_prefill_quad::<false>(row, quad, &[]).0
+                                }
+                            } else {
+                                q6_k_prefill_quad(row, quad)
+                            };
+                            for (i, value) in values.into_iter().enumerate() {
+                                *out_ptr.add((m + i) * meta.rows + r + j) = value;
+                            }
+                        }
+                        m += if with_tail { 5 } else { 4 };
+                    }
+                    for token in m..m_rows {
+                        let act = &q8_k_slice[token * stride_q8_k..(token + 1) * stride_q8_k];
+                        for (j, row) in weights.chunks_exact(meta.row_bytes).enumerate() {
+                            *out_ptr.add(token * meta.rows + r + j) =
+                                if meta.quant == QuantType::Q5_K {
+                                    vec_dot_q5_k_q8_k_dotprod::<true>(row, act, cols)
+                                } else {
+                                    vec_dot_q6_k_q8_k_dotprod(row, act, cols)
+                                };
+                        }
+                    }
+                }
+                global_r += count;
+                continue;
+            }
+            // Dispatch once per contiguous run instead of rechecking the format
+            // and CPU features for every row of a large quantized projection.
+            #[cfg(target_arch = "aarch64")]
+            if m_rows == 1
+                && narrow_k_quant_decode
+                && (meta.quant == QuantType::Q5_K
+                    || (meta.quant == QuantType::Q6_K && meta.rows >= 16_384))
+                && std::arch::is_aarch64_feature_detected!("dotprod")
+            {
+                let count = meta.end_row.min(row_range.end) - global_r;
+                // All matrix sizes were checked above. The worker owns these output rows.
+                unsafe {
+                    let src = std::slice::from_raw_parts(
+                        w_ptr.add(r * meta.row_bytes),
+                        count * meta.row_bytes,
+                    );
+                    let dst = std::slice::from_raw_parts_mut(out_ptr.add(r), count);
+                    let act = &q8_k_slice[..stride_q8_k];
+                    if meta.quant == QuantType::Q5_K {
+                        for (row, y) in src.chunks_exact(meta.row_bytes).zip(dst) {
+                            *y = vec_dot_q5_k_q8_k_dotprod::<true>(row, q5_decode, cols);
+                        }
+                    } else {
+                        for (index, (row, y)) in
+                            src.chunks_exact(meta.row_bytes).zip(dst).enumerate()
+                        {
+                            if index + 1 < count {
+                                prefetch_l1(src.as_ptr().add((index + 1) * meta.row_bytes));
+                            }
+                            *y = vec_dot_q6_k_q8_k_dotprod(row, act, cols);
+                        }
+                    }
+                }
+                global_r += count;
+                continue;
+            }
             let w_row = unsafe {
                 std::slice::from_raw_parts(w_ptr.add(r * meta.row_bytes), meta.row_bytes)
             };
@@ -4784,16 +5099,6 @@ pub fn quantized_gemm_batch_shared(
                 | QuantType::Q6_K
                 | QuantType::IQ4_XS => {
                     let mut m = 0usize;
-                    #[cfg(target_arch = "aarch64")]
-                    if let Some(quads) = q5_quads.filter(|_| meta.quant == QuantType::Q5_K) {
-                        for quad in quads.chunks_exact(stride_q8_k) {
-                            let values = unsafe { q5_k_prefill_quad(w_row, quad) };
-                            for (i, value) in values.into_iter().enumerate() {
-                                unsafe { *out_ptr.add((m + i) * meta.rows + r) = value };
-                            }
-                            m += 4;
-                        }
-                    }
                     while m + 8 <= m_rows {
                         let acts = [
                             &q8_k_slice[m * stride_q8_k..(m + 1) * stride_q8_k],
@@ -4860,6 +5165,11 @@ pub fn quantized_gemm_batch_shared(
                                 crate::kernels_iq::vec_dot_q3_k_q8_k(w_row, a_row, cols)
                             }
                             QuantType::Q4_K => vec_dot_q4_k_q8_k(w_row, a_row, cols),
+                            #[cfg(target_arch = "aarch64")]
+                            QuantType::Q5_K
+                                if narrow_k_quant_decode
+                                    && std::arch::is_aarch64_feature_detected!("dotprod") =>
+                            unsafe { vec_dot_q5_k_q8_k_dotprod::<true>(w_row, a_row, cols) },
                             QuantType::Q5_K => vec_dot_q5_k_q8_k(w_row, a_row, cols),
                             QuantType::Q6_K => vec_dot_q6_k_q8_k(w_row, a_row, cols),
                             QuantType::IQ4_XS => {
@@ -4902,7 +5212,11 @@ pub fn quantized_gemm_batch_shared(
     if let Some(p) = pool {
         let uniform = [100u32; 64];
         let w = core_weights.unwrap_or(&uniform[..p.worker_count().min(64)]);
-        p.execute_weighted(total_rows, w, |_idx, range| worker_fn(range));
+        if p.worker_count() > 2 && p.narrow_k_quant_decode {
+            p.execute_dynamic_aligned(total_rows, 4, |_, r| worker_fn(r));
+        } else {
+            p.execute_weighted(total_rows, w, |_idx, range| worker_fn(range));
+        }
     } else {
         worker_fn(0..total_rows);
     }
@@ -4913,6 +5227,30 @@ pub fn quantized_gemm_batch_shared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn q8_k_rounds_midpoints_to_even_in_full_and_tail_blocks() {
+        let mut src = vec![0.0; 261];
+        for start in [0, 256] {
+            src[start..start + 5].copy_from_slice(&[127.0, 0.5, 1.5, -2.5, -3.5]);
+        }
+        let mut blocks = vec![Q8_KActivationBlock::default(); 2];
+        quantize_row_q8_k_into(&src, &mut blocks);
+        for block in blocks {
+            assert_eq!(&block.qs[..5], &[127, 0, 2, -2, -4]);
+            assert_eq!(block.bsums[0], 123);
+            assert_eq!(block.d, 1.0);
+        }
+    }
+
+    #[test]
+    fn half_subnormals_round_at_midpoints() {
+        let unit = 2f32.powi(-24);
+        for (x, bits) in [(0.5, 0), (0.75, 1), (1.5, 2), (2.5, 2), (1023.5, 1024)] {
+            assert_eq!(f32_to_f16(x * unit), bits);
+            assert_eq!(f32_to_f16(-x * unit), bits | 0x8000);
+        }
+    }
 
     #[test]
     fn f16_roundtrip_preserves_normals_negatives_and_zero() {
@@ -5097,9 +5435,110 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn k_inference_matches_decode_with_five_token_tiles_and_tails() {
+        let pool = ClusterPool::for_inference(&[0, 1], false, false);
+        let (cols, rows) = (768, 11);
+        let inputs: Vec<_> = (0..13 * cols)
+            .map(|j| ((j * 13 + j / 67) % 271) as f32 * 0.01 - 1.3)
+            .collect();
+        for q in [QuantType::Q5_K, QuantType::Q6_K] {
+            let encode = if q == QuantType::Q5_K {
+                quantize_row_to_gguf_q5_k
+            } else {
+                quantize_row_to_gguf_q6_k
+            };
+            let weights: Vec<u8> = inputs[..cols * rows]
+                .chunks_exact(cols)
+                .flat_map(encode)
+                .collect();
+            for tokens in [3, 5, 13] {
+                let mut result = vec![f32::NAN; tokens * rows];
+                quantized_gemm(
+                    q,
+                    &weights,
+                    rows,
+                    cols,
+                    &inputs[..tokens * cols],
+                    tokens,
+                    &mut result,
+                    Some(&pool),
+                    None,
+                )
+                .unwrap();
+                for (input, y) in inputs.chunks_exact(cols).zip(result.chunks_exact(rows)) {
+                    let mut decode = vec![0.0; rows];
+                    quantized_gemv(
+                        q,
+                        &weights,
+                        rows,
+                        cols,
+                        input,
+                        &mut decode,
+                        Some(&pool),
+                        None,
+                    )
+                    .unwrap();
+                    assert_eq!(decode, y);
+                    let mut act = vec![Q8_KActivationBlock::default(); cols / 256];
+                    quantize_row_q8_k_into(input, &mut act);
+                    for (row, &v) in weights.chunks_exact(weights.len() / rows).zip(y) {
+                        let reference = if q == QuantType::Q5_K {
+                            vec_dot_q5_k_q8_k_scalar(row, &act, cols)
+                        } else {
+                            vec_dot_q6_k_q8_k_scalar(row, &act, cols)
+                        };
+                        assert!((v - reference).abs() < 0.0001 * (1.0 + reference.abs()));
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn q5_prefill_tiles_match_per_token_decode_with_a_partial_batch() {
+    fn aligned_decode_blocks_preserve_group_sums() {
+        let mut a = Q8_KActivationBlock::default();
+        a.qs.fill(-127);
+        a.bsums.fill(-127 * 16);
+        a.d = -0.03125;
+        let b = Q5DecodeBlock::from(&a);
+        assert_eq!(std::mem::size_of_val(&b), 288);
+        assert_eq!(b.qs, a.qs);
+        assert_eq!(b.sums, [-4064; 8]);
+        assert_eq!(b.d, a.d);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_shared_quantized_rows_preserve_scalar_rounding() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let x: Vec<_> = (0..768)
+            .map(|j| ((j * 23 + j / 17) % 313) as f32 * 0.01 - 1.5)
+            .collect();
+        let a: [Vec<Q8_KActivationBlock>; 4] = std::array::from_fn(|i| {
+            let mut y = x.clone();
+            y.rotate_left(i * 67);
+            let mut blocks = vec![Q8_KActivationBlock::default(); 3];
+            quantize_row_q8_k_into(&y, &mut blocks);
+            blocks
+        });
+        let q5 = quantize_row_to_gguf_q5_k(&x);
+        let q6 = quantize_row_to_gguf_q6_k(&x);
+        let r5 = vec_dot_q5_k_q8_k_m4(&q5, &a[0], &a[1], &a[2], &a[3], x.len());
+        let r6 = vec_dot_q6_k_q8_k_m4(&q6, &a[0], &a[1], &a[2], &a[3], x.len());
+        for i in 0..4 {
+            assert_eq!(r5[i], vec_dot_q5_k_q8_k_scalar(&q5, &a[i], x.len()));
+            assert_eq!(r6[i], vec_dot_q6_k_q8_k_scalar(&q6, &a[i], x.len()));
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn k_prefill_tiles_match_grouped_reference_with_a_partial_batch() {
         if !std::arch::is_aarch64_feature_detected!("dotprod") {
             return;
         }
@@ -5111,40 +5550,76 @@ mod tests {
                 .map(|i| (((i * salt + i / 29) % 177) as f32 - 88.0) * 0.015)
                 .collect()
         };
-        let weights: Vec<u8> = input_values(cols * rows, 41)
-            .chunks_exact(cols)
-            .flat_map(quantize_row_to_gguf_q5_k)
-            .collect();
-        let inputs = input_values(cols * tokens, 23);
-        let mut output = vec![0.0; rows * tokens];
-        let mut pool = ClusterPool::new(&[0, 1]);
-        pool.q5_prefill_tiles = true;
-        quantized_gemm(
-            QuantType::Q5_K,
-            &weights,
-            rows,
-            cols,
-            &inputs,
-            tokens,
-            &mut output,
-            Some(&pool),
-            None,
-        )
-        .unwrap();
-        for (input, actual) in inputs.chunks_exact(cols).zip(output.chunks_exact(rows)) {
-            let mut expected = vec![0.0; rows];
-            quantized_gemv(
-                QuantType::Q5_K,
+        for quant in [QuantType::Q5_K, QuantType::Q6_K] {
+            let encode = if quant == QuantType::Q5_K {
+                quantize_row_to_gguf_q5_k
+            } else {
+                quantize_row_to_gguf_q6_k
+            };
+            let weights: Vec<u8> = input_values(cols * rows, 41)
+                .chunks_exact(cols)
+                .flat_map(encode)
+                .collect();
+            let inputs = input_values(cols * tokens, 23);
+            let mut output = vec![0.0; rows * tokens];
+            let mut pool = ClusterPool::new(&[0, 1]);
+            pool.k_prefill_tiles = true;
+            pool.narrow_k_quant_decode = true;
+            quantized_gemm(
+                quant,
                 &weights,
                 rows,
                 cols,
-                input,
-                &mut expected,
-                None,
+                &inputs,
+                tokens,
+                &mut output,
+                Some(&pool),
                 None,
             )
             .unwrap();
-            assert_eq!(actual, expected);
+            let mut act = vec![Q8_KActivationBlock::default(); cols / 256];
+            for (m, (input, actual)) in inputs
+                .chunks_exact(cols)
+                .zip(output.chunks_exact(rows))
+                .enumerate()
+            {
+                quantize_row_q8_k_into(input, &mut act);
+                let mut decode = vec![0.0; rows];
+                quantized_gemv(
+                    quant,
+                    &weights,
+                    rows,
+                    cols,
+                    input,
+                    &mut decode,
+                    Some(&pool),
+                    None,
+                )
+                .unwrap();
+                for (i, w) in weights.chunks_exact(weights.len() / rows).enumerate() {
+                    if quant == QuantType::Q5_K {
+                        assert_eq!(actual[i], decode[i]);
+                        let raw = vec_dot_q5_k_q8_k_scalar(w, &act, cols);
+                        assert!((raw - actual[i]).abs() < 1e-4 * (1.0 + raw.abs()));
+                    } else if m >= tokens / 4 * 4 {
+                        assert_eq!(actual[i], decode[i]);
+                    } else {
+                        // Q6 prompt tiles fuse each block's multiplication and
+                        // addition. Decode and residual rows round separately.
+                        let mut expected = 0.0f32;
+                        for (block, a) in w.as_chunks::<210>().0.iter().zip(&act) {
+                            let mut unit = block.to_vec();
+                            unit[208..].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+                            let mut x = *a;
+                            x.d = 1.0;
+                            let dot = vec_dot_q6_k_q8_k_scalar(&unit, &[x], 256);
+                            expected =
+                                (f16_to_f32(read_u16(&block[208..])) * a.d).mul_add(dot, expected);
+                        }
+                        assert_eq!(actual[i], expected);
+                    }
+                }
+            }
         }
     }
 

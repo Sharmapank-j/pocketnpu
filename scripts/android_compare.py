@@ -26,11 +26,16 @@ def options():
     parser.add_argument("--llama", required=True, help="llama-completion executable on the device")
     parser.add_argument("--threads", type=int, required=True, help="CPU threads used by llama.cpp")
     parser.add_argument("--cpu-mask", required=True, help="Hex CPU affinity mask used by llama.cpp")
+    parser.add_argument("--batch-mask", help="Separate llama.cpp prefill mask, one thread per selected core")
+    parser.add_argument("--case", choices=[c[0] for c in CASES], help="Only run this workload")
     parser.add_argument("--pairs", type=int, default=2, help="Number of alternating pairs per case")
     parser.add_argument("--output", type=Path, required=True, help="New JSON file for raw and aggregate results")
     opt = parser.parse_args()
     if opt.pairs < 1 or opt.threads < 1 or not re.fullmatch(r"[0-9a-fA-F]+", opt.cpu_mask):
         parser.error("Use positive pair and thread counts and a hex CPU mask.")
+    if opt.batch_mask and (not re.fullmatch(r"[0-9a-fA-F]+", opt.batch_mask)
+                           or int(opt.batch_mask, 16) == 0):
+        parser.error("Use a nonzero hex batch mask.")
     if opt.output.exists():
         parser.error("Choose a new output path to preserve previous measurements.")
     return opt
@@ -87,7 +92,13 @@ def trial(opt, engine, prompt, count):
                 "--max-tokens", str(count), "--ctx", "256", "--temp", "0", "--repeat-penalty", "1",
                 "--kv", "f16", "--json"]
     else:
-        args = ["taskset", opt.cpu_mask, opt.llama, "-t", str(opt.threads), "-tb", str(opt.threads),
+        batch_threads = opt.threads
+        affinity = ["taskset", opt.cpu_mask, opt.llama]
+        if opt.batch_mask:
+            batch_threads = int(opt.batch_mask, 16).bit_count()
+            affinity = [opt.llama, "-C", opt.cpu_mask, "-Cb", opt.batch_mask,
+                        "--cpu-strict", "1", "--cpu-strict-batch", "1"]
+        args = affinity + ["-t", str(opt.threads), "-tb", str(batch_threads),
                 "-m", opt.model, "-p", prompt, "-n", str(count), "-c", "256", "-ngl", "0",
                 "--cache-type-k", "f16", "--cache-type-v", "f16", "--flash-attn", "auto",
                 "--temp", "0", "--repeat-penalty", "1", "--no-conversation",
@@ -101,12 +112,32 @@ def trial(opt, engine, prompt, count):
         data = payload.get("generation", payload)
         result = dict(prompt_tokens=data["prompt_tokens"], generated_tokens=data["generated_tokens"],
                       stop=data["stop_reason"], ids=data["generated_token_ids"], text=data["text"].strip(),
+                      thermal_regime=data.get("thermal_regime"),
+                      thermal_throttle_events=data.get("thermal_throttle_events"),
                       ttft_ms=data["ttft_ms"], prefill_ms=data["prefill_ms"], prefill_tps=data["prefill_tok_per_sec"],
                       decode_ms=data["decode_ms"], decode_tps=data["decode_tok_per_sec"])
     else:
         result = parse_reference(stdout, stderr)
     return dict(engine=engine, command=shlex.join(args), wall_s=wall, before=before,
                 after=telemetry(opt.serial), **result)
+
+
+def compare_pair(left, right):
+    """Compare trimmed display strings, keeping token counts and text agreement separate."""
+    runs = {r["engine"]: r for r in (left, right)}
+    engine, reference = runs["PocketNPU"], runs["llama.cpp"]
+    a, b = engine["text"], reference["text"]
+    prefix = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+    # A full-length greedy run performs one fewer decode than emitted tokens.
+    same_work = (engine["prompt_tokens"] == reference["prompt_tokens"]
+                 and engine["stop"] == "max_tokens"
+                 and engine["generated_tokens"] == engine["requested_output"]
+                 and engine["generated_tokens"] - 1 == reference["decode_steps"])
+    return dict(pair=engine["pair"], matched_text=a == b, equal_full_workload=same_work,
+                shared_characters=prefix, first_difference=None if a == b else prefix,
+                pocketnpu_next=a[prefix:prefix+32], llama_next=b[prefix:prefix+32],
+                decode_ratio=engine["decode_tps"] / reference["decode_tps"]
+                if same_work and reference["decode_tps"] > 0 else None)
 
 
 def main():
@@ -129,6 +160,8 @@ def main():
         for engine in engines:
             trial(opt, engine, SHORT, 8)
         for i, (name, prompt, tokens) in enumerate(CASES):
+            if opt.case and opt.case != name:
+                continue
             case_runs = []
             for pair in range(opt.pairs):
                 order = engines if (pair+i) % 2 == 0 else engines[::-1]
@@ -141,8 +174,10 @@ def main():
                     print(f'{name} pair {pair+1} {engine}: {result["decode_tps"]:.2f} decode tok/s', flush=True)
             medians = {engine: {metric: statistics.median(r[metric] for r in case_runs if r["engine"] == engine)
                                 for metric in ("prefill_tps", "decode_tps", "wall_s")} for engine in engines}
-            matches = sum(case_runs[j]["text"] == case_runs[j+1]["text"] for j in range(0,len(case_runs),2))
-            report["cases"][name] = dict(medians=medians, matching_displayed_outputs=matches, pairs=opt.pairs)
+            comparisons = [compare_pair(*case_runs[j:j+2]) for j in range(0, len(case_runs), 2)]
+            matches = sum(c["matched_text"] for c in comparisons)
+            report["cases"][name] = dict(medians=medians, matching_displayed_outputs=matches,
+                                         pairs=opt.pairs, comparisons=comparisons)
             checkpoint()
     print(json.dumps(report["cases"], indent=2))
 

@@ -425,8 +425,52 @@ fn decode_kv_slot(dtype: KvCacheDtype, src: &[u8], out: &mut [f32]) {
     }
 }
 
+// Widen four binary16 cache entries directly into a vector register.
+// The caller must provide at least eight readable bytes.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn load_half4(ptr: *const u8) -> std::arch::aarch64::float32x4_t {
+    let bits = core::ptr::read_unaligned(ptr.cast::<u64>());
+    let out;
+    core::arch::asm!(
+        "fcvtl {d:v}.4s, {s:v}.4h",
+        d = out(vreg) out,
+        s = in(vreg) f64::from_bits(bits),
+        options(pure, nomem, nostack)
+    );
+    out
+}
+
 #[inline]
 fn dot_kv_slot(dtype: KvCacheDtype, slot: &[u8], q_head: &[f32], head_dim: usize) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    if dtype == KvCacheDtype::F16 && head_dim.is_multiple_of(16) && q_head.len() == head_dim {
+        assert!(head_dim <= slot.len() / 2);
+        // Widen each partial dot after 64 elements. Keep the four partial
+        // sums independent and convert F16 keys directly in registers.
+        unsafe {
+            use std::arch::aarch64::*;
+            let mut dot = 0.0f64;
+            for start in (0..head_dim).step_by(64) {
+                let mut sums = [vdupq_n_f32(0.0); 4];
+                for i in (start..(start + 64).min(head_dim)).step_by(16) {
+                    for (j, sum) in sums.iter_mut().enumerate() {
+                        let k = i + j * 4;
+                        *sum = vfmaq_f32(
+                            *sum,
+                            vld1q_f32(q_head.as_ptr().add(k)),
+                            load_half4(slot.as_ptr().add(k * 2)),
+                        );
+                    }
+                }
+                dot += f64::from(vaddvq_f32(vaddq_f32(
+                    vaddq_f32(sums[0], sums[2]),
+                    vaddq_f32(sums[1], sums[3]),
+                )));
+            }
+            return dot as f32;
+        }
+    }
     if head_dim <= MAX_STACK_HEAD_DIM {
         let mut scratch = [0.0f32; MAX_STACK_HEAD_DIM];
         let k_slice = &mut scratch[..head_dim];
@@ -461,6 +505,21 @@ fn dot_kv_slot(dtype: KvCacheDtype, slot: &[u8], q_head: &[f32], head_dim: usize
 
 #[inline]
 fn accum_kv_slot(dtype: KvCacheDtype, slot: &[u8], weight: f32, acc: &mut [f32], head_dim: usize) {
+    #[cfg(target_arch = "aarch64")]
+    if dtype == KvCacheDtype::F16 && head_dim.is_multiple_of(4) && acc.len() == head_dim {
+        assert!(head_dim <= slot.len() / 2);
+        // Widen each V vector once, immediately consuming it in the weighted sum.
+        unsafe {
+            use std::arch::aarch64::*;
+            let w = vdupq_n_f32(weight);
+            for i in (0..head_dim).step_by(4) {
+                let dst = acc.as_mut_ptr().add(i);
+                let value = load_half4(slot.as_ptr().add(i * 2));
+                vst1q_f32(dst, vfmaq_f32(vld1q_f32(dst), value, w));
+            }
+        }
+        return;
+    }
     if head_dim <= MAX_STACK_HEAD_DIM {
         let mut scratch = [0.0f32; MAX_STACK_HEAD_DIM];
         let v_slice = &mut scratch[..head_dim];
@@ -517,6 +576,85 @@ fn accum_weighted_f32(acc: &mut [f32], v: &[f32], weight: f32) {
     for (a, &vv) in acc.iter_mut().zip(v.iter()) {
         *a += weight * vv;
     }
+}
+
+// The Windows F16 flash path rounds the query once and retains a half
+// accumulator across positions. Perform products in F32 and narrow on store.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn half_attention(
+    kv: &KvCache,
+    layer: usize,
+    h: usize,
+    q: &[f32],
+    limit: usize,
+    scale: f32,
+    out: &mut [f32],
+) -> f32 {
+    use std::arch::x86_64::*;
+    let n = q.len();
+    let mut query = [0u16; MAX_STACK_HEAD_DIM];
+    let mut sum = [0u16; MAX_STACK_HEAD_DIM];
+    let mut peak = f32::NEG_INFINITY;
+    let mut denom = 0.0f32;
+    for i in (0..n).step_by(8) {
+        _mm_storeu_si128(
+            query.as_mut_ptr().add(i).cast(),
+            _mm256_cvtps_ph::<0>(_mm256_loadu_ps(q.as_ptr().add(i))),
+        );
+    }
+    for t in 0..limit {
+        let off = kv.slot_offset(layer, h, t);
+        let keys = &kv.k_buf[off..off + n * 2];
+        let values = &kv.v_buf[off..off + n * 2];
+        let mut partial = [_mm256_setzero_ps(); 4];
+        for i in (0..n).step_by(32) {
+            for (j, dot) in partial.iter_mut().enumerate() {
+                let lane = i + 8 * j;
+                let k = _mm256_cvtph_ps(_mm_loadu_si128(keys.as_ptr().add(lane * 2).cast()));
+                let x = _mm256_cvtph_ps(_mm_loadu_si128(query.as_ptr().add(lane).cast()));
+                *dot = _mm256_fmadd_ps(k, x, *dot);
+            }
+        }
+        let r = _mm256_add_ps(
+            _mm256_add_ps(partial[0], partial[2]),
+            _mm256_add_ps(partial[1], partial[3]),
+        );
+        let r = _mm_add_ps(_mm256_castps256_ps128(r), _mm256_extractf128_ps::<1>(r));
+        let r = _mm_hadd_ps(r, r);
+        let score = scale * _mm_cvtss_f32(_mm_hadd_ps(r, r));
+        let shift = if score > peak {
+            let v = (peak - score).exp();
+            peak = score;
+            v
+        } else {
+            1.0
+        };
+        let w = (score - peak).exp();
+        denom = denom.mul_add(shift, w);
+        for i in (0..n).step_by(8) {
+            let dst = sum.as_mut_ptr().add(i).cast::<__m128i>();
+            let mut cur = _mm256_cvtph_ps(_mm_loadu_si128(dst));
+            if shift != 1.0 {
+                cur = _mm256_cvtph_ps(_mm256_cvtps_ph::<0>(_mm256_mul_ps(
+                    cur,
+                    _mm256_set1_ps(shift),
+                )));
+            }
+            let val = _mm256_cvtph_ps(_mm_loadu_si128(values.as_ptr().add(i * 2).cast()));
+            _mm_storeu_si128(
+                dst,
+                _mm256_cvtps_ph::<0>(_mm256_fmadd_ps(val, _mm256_set1_ps(w), cur)),
+            );
+        }
+    }
+    for i in (0..n).step_by(8) {
+        _mm256_storeu_ps(
+            out.as_mut_ptr().add(i),
+            _mm256_cvtph_ps(_mm_loadu_si128(sum.as_ptr().add(i).cast())),
+        );
+    }
+    denom
 }
 
 /// Causal Grouped-Query Attention using tiled online softmax over `KV_TILE = 64` chunks.
@@ -600,6 +738,44 @@ pub fn tiled_gqa_attention(
             let mut running_l = 0.0f32;
 
             let mut t_start = 0usize;
+            #[cfg(target_arch = "x86_64")]
+            if kv.dtype == KvCacheDtype::F16
+                && head_dim <= MAX_STACK_HEAD_DIM
+                && head_dim.is_multiple_of(32)
+                && m_rows < PREFILL_TILE_Q
+                && pool.is_some_and(|p| p.is_inference())
+                && crate::kernels_x86::has_avx2_fma()
+                && std::arch::is_x86_feature_detected!("f16c")
+            {
+                running_l =
+                    unsafe { half_attention(kv, layer, kvh, q_vec, causal_limit, attn_scale, acc) };
+                t_start = causal_limit;
+            }
+            // For decode and small batches use one online update per key.
+            // This avoids a second pass over scores and preserves the order
+            // of rescaling when a new maximum appears.
+            if cfg!(target_arch = "aarch64")
+                && kv.dtype == KvCacheDtype::F16
+                && m_rows < PREFILL_TILE_Q
+            {
+                for t in 0..causal_limit {
+                    let score = kv.dot_k(layer, kvh, t, q_vec) * attn_scale;
+                    let mut weight = 1.0;
+                    if score > running_m {
+                        let shift = (running_m - score).exp();
+                        running_m = score;
+                        running_l = running_l.mul_add(shift, 1.0);
+                        for v in acc.iter_mut() {
+                            *v *= shift;
+                        }
+                    } else {
+                        weight = (score - running_m).exp();
+                        running_l += weight;
+                    }
+                    kv.accum_v(layer, kvh, t, weight, acc);
+                }
+                t_start = causal_limit;
+            }
             while t_start < causal_limit {
                 let tile_len = (causal_limit - t_start).min(KV_TILE);
                 let mut tile_max = f32::NEG_INFINITY;
@@ -664,6 +840,22 @@ mod tests {
     use crate::kernels::compute_parity_stats;
     use crate::ops::softmax_inplace;
 
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn half_key_dot_rounds_each_64_element_segment_before_combining() {
+        // Opposite large terms straddle a reduction boundary. One continuous
+        // lane accumulation would lose the small term between them.
+        let keys = f32_to_f16(1.0).to_le_bytes().repeat(128);
+        let mut query = [0.0_f32; 128];
+        query[0] = 16_777_216.0;
+        query[64] = 1.0;
+        query[80] = -16_777_216.0;
+        assert_eq!(dot_kv_slot(KvCacheDtype::F16, &keys, &query, 128), 1.0);
+        query[64] = 0.0;
+        query[16] = 1.0;
+        assert_eq!(dot_kv_slot(KvCacheDtype::F16, &keys, &query, 128), 0.0);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn naive_causal_attention_ref(
         q: &[f32],
@@ -706,6 +898,32 @@ mod tests {
             }
         }
         out
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn f16_inference_matches_incremental_attention() {
+        let (tokens, heads, width) = (7, 4, 128);
+        let values = |count: usize, k: usize| -> Vec<f32> {
+            (0..count)
+                .map(|i| ((i * k + i / 17) % 97) as f32 * 0.02 - 0.91)
+                .collect()
+        };
+        let q = values(tokens * heads * width, 11);
+        let k = values(tokens * width, 7);
+        let v = values(tokens * width, 23);
+        let mut kv = KvCache::new(1, 32, 1, width, KvCacheDtype::F16).unwrap();
+        kv.append_kv(0, 0, tokens, &k, &v).unwrap();
+        let pool = ClusterPool::for_inference(&[0, 1], false, false);
+        let mut result = vec![0.0; q.len()];
+        tiled_gqa_attention(&kv, 0, &q, 0, tokens, heads, &mut result, Some(&pool)).unwrap();
+        let expected = naive_causal_attention_ref(&q, &k, &v, tokens, 0, heads, 1, width);
+        assert!(compute_parity_stats(&expected, &result).cosine_similarity > 0.99999);
+        for (t, x) in q.chunks_exact(heads * width).enumerate() {
+            let mut y = vec![0.0; x.len()];
+            tiled_gqa_attention(&kv, 0, x, t, 1, heads, &mut y, Some(&pool)).unwrap();
+            assert_eq!(y, &result[t * x.len()..(t + 1) * x.len()]);
+        }
     }
 
     #[test]

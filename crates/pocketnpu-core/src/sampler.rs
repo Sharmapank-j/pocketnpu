@@ -67,6 +67,41 @@ impl SimpleRng {
     }
 }
 
+fn greedy_finite(logits: &mut [f32]) -> usize {
+    let (groups, tail) = logits.as_chunks_mut::<8>();
+    let mut values = [f32::NEG_INFINITY; 8];
+    let mut indexes = [0usize; 8];
+    for (block, group) in groups.iter_mut().enumerate() {
+        for lane in 0..8 {
+            if !group[lane].is_finite() {
+                group[lane] = f32::NEG_INFINITY;
+            }
+            if group[lane] > values[lane] {
+                values[lane] = group[lane];
+                indexes[lane] = block * 8 + lane;
+            }
+        }
+    }
+    let mut best_id = 0;
+    let mut best = f32::NEG_INFINITY;
+    for (id, v) in indexes.into_iter().zip(values) {
+        if v > best || (v == best && id < best_id) {
+            best = v;
+            best_id = id;
+        }
+    }
+    for (i, v) in tail.iter_mut().enumerate() {
+        if !v.is_finite() {
+            *v = f32::NEG_INFINITY;
+        }
+        if *v > best {
+            best = *v;
+            best_id = groups.len() * 8 + i;
+        }
+    }
+    best_id
+}
+
 /// Select the next token ID from mutable `logits` given recent tokens and sampling settings.
 pub fn sample_next_token(
     logits: &mut [f32],
@@ -78,6 +113,13 @@ pub fn sample_next_token(
         return 0;
     }
 
+    // No probability buffer is needed for greedy sampling. Keep a small
+    // bank of independent maxima to break the serial comparison chain.
+    if (params.temperature <= 0.0 || params.top_k == 1)
+        && (params.repeat_penalty <= 1.0 || params.repeat_last_n == 0 || recent_tokens.is_empty())
+    {
+        return greedy_finite(logits);
+    }
     // Sanitize NaNs/Infs first so ordering and softmax remain finite.
     for v in logits.iter_mut() {
         if !v.is_finite() {
@@ -179,6 +221,33 @@ pub fn sample_next_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn greedy_matches_first_finite_maximum_for_tails_ties_and_invalid_scores() {
+        for n in 1..=33 {
+            let mut data: Vec<_> = (0..n)
+                .map(|i| match i % 11 {
+                    0 => f32::NAN,
+                    1 => f32::INFINITY,
+                    2 => f32::NEG_INFINITY,
+                    7 | 8 => 4.0,
+                    _ => -1.0,
+                })
+                .collect();
+            let mut reference = data.clone();
+            let mut best = 0;
+            for i in 0..n {
+                if !reference[i].is_finite() {
+                    reference[i] = f32::NEG_INFINITY;
+                }
+                if reference[i] > reference[best] {
+                    best = i;
+                }
+            }
+            assert_eq!(greedy_finite(&mut data), best);
+            assert_eq!(data, reference);
+        }
+    }
 
     #[test]
     fn greedy_and_top_k_nucleus_sampling_work_deterministically() {

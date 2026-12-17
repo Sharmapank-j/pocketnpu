@@ -384,14 +384,30 @@ impl<'a> InferenceRuntime<'a> {
             .filter(|s| s.weight_permille > 0)
             .map(|s| s.weight_permille)
             .collect();
-        // Re-enabled 4-row/2-row K-quant kernels now that Q5_K/Q6_K dotprod avoid stack spills
-        // and batch horizontal reductions; Q5 prefill tiles remain active on DotProd big cores.
-        let use_q5_prefill_tiles =
+        // Single-row decode avoids register spills on the Snapdragon 695. Prompt
+        // batches still share weight loads across four activation rows.
+        let use_k_prefill_tiles =
             hw.cpu.isa.dotprod && plan.decode_cores.len() >= 2 && !hw.cpu.clusters.is_empty();
-        let prefill_pool = (!prefill_cores.is_empty())
-            .then(|| ClusterPool::for_inference(&prefill_cores, false, use_q5_prefill_tiles));
-        let decode_pool = (!plan.decode_cores.is_empty())
-            .then(|| ClusterPool::for_inference(&plan.decode_cores, false, use_q5_prefill_tiles));
+        // Use dynamic work sharing on the Snapdragon 695 for longer
+        // batches. Small batches and single tokens stay on the big cores.
+        let wide_k = hw.system.soc_model.as_deref() == Some("SM6375")
+            && hw.cpu.isa.dotprod
+            && plan.decode_cores.len() == 2
+            && prefill_cores.len() > 2;
+        let heterogeneous_big_cluster = cfg!(all(
+            target_arch = "aarch64",
+            any(target_os = "linux", target_os = "android")
+        )) && hw.cpu.clusters.len() > 1
+            && plan.decode_cores.len() >= 2;
+        let prefill_pool = ((wide_k || !heterogeneous_big_cluster) && !prefill_cores.is_empty())
+            .then(|| ClusterPool::for_inference(&prefill_cores, wide_k, use_k_prefill_tiles));
+        let decode_pool = (!plan.decode_cores.is_empty()).then(|| {
+            ClusterPool::for_inference(
+                &plan.decode_cores,
+                hw.system.soc_model.as_deref() == Some("SM6375") && hw.cpu.isa.dotprod,
+                use_k_prefill_tiles,
+            )
+        });
         Ok(Self {
             model,
             tokenizer,
@@ -672,22 +688,14 @@ impl<'a> InferenceRuntime<'a> {
         let decode_pool = &self.decode_pool;
         let mut thermal_ctrl =
             ThermalThrottleController::new(&hw.thermal, Duration::from_millis(500));
+        let mut reader = crate::scheduler::ThermalReader::start(&thermal_ctrl);
         let mut cooldown_decode_pool: Option<ClusterPool> = None;
 
-        // On heterogeneous big.LITTLE ARM64 SoCs (e.g. SM6375), waking slow A55 cores stalls prefill
-        // barriers (~15 GOPS vs ~51 GOPS on big_cluster alone), so keep CPU prefill on the big cluster.
-        let heterogeneous_big_cluster = cfg!(all(
-            target_arch = "aarch64",
-            any(target_os = "linux", target_os = "android")
-        )) && hw.cpu.clusters.len() > 1
-            && plan.decode_cores.len() >= 2;
-        let cutoff = if heterogeneous_big_cluster {
-            usize::MAX
-        } else {
-            1
-        };
-        let wide_prefill =
-            suffix_len > cutoff && !thermal_ctrl.last_decision().use_evicted_decode_pool;
+        let wide_prefill = suffix_len > 1
+            && prefill_pool
+                .as_ref()
+                .is_some_and(|p| !p.narrow_k_quant_decode || suffix_len >= 32)
+            && !thermal_ctrl.last_decision().use_evicted_decode_pool;
         let (pp_pool, pp_weights, primary_core) = if wide_prefill || decode_pool.is_none() {
             (
                 prefill_pool.as_ref(),
@@ -801,7 +809,7 @@ impl<'a> InferenceRuntime<'a> {
                 break;
             }
 
-            let thermal_decision = thermal_ctrl.poll_if_due().clone();
+            let thermal_decision = reader.poll(&mut thermal_ctrl);
             if thermal_decision.pause_ms > 0 {
                 std::thread::sleep(Duration::from_millis(thermal_decision.pause_ms));
             }

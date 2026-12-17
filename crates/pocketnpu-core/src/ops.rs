@@ -93,20 +93,23 @@ unsafe fn rmsnorm_neon(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     use std::arch::aarch64::*;
 
     let n = x.len();
-    let mut acc = vdupq_n_f32(0.0);
+    // Round products once in f32, then accumulate in f64 so wide rows
+    // do not lose small terms before activation quantization.
+    let mut lo = vdupq_n_f64(0.0);
+    let mut hi = lo;
     let mut i = 0usize;
     while i + 4 <= n {
         let vx = vld1q_f32(x.as_ptr().add(i));
-        acc = vfmaq_f32(acc, vx, vx);
+        let sq = vmulq_f32(vx, vx);
+        lo = vaddq_f64(lo, vcvt_f64_f32(vget_low_f32(sq)));
+        hi = vaddq_f64(hi, vcvt_high_f64_f32(sq));
         i += 4;
     }
-    let mut ss = vaddvq_f32(acc);
-    while i < n {
-        let v = *x.get_unchecked(i);
-        ss += v * v;
-        i += 1;
+    let mut ss = vaddvq_f64(vaddq_f64(lo, hi));
+    for &v in &x[i..] {
+        ss += (v * v) as f64;
     }
-    let inv_rms = 1.0f32 / (ss / (n as f32) + eps).sqrt();
+    let inv_rms = 1.0f32 / ((ss / n as f64) as f32 + eps).sqrt();
     let vinv = vdupq_n_f32(inv_rms);
 
     i = 0;
@@ -551,13 +554,11 @@ pub fn rope_apply_inplace(
         (&mut cos_heap[..], &mut sin_heap[..])
     };
 
-    let pos_f = pos as f32;
-    let dim_f = active_dim as f32;
+    let theta_scale = freq_base.powf(-2.0 / active_dim as f32);
+    let mut theta = pos as f32;
     for p in 0..half {
-        let inv_freq = freq_base.powf(-((2 * p) as f32) / dim_f);
-        let theta = pos_f * inv_freq;
-        cos_buf[p] = theta.cos();
-        sin_buf[p] = theta.sin();
+        (sin_buf[p], cos_buf[p]) = theta.sin_cos();
+        theta *= theta_scale;
     }
 
     for h in 0..n_heads {
@@ -585,7 +586,7 @@ pub fn rope_apply_inplace(
                                 let vx1 = vld1q_f32(head.as_ptr().add(half + p));
                                 let vc = vld1q_f32(cos_buf.as_ptr().add(p));
                                 let vs = vld1q_f32(sin_buf.as_ptr().add(p));
-                                let y0 = vfmsq_f32(vmulq_f32(vx0, vc), vx1, vs);
+                                let y0 = vfmaq_f32(vnegq_f32(vmulq_f32(vx1, vs)), vx0, vc);
                                 let y1 = vfmaq_f32(vmulq_f32(vx1, vc), vx0, vs);
                                 vst1q_f32(head.as_mut_ptr().add(p), y0);
                                 vst1q_f32(head.as_mut_ptr().add(half + p), y1);
@@ -603,6 +604,12 @@ pub fn rope_apply_inplace(
                         }
                         continue;
                     }
+                }
+                #[cfg(target_arch = "x86_64")]
+                if crate::kernels_x86::has_avx2_fma() && half.is_multiple_of(8) {
+                    // Split halves contain the same number of complete vectors.
+                    unsafe { rotate_pairs(&mut head[..2 * half], cos_buf, sin_buf) };
+                    continue;
                 }
                 for p in 0..half {
                     let x0 = head[p];
@@ -650,6 +657,23 @@ pub fn rope_apply_batch(
         )?;
     }
     Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn rotate_pairs(head: &mut [f32], cos: &[f32], sin: &[f32]) {
+    use std::arch::x86_64::*;
+    let (lo, hi) = head.split_at_mut(head.len() / 2);
+    for i in (0..lo.len()).step_by(8) {
+        let a = lo.as_mut_ptr().add(i);
+        let b = hi.as_mut_ptr().add(i);
+        let x = _mm256_loadu_ps(a);
+        let y = _mm256_loadu_ps(b);
+        let c = _mm256_loadu_ps(cos.as_ptr().add(i));
+        let s = _mm256_loadu_ps(sin.as_ptr().add(i));
+        _mm256_storeu_ps(a, _mm256_fmsub_ps(x, c, _mm256_mul_ps(y, s)));
+        _mm256_storeu_ps(b, _mm256_fmadd_ps(x, s, _mm256_mul_ps(y, c)));
+    }
 }
 
 /// Apply YaRN/linear-scaled or standard RoPE across a contiguous batch `[seq_len, n_heads * head_dim]`.
@@ -870,6 +894,11 @@ fn silu_mul_ptr(gate: *const f32, up: *const f32, out: *mut f32, n: usize) {
             return;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels_x86::has_avx2_fma() {
+        unsafe { silu_avx(gate, up, out, n) };
+        return;
+    }
     for i in 0..n {
         let gv = unsafe { *gate.add(i) };
         let uv = unsafe { *up.add(i) };
@@ -879,6 +908,46 @@ fn silu_mul_ptr(gate: *const f32, up: *const f32, out: *mut f32, n: usize) {
             0.0f32
         };
         unsafe { *out.add(i) = gv * sig * uv };
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn silu_avx(gate: *const f32, up: *const f32, out: *mut f32, n: usize) {
+    use std::arch::x86_64::*;
+    let f = |x| _mm256_set1_ps(x);
+    let mut i = 0;
+    while i + 8 <= n {
+        let g = _mm256_loadu_ps(gate.add(i));
+        let x = _mm256_min_ps(f(80.0), _mm256_max_ps(f(-80.0), _mm256_sub_ps(f(0.0), g)));
+        // Round x / ln(2) to the nearest integer in the fused operation.
+        let bias = f(12_582_912.0);
+        let k = _mm256_sub_ps(_mm256_fmadd_ps(x, f(std::f32::consts::LOG2_E), bias), bias);
+        let r = _mm256_fnmadd_ps(
+            k,
+            f(1.428_606_8e-6),
+            _mm256_fnmadd_ps(k, f(0.693_145_75), x),
+        );
+        let u = _mm256_mul_ps(r, r);
+        let a = _mm256_fmadd_ps(f(0.16668396), r, f(0.49999127));
+        let b = _mm256_fmadd_ps(f(0.008_247_39), r, f(0.041899767));
+        let p = _mm256_fmadd_ps(_mm256_fmadd_ps(b, u, a), u, _mm256_mul_ps(f(0.9999994), r));
+        let power = _mm256_castsi256_ps(_mm256_slli_epi32::<23>(_mm256_add_epi32(
+            _mm256_cvtps_epi32(k),
+            _mm256_set1_epi32(127),
+        )));
+        let act = _mm256_div_ps(g, _mm256_add_ps(f(1.0), _mm256_fmadd_ps(power, p, power)));
+        let masked = _mm256_and_ps(act, _mm256_cmp_ps::<_CMP_GE_OQ>(g, f(-80.0)));
+        _mm256_storeu_ps(
+            out.add(i),
+            _mm256_mul_ps(masked, _mm256_loadu_ps(up.add(i))),
+        );
+        i += 8;
+    }
+    while i < n {
+        let g = *gate.add(i);
+        *out.add(i) = silu_f32(g) * *up.add(i);
+        i += 1;
     }
 }
 
@@ -892,10 +961,13 @@ unsafe fn silu_mul_neon(gate: *const f32, up: *const f32, out: *mut f32, n: usiz
     let vlog2e = vdupq_n_f32(core::f32::consts::LOG2_E);
     let vln2_hi = vdupq_n_f32(0.693_145_75);
     let vln2_lo = vdupq_n_f32(1.428_606_8e-6);
-    let vc2 = vdupq_n_f32(0.5);
-    let vc3 = vdupq_n_f32(0.166_666_67);
-    let vc4 = vdupq_n_f32(0.041_666_668);
-    let vc5 = vdupq_n_f32(0.008_333_334);
+    // Reduced exponential on [-ln(2)/2, ln(2)/2], evaluated in two
+    // independent chains. Divide once to avoid rounding a reciprocal.
+    let vc1 = vdupq_n_f32(0.9999994);
+    let vc2 = vdupq_n_f32(0.49999127);
+    let vc3 = vdupq_n_f32(0.16668396);
+    let vc4 = vdupq_n_f32(0.041899767);
+    let vc5 = vdupq_n_f32(0.008_247_39);
     let vbias = vdupq_n_s32(127);
 
     let mut i = 0usize;
@@ -903,20 +975,22 @@ unsafe fn silu_mul_neon(gate: *const f32, up: *const f32, out: *mut f32, n: usiz
         let vg = vld1q_f32(gate.add(i));
         let vu = vld1q_f32(up.add(i));
         let x = vminq_f32(vmaxq_f32(vnegq_f32(vg), vmin_x), vmax_x);
-        let kf = vrndaq_f32(vmulq_f32(x, vlog2e));
+        let big = vdupq_n_f32(12_582_912.0);
+        let kf = vsubq_f32(vfmaq_f32(big, x, vlog2e), big);
         let ki = vcvtq_s32_f32(kf);
         let r = vfmsq_f32(vfmsq_f32(x, kf, vln2_hi), kf, vln2_lo);
-        let mut poly = vfmaq_f32(vc4, vc5, r);
-        poly = vfmaq_f32(vc3, poly, r);
-        poly = vfmaq_f32(vc2, poly, r);
-        poly = vfmaq_f32(vone, poly, r);
-        poly = vfmaq_f32(vone, poly, r);
+        let u = vmulq_f32(r, r);
+        let poly = vfmaq_f32(
+            vmulq_f32(vc1, r),
+            vfmaq_f32(vfmaq_f32(vc2, vc3, r), vfmaq_f32(vc4, vc5, r), u),
+            u,
+        );
         let pow2k = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(ki, vbias)));
-        let exp_neg_g = vmulq_f32(poly, pow2k);
-        let sig = vdivq_f32(vone, vaddq_f32(vone, exp_neg_g));
+        let exp_neg_g = vfmaq_f32(pow2k, poly, pow2k);
+        let activated = vdivq_f32(vg, vaddq_f32(vone, exp_neg_g));
         let active = vcgeq_f32(vg, vmin_x);
         let res = vreinterpretq_f32_u32(vandq_u32(
-            vreinterpretq_u32_f32(vmulq_f32(vmulq_f32(vg, sig), vu)),
+            vreinterpretq_u32_f32(vmulq_f32(activated, vu)),
             active,
         ));
         vst1q_f32(out.add(i), res);

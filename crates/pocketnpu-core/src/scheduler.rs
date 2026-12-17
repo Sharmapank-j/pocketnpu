@@ -125,6 +125,86 @@ impl ThermalPacingDecision {
     }
 }
 
+type ThermalSlot = std::sync::Mutex<Option<(Instant, ThermalProfile)>>;
+
+/// Per-request reader for Android devices where scanning thermal zones can take
+/// hundreds of milliseconds. Dropping the sender wakes the idle worker immediately.
+pub(crate) struct ThermalReader {
+    samples: Option<std::sync::Arc<ThermalSlot>>,
+    _stop: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl ThermalReader {
+    pub(crate) fn start(ctrl: &ThermalThrottleController) -> Self {
+        if cfg!(target_os = "android") {
+            if let Some(reader) = Self::spawn(ctrl.poll_interval, probe_thermal) {
+                return reader;
+            }
+        }
+        Self {
+            samples: None,
+            _stop: None,
+        }
+    }
+
+    fn spawn(
+        interval: Duration,
+        probe: impl Fn() -> ThermalProfile + Send + 'static,
+    ) -> Option<Self> {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        let (stop, shutdown) = channel();
+        let samples = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let pending = samples.clone();
+        std::thread::Builder::new()
+            .name("pnpu-thermal".into())
+            .spawn(move || {
+                let mut wait = Duration::ZERO;
+                while let Err(RecvTimeoutError::Timeout) = shutdown.recv_timeout(wait) {
+                    let start = Instant::now();
+                    let profile = probe();
+                    Self::record(&pending, profile);
+                    wait = interval.saturating_sub(start.elapsed());
+                }
+            })
+            .ok()?;
+        Some(Self {
+            samples: Some(samples),
+            _stop: Some(stop),
+        })
+    }
+
+    fn record(samples: &ThermalSlot, profile: ThermalProfile) {
+        // Never block sampling on long prefill. Retain the hottest unread decision.
+        let mut slot = samples.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((time, previous)) = slot.as_mut() {
+            *time = Instant::now();
+            if ThermalRegime::from_profile(previous) > ThermalRegime::from_profile(&profile) {
+                return;
+            }
+        }
+        *slot = Some((Instant::now(), profile));
+    }
+
+    pub(crate) fn poll(&mut self, ctrl: &mut ThermalThrottleController) -> ThermalPacingDecision {
+        let Some(samples) = &self.samples else {
+            return ctrl.poll_if_due().clone();
+        };
+        let stale = ctrl.poll_interval.saturating_mul(2);
+        let sample = samples.lock().unwrap_or_else(|err| err.into_inner()).take();
+        if let Some((at, profile)) = sample {
+            ctrl.last_poll = at;
+            ctrl.evaluate_profile(&profile);
+        }
+        if ctrl.last_poll.elapsed() >= stale {
+            // A stalled or failed worker must never silently disable thermal pacing.
+            self.samples = None;
+            self._stop = None;
+            return ctrl.poll_if_due().clone();
+        }
+        ctrl.last_decision().clone()
+    }
+}
+
 /// Dynamic runtime thermal monitor that rate-limits sensor probes and escalates decode pacing.
 #[derive(Debug, Clone)]
 pub struct ThermalThrottleController {
@@ -292,6 +372,12 @@ impl ClusterExecutionPlan {
             }
         }
 
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if bench.is_none() && !thermally_throttled && hw.cpu.clusters.len() == 1 {
+            if let Some(cores) = crate::pool::performance_cores(&decode_cores) {
+                decode_cores = cores;
+            }
+        }
         let max_decode_threads = decode_cores.len().max(1);
 
         let measured_ratio = bench.and_then(|b| b.calibration.recommended_big_little_ratio);
@@ -320,6 +406,14 @@ impl ClusterExecutionPlan {
             }
         }
 
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        if bench.is_none()
+            && !thermally_throttled
+            && hw.cpu.clusters.len() == 1
+            && decode_cores.len() >= 2
+        {
+            prefill_raw.retain(|(id, _, _)| decode_cores.contains(id));
+        }
         let prefill_shares = normalize_prefill_shares(prefill_raw);
 
         let weight_layout = if hw.cpu.isa.dotprod {
@@ -1022,6 +1116,42 @@ mod tests {
                 .map(|s| s.weight_permille)
                 .sum::<u32>(),
             1000
+        );
+    }
+
+    #[test]
+    fn thermal_reader_applies_hottest_pending_sample_and_stops() {
+        let mut profile = sample_sm6375_hw().thermal;
+        let mut ctrl = ThermalThrottleController::new(&profile, Duration::from_secs(5));
+        let samples = std::sync::Arc::new(ThermalSlot::new(None));
+        let mut reader = ThermalReader {
+            samples: Some(samples.clone()),
+            _stop: None,
+        };
+        profile.ndk_thermal_status = Some(AndroidThermalStatus::Critical);
+        ThermalReader::record(&samples, profile.clone());
+        profile.ndk_thermal_status = Some(AndroidThermalStatus::None);
+        for _ in 0..5 {
+            ThermalReader::record(&samples, profile.clone());
+        }
+        let hot = reader.poll(&mut ctrl);
+        assert_eq!(hot.regime, ThermalRegime::Critical);
+        assert!(hot.use_evicted_decode_pool && hot.pause_ms > 0);
+        assert_eq!(ctrl.throttle_events(), 1);
+        ThermalReader::record(&samples, profile.clone());
+        assert_eq!(reader.poll(&mut ctrl).regime, ThermalRegime::Normal);
+
+        let (alive, closed) = std::sync::mpsc::channel();
+        let reader = ThermalReader::spawn(Duration::from_secs(60), move || {
+            alive.send(()).unwrap();
+            profile.clone()
+        })
+        .unwrap();
+        closed.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(reader);
+        assert_eq!(
+            closed.recv_timeout(Duration::from_secs(3)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         );
     }
 

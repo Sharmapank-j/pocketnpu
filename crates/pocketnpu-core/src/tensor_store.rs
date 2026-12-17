@@ -319,7 +319,8 @@ impl ExpertCachePool {
         let mut handles = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
             let weak = Arc::downgrade(&pool);
-            handles.push(thread::spawn(move || worker_loop(weak)));
+            let queue = pool.prefetch_q.clone();
+            handles.push(thread::spawn(move || worker_loop(weak, queue)));
         }
         *pool.workers.lock().unwrap() = handles;
         pool
@@ -696,19 +697,23 @@ impl Drop for ExpertCachePool {
         }
         if let Ok(mut w) = self.workers.lock() {
             for handle in w.drain(..) {
-                let _ = handle.join();
+                // The last owner can be a worker finishing an in-flight load.
+                if handle.thread().id() != thread::current().id() {
+                    let _ = handle.join();
+                }
             }
         }
     }
 }
 
-fn worker_loop(weak: std::sync::Weak<ExpertCachePool>) {
+fn worker_loop(
+    weak: std::sync::Weak<ExpertCachePool>,
+    queue: Arc<(Mutex<PrefetchQueue>, Condvar)>,
+) {
+    // Wait with only the queue alive, so the last client can release the cache slab.
     loop {
-        let Some(pool) = weak.upgrade() else {
-            return;
-        };
         let next = {
-            let (lock, cv) = &*pool.prefetch_q;
+            let (lock, cv) = &*queue;
             let mut q = lock.lock().unwrap();
             while q.items.is_empty() && !q.shutdown {
                 q = cv.wait(q).unwrap();
@@ -723,6 +728,9 @@ fn worker_loop(weak: std::sync::Weak<ExpertCachePool>) {
             item
         };
         if let Some((layer, expert)) = next {
+            let Some(pool) = weak.upgrade() else {
+                return;
+            };
             let _ = pool.load_into_cache(layer, expert, true, None);
         }
     }
@@ -989,7 +997,14 @@ mod tests {
 
         // Async prefetch expert 5 and wait briefly for background IO thread to populate cache.
         pool.submit_prefetch(0, &[5]);
-        std::thread::sleep(std::time::Duration::from_millis(40));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !pool.inner.lock().unwrap().key_to_slot.contains_key(&(0, 5)) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "prefetch did not complete"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         drop(pool.acquire_expert(0, 5).unwrap());
         let m2 = pool.metrics();
         assert!(m2.prefetch_issued >= 1);
@@ -1002,6 +1017,16 @@ mod tests {
         let m3 = pool.metrics();
         assert_eq!(m3.cache_slots_total, 1);
 
+        let weak = Arc::downgrade(&pool);
+        drop(pool);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while weak.strong_count() > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "idle worker retained the cache"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         let _ = std::fs::remove_file(exp_path);
     }
 }
