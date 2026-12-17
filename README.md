@@ -48,6 +48,10 @@ This is an experimental inference engine. The full 35B checkpoint still needs en
 
 Dense chat uses classifier labels for photos. The experimental hybrid pipeline supports compatible vision projectors. Hardware detection alone does not enable accelerated model execution.
 
+## Current engine measurements
+
+The [17 December Windows and POCO comparison](docs/MEDIMIND-MATRIX-20261217.md) covers the latest development kernels, the 128-token repeated test and a longer Windows output difference. The [earlier Q5_K report](docs/MEDIMIND-Q5-20261217.md) records the previous numerical fixes. These measurements apply to development builds.
+
 ## Alpha.7 Android measurements
 
 On 13 December 2026 the POCO X4 Pro ran the same Medimind v2 Q5_K_M GGUF with both engines. Each row shows the median of two runs per engine, alternating execution order after warm-up. Both used greedy sampling, raw prompts, F16 KV and a 256-token context. PocketNPU used its scheduler. llama.cpp used two performance cores and automatic Flash Attention.

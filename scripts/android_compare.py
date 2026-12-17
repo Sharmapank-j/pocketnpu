@@ -18,6 +18,11 @@ LONG = ("Read the following fictional hospital operations note. At 08:00 each mo
 CASES = [("short_32", SHORT, 32), ("short_128", SHORT, 128), ("inventory_16", LONG, 16)]
 
 
+def workloads(sustained=False):
+    """Keep the original cases by default. The extra decode fits context 256."""
+    return CASES + [("sustained_224", SHORT, 224)] if sustained else CASES
+
+
 def options():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True, help="ADB device serial")
@@ -27,7 +32,8 @@ def options():
     parser.add_argument("--threads", type=int, required=True, help="CPU threads used by llama.cpp")
     parser.add_argument("--cpu-mask", required=True, help="Hex CPU affinity mask used by llama.cpp")
     parser.add_argument("--batch-mask", help="Separate llama.cpp prefill mask, one thread per selected core")
-    parser.add_argument("--case", choices=[c[0] for c in CASES], help="Only run this workload")
+    parser.add_argument("--case", choices=[c[0] for c in workloads(True)], help="Only run this workload")
+    parser.add_argument("--sustained", action="store_true", help="Also request a 224-token generation")
     parser.add_argument("--pairs", type=int, default=2, help="Number of alternating pairs per case")
     parser.add_argument("--output", type=Path, required=True, help="New JSON file for raw and aggregate results")
     opt = parser.parse_args()
@@ -159,7 +165,7 @@ def main():
         checkpoint()
         for engine in engines:
             trial(opt, engine, SHORT, 8)
-        for i, (name, prompt, tokens) in enumerate(CASES):
+        for i, (name, prompt, tokens) in enumerate(workloads(opt.sustained or opt.case == "sustained_224")):
             if opt.case and opt.case != name:
                 continue
             case_runs = []

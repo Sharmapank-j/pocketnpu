@@ -324,6 +324,20 @@ pub fn quantize_row_q8_k_into(src: &[f32], dst: &mut [Q8_KActivationBlock]) {
             return;
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") && dst.len() >= n_blocks {
+        let (blocks, tail) = src.as_chunks::<256>();
+        unsafe {
+            crate::kernels_x86::quantize_blocks(blocks, dst);
+        }
+        quantize_k_scalar(tail, &mut dst[blocks.len()..]);
+        return;
+    }
+    quantize_k_scalar(src, dst);
+}
+
+fn quantize_k_scalar(src: &[f32], dst: &mut [Q8_KActivationBlock]) {
+    let n_blocks = src.len().div_ceil(256);
     for (b, blk) in dst.iter_mut().enumerate().take(n_blocks) {
         let start = b * 256;
         let end = (start + 256).min(src.len());
@@ -430,69 +444,67 @@ unsafe fn quantize_row_q8_k_into_neon(
     dst: &mut [Q8_KActivationBlock],
     n_blocks: usize,
 ) {
-    use core::arch::aarch64::*;
-    let vmin = vdupq_n_f32(-127.0);
-    let vmax = vdupq_n_f32(127.0);
-    for (b, blk) in dst.iter_mut().enumerate().take(n_blocks) {
-        let start = b * 256;
-        if start + 256 > src.len() {
-            let end = src.len();
-            let mut amax = 0.0f32;
-            for &v in &src[start..end] {
-                amax = amax.max(v.abs());
-            }
+    let (full, tail) = src.as_chunks::<256>();
+    for (input, blk) in full.iter().zip(dst.iter_mut().take(n_blocks)) {
+        blk.d = quantize_neon_block(input, &mut blk.qs, |i, v| blk.bsums[i] = i32::from(v));
+    }
+    if let Some(rest) = dst.get_mut(full.len()..) {
+        quantize_k_scalar(tail, rest);
+    }
+}
 
-            let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-            blk.d = if id > 0.0 { id.recip() } else { 0.0 };
-            blk.qs = [0i8; 256];
-            blk.bsums = [0i32; 16];
-            for (j, &v) in src[start..end].iter().enumerate() {
-                let q = (v * id).round_ties_even().clamp(-127.0, 127.0) as i8;
-                blk.qs[j] = q;
-                blk.bsums[j / 16] += q as i32;
+/// Quantize directly into either the general input or the smaller Q5 layout.
+/// The callback consumes exact signed sums of each 16-byte vector.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[inline]
+unsafe fn quantize_neon_block(
+    input: &[f32; 256],
+    qs: &mut [i8; 256],
+    mut sum: impl FnMut(usize, i16),
+) -> f32 {
+    use core::arch::aarch64::*;
+    let sp = input.as_ptr();
+    let mut m0 = vdupq_n_f32(0.0);
+    let mut m1 = vdupq_n_f32(0.0);
+    let mut m2 = vdupq_n_f32(0.0);
+    let mut m3 = vdupq_n_f32(0.0);
+    for k in (0..256).step_by(16) {
+        let p = sp.add(k);
+        m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(p)));
+        m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(p.add(4))));
+        m2 = vmaxq_f32(m2, vabsq_f32(vld1q_f32(p.add(8))));
+        m3 = vmaxq_f32(m3, vabsq_f32(vld1q_f32(p.add(12))));
+    }
+    let amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
+    let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+    if !id.is_finite() {
+        // A subnormal peak can overflow the reciprocal.
+        for (g, chunk) in qs.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+            for (j, q) in chunk.iter_mut().enumerate() {
+                *q = (input[16 * g + j] * id)
+                    .round_ties_even()
+                    .clamp(-127.0, 127.0) as i8;
             }
-            continue;
+            sum(g, chunk.iter().map(|&q| i16::from(q)).sum());
         }
-        let sp = src.as_ptr().add(start);
-        let mut m0 = vdupq_n_f32(0.0);
-        let mut m1 = vdupq_n_f32(0.0);
-        let mut m2 = vdupq_n_f32(0.0);
-        let mut m3 = vdupq_n_f32(0.0);
-        for k in (0..256).step_by(16) {
-            let p = sp.add(k);
-            m0 = vmaxq_f32(m0, vabsq_f32(vld1q_f32(p)));
-            m1 = vmaxq_f32(m1, vabsq_f32(vld1q_f32(p.add(4))));
-            m2 = vmaxq_f32(m2, vabsq_f32(vld1q_f32(p.add(8))));
-            m3 = vmaxq_f32(m3, vabsq_f32(vld1q_f32(p.add(12))));
-        }
-        let amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m0, m1), vmaxq_f32(m2, m3)));
-        let id = if amax > 0.0 { 127.0 / amax } else { 0.0 };
-        blk.d = if id > 0.0 { id.recip() } else { 0.0 };
-        let vid = vdupq_n_f32(id);
-        for (g, bsum) in blk.bsums.iter_mut().enumerate() {
-            let gp = sp.add(g * 16);
-            let s0 = vcvtnq_s32_f32(vminq_f32(
-                vmaxq_f32(vmulq_f32(vld1q_f32(gp), vid), vmin),
-                vmax,
-            ));
-            let s1 = vcvtnq_s32_f32(vminq_f32(
-                vmaxq_f32(vmulq_f32(vld1q_f32(gp.add(4)), vid), vmin),
-                vmax,
-            ));
-            let s2 = vcvtnq_s32_f32(vminq_f32(
-                vmaxq_f32(vmulq_f32(vld1q_f32(gp.add(8)), vid), vmin),
-                vmax,
-            ));
-            let s3 = vcvtnq_s32_f32(vminq_f32(
-                vmaxq_f32(vmulq_f32(vld1q_f32(gp.add(12)), vid), vmin),
-                vmax,
-            ));
-            let lo16 = vcombine_s16(vmovn_s32(s0), vmovn_s32(s1));
-            let hi16 = vcombine_s16(vmovn_s32(s2), vmovn_s32(s3));
-            let q16 = vcombine_s8(vmovn_s16(lo16), vmovn_s16(hi16));
-            vst1q_s8(blk.qs.as_mut_ptr().add(g * 16), q16);
-            *bsum = vaddvq_s32(vpaddlq_s16(vpaddlq_s8(q16)));
-        }
+        return 0.0;
+    }
+    // The finite multiplier normalizes the largest magnitude to 127.
+    let factor = vdupq_n_f32(id);
+    for (g, chunk) in qs.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let ptr = sp.add(g * 16);
+        let load = |i| vcvtnq_s32_f32(vmulq_f32(vld1q_f32(ptr.add(i)), factor));
+        let lo = vcombine_s16(vmovn_s32(load(0)), vmovn_s32(load(4)));
+        let hi = vcombine_s16(vmovn_s32(load(8)), vmovn_s32(load(12)));
+        let q = vcombine_s8(vmovn_s16(lo), vmovn_s16(hi));
+        vst1q_s8(chunk.as_mut_ptr(), q);
+        sum(g, vaddlvq_s8(q));
+    }
+    if id > 0.0 {
+        id.recip()
+    } else {
+        0.0
     }
 }
 
@@ -4236,6 +4248,8 @@ pub struct ActivationScratch {
     q8_k_quads: Vec<Q8KQuad>,
     #[cfg(target_arch = "aarch64")]
     q5_decode: Vec<Q5DecodeBlock>,
+    #[cfg(target_arch = "x86_64")]
+    matrix: Vec<crate::kernels_x86::MatrixBlock>,
 }
 
 impl ActivationScratch {
@@ -4250,6 +4264,8 @@ impl ActivationScratch {
             q8_k_quads: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             q5_decode: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            matrix: Vec::new(),
         }
     }
 }
@@ -4490,8 +4506,22 @@ pub fn quantized_gemm_batch_shared(
         }
     }
 
+    let narrow_k_quant_decode = pool.is_some_and(|p| p.narrow_k_quant_decode);
+    // The two FFN input projections share one activation. A pure Q5 run
+    // never reads the general Q8 buffer, so skip that write and repack.
+    #[cfg(target_arch = "aarch64")]
+    let direct_q5 = m_rows == 1
+        && cols > 0
+        && cols.is_multiple_of(256)
+        && narrow_k_quant_decode
+        && std::arch::is_aarch64_feature_detected!("dotprod")
+        && projections
+            .iter()
+            .all(|p| p.quant == QuantType::Q5_K && p.packed_payload.is_none());
+    #[cfg(not(target_arch = "aarch64"))]
+    let direct_q5 = false;
     let stride_q8_k = cols.div_ceil(256);
-    if needs_q8_k {
+    if needs_q8_k && !direct_q5 {
         let needed = m_rows * stride_q8_k;
         if scratch.q8_k.len() < needed {
             scratch.q8_k.resize(needed, Q8_KActivationBlock::default());
@@ -4524,7 +4554,6 @@ pub fn quantized_gemm_batch_shared(
     let q8_0_slice = &scratch.q8_0;
     let q8_k_slice = &scratch.q8_k;
 
-    let narrow_k_quant_decode = pool.is_some_and(|p| p.narrow_k_quant_decode);
     // The Q5_K offset uses eight sums of 32 signed activations. Compute
     // them once per token, instead of reducing them in every weight row.
     #[cfg(target_arch = "aarch64")]
@@ -4534,10 +4563,37 @@ pub fn quantized_gemm_batch_shared(
             .iter()
             .any(|p| p.quant == QuantType::Q5_K && p.packed_payload.is_none())
     {
-        scratch.q5_decode.clear();
-        scratch
-            .q5_decode
-            .extend(q8_k_slice[..stride_q8_k].iter().map(Q5DecodeBlock::from));
+        if direct_q5 {
+            scratch
+                .q5_decode
+                .resize_with(stride_q8_k, || Q5DecodeBlock {
+                    qs: [0; 256],
+                    d: 0.0,
+                    sums: [0; 8],
+                });
+            for (x, block) in act_f32_m[..cols]
+                .as_chunks::<256>()
+                .0
+                .iter()
+                .zip(&mut scratch.q5_decode)
+            {
+                // DOTPROD implies NEON. Two adjacent vector sums fit in i16.
+                block.d = unsafe {
+                    quantize_neon_block(x, &mut block.qs, |i, v| {
+                        if i % 2 == 0 {
+                            block.sums[i / 2] = v;
+                        } else {
+                            block.sums[i / 2] += v;
+                        }
+                    })
+                };
+            }
+        } else {
+            scratch.q5_decode.clear();
+            scratch
+                .q5_decode
+                .extend(q8_k_slice[..stride_q8_k].iter().map(Q5DecodeBlock::from));
+        }
     }
     #[cfg(target_arch = "aarch64")]
     let q5_decode = scratch.q5_decode.as_slice();
@@ -4545,6 +4601,24 @@ pub fn quantized_gemm_batch_shared(
     let use_k_simd = pool.is_some_and(|p| p.is_inference())
         && crate::kernels_x86::has_avx2_fma()
         && std::arch::is_x86_feature_detected!("f16c");
+    #[cfg(target_arch = "x86_64")]
+    let matrix = {
+        if use_k_simd
+            && projections.iter().any(|p| {
+                p.rows != 0
+                    && p.packed_payload.is_none()
+                    && matches!(p.quant, QuantType::Q5_K | QuantType::Q6_K)
+            })
+        {
+            scratch.matrix.clear();
+            scratch.matrix.extend(
+                q8_k_slice[..m_rows * stride_q8_k]
+                    .iter()
+                    .map(crate::kernels_x86::MatrixBlock::from),
+            );
+        }
+        scratch.matrix.as_slice()
+    };
     let worker_fn = |row_range: std::ops::Range<usize>| {
         let mut dequant_scratch = if needs_f32 {
             vec![0.0f32; cols]
@@ -4696,7 +4770,7 @@ pub fn quantized_gemm_batch_shared(
                     if meta.quant == QuantType::Q5_K {
                         crate::kernels_x86::project_k::<true>(
                             weights,
-                            q8_k_slice,
+                            matrix,
                             cols,
                             m_rows,
                             out_ptr.add(r),
@@ -4705,7 +4779,7 @@ pub fn quantized_gemm_batch_shared(
                     } else {
                         crate::kernels_x86::project_k::<false>(
                             weights,
-                            q8_k_slice,
+                            matrix,
                             cols,
                             m_rows,
                             out_ptr.add(r),
@@ -4777,8 +4851,7 @@ pub fn quantized_gemm_batch_shared(
             #[cfg(target_arch = "aarch64")]
             if m_rows == 1
                 && narrow_k_quant_decode
-                && (meta.quant == QuantType::Q5_K
-                    || (meta.quant == QuantType::Q6_K && meta.rows >= 16_384))
+                && matches!(meta.quant, QuantType::Q5_K | QuantType::Q6_K)
                 && std::arch::is_aarch64_feature_detected!("dotprod")
             {
                 let count = meta.end_row.min(row_range.end) - global_r;
@@ -4789,16 +4862,16 @@ pub fn quantized_gemm_batch_shared(
                         count * meta.row_bytes,
                     );
                     let dst = std::slice::from_raw_parts_mut(out_ptr.add(r), count);
-                    let act = &q8_k_slice[..stride_q8_k];
                     if meta.quant == QuantType::Q5_K {
                         for (row, y) in src.chunks_exact(meta.row_bytes).zip(dst) {
                             *y = vec_dot_q5_k_q8_k_dotprod::<true>(row, q5_decode, cols);
                         }
                     } else {
+                        let act = &q8_k_slice[..stride_q8_k];
                         for (index, (row, y)) in
                             src.chunks_exact(meta.row_bytes).zip(dst).enumerate()
                         {
-                            if index + 1 < count {
+                            if index + 1 < count && stride_q8_k <= 8 {
                                 prefetch_l1(src.as_ptr().add((index + 1) * meta.row_bytes));
                             }
                             *y = vec_dot_q6_k_q8_k_dotprod(row, act, cols);
@@ -5227,6 +5300,24 @@ pub fn quantized_gemm_batch_shared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn k_quantization_matches_scalar_across_full_and_partial_blocks() {
+        let mut x: Vec<f32> = (0..1811)
+            .map(|i| ((i * 31 + i / 23) % 1009) as f32 * 0.0007 - 0.35)
+            .collect();
+        x[256..512].fill(0.0);
+        x[768..1024].fill(f32::from_bits(1));
+        let mut expected = vec![Q8_KActivationBlock::default(); x.len().div_ceil(256)];
+        let mut actual = expected.clone();
+        quantize_k_scalar(&x, &mut expected);
+        quantize_row_q8_k_into(&x, &mut actual);
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.qs, b.qs);
+            assert_eq!(a.bsums, b.bsums);
+            assert_eq!(a.d, b.d);
+        }
+    }
 
     #[test]
     fn q8_k_rounds_midpoints_to_even_in_full_and_tail_blocks() {

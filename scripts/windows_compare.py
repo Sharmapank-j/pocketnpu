@@ -8,7 +8,7 @@ import statistics
 import subprocess
 import time
 
-from android_compare import CASES, SHORT, compare_pair, parse_reference
+from android_compare import CASES, SHORT, compare_pair, parse_reference, workloads
 
 
 def trial(opt, engine, prompt, count):
@@ -51,6 +51,8 @@ def main():
     parser.add_argument("--cpu-mask", help="Optional hexadecimal mask for the reference workers")
     parser.add_argument("--reference-warmup", action="store_true",
                         help="Allow llama.cpp to warm up inside each process")
+    parser.add_argument("--case", choices=[c[0] for c in workloads(True)], help="Only run this workload")
+    parser.add_argument("--sustained", action="store_true", help="Also request a 224-token generation")
     parser.add_argument("--pairs", type=int, default=2)
     parser.add_argument("--output", type=Path, required=True)
     opt = parser.parse_args()
@@ -69,7 +71,9 @@ def main():
     with opt.output.open("x", encoding="utf-8") as f:
         for engine in engines:
             trial(opt, engine, SHORT, 8)
-        for i, (name, prompt, count) in enumerate(CASES):
+        for i, (name, prompt, count) in enumerate(workloads(opt.sustained or opt.case == "sustained_224")):
+            if opt.case and opt.case != name:
+                continue
             runs, pairs = [], []
             for pair in range(opt.pairs):
                 for engine in (engines if (pair+i) % 2 == 0 else engines[::-1]):

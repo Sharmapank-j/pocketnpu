@@ -397,14 +397,80 @@ pub(crate) unsafe fn dot_q5_batch<const N: usize>(
     if !std::arch::is_x86_feature_detected!("f16c") || !has_avx2_fma() {
         return acts.map(|a| crate::kernels::vec_dot_q5_k_q8_k_scalar(w_raw, a, cols));
     }
-    k5_rows::<N, false>(w_raw, acts, cols)
+    k5_rows::<N, false, false>(w_raw, acts, cols)
+}
+
+// Projection input is immutable across all weight rows. Pack both group
+// widths once, and align every 32-byte quantized load for the matrix kernel.
+#[cfg(target_arch = "x86_64")]
+#[derive(Debug, Clone)]
+#[repr(C, align(32))]
+pub(crate) struct MatrixBlock {
+    qs: [i8; 256],
+    sums16: [i16; 16],
+    sums32: [i16; 8],
+    d: f32,
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn k5_rows<const N: usize, const INFER: bool>(
+impl From<&Q8_KActivationBlock> for MatrixBlock {
+    fn from(a: &Q8_KActivationBlock) -> Self {
+        let sums16 = a.bsums.map(|v| v as i16);
+        let sums32 = std::array::from_fn(|i| sums16[i * 2] + sums16[i * 2 + 1]);
+        Self {
+            qs: a.qs,
+            sums16,
+            sums32,
+            d: a.d,
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+trait KInput {
+    fn qs(&self) -> &[i8; 256];
+    fn scale(&self) -> f32;
+    fn sums16(&self) -> [i16; 16];
+    fn sums32(&self) -> [i16; 8];
+}
+
+#[cfg(target_arch = "x86_64")]
+impl KInput for MatrixBlock {
+    fn qs(&self) -> &[i8; 256] {
+        &self.qs
+    }
+    fn scale(&self) -> f32 {
+        self.d
+    }
+    fn sums16(&self) -> [i16; 16] {
+        self.sums16
+    }
+    fn sums32(&self) -> [i16; 8] {
+        self.sums32
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl KInput for Q8_KActivationBlock {
+    fn qs(&self) -> &[i8; 256] {
+        &self.qs
+    }
+    fn scale(&self) -> f32 {
+        self.d
+    }
+    fn sums16(&self) -> [i16; 16] {
+        self.bsums.map(|x| x as i16)
+    }
+    fn sums32(&self) -> [i16; 8] {
+        std::array::from_fn(|i| (self.bsums[2 * i] + self.bsums[2 * i + 1]) as i16)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn k5_rows<const N: usize, const INFER: bool, const VNNI: bool>(
     w_raw: &[u8],
-    acts: [&[Q8_KActivationBlock]; N],
+    acts: [&[impl KInput]; N],
     cols: usize,
 ) -> [f32; N] {
     use std::arch::x86_64::*;
@@ -469,31 +535,30 @@ unsafe fn k5_rows<const N: usize, const INFER: bool>(
             let s1 = _mm256_set1_epi16(i16::from(sc1));
             for i in 0..N {
                 let a = &acts[i][b];
-                let ap = a.qs.as_ptr().add(chunk * 64);
+                let ap = a.qs().as_ptr().add(chunk * 64);
                 let dot0 = _mm256_maddubs_epi16(u0, _mm256_loadu_si256(ap.cast()));
                 let dot1 = _mm256_maddubs_epi16(u1, _mm256_loadu_si256(ap.add(32).cast()));
-                let scaled =
-                    _mm256_add_epi32(_mm256_madd_epi16(dot0, s0), _mm256_madd_epi16(dot1, s1));
-                acc[i] = _mm256_add_epi32(acc[i], scaled);
+                // Word dot products fold the group scale and accumulation into
+                // one instruction. No saturation or floating point reordering.
+                if VNNI {
+                    acc[i] = _mm256_dpwssd_avx_epi32(
+                        _mm256_dpwssd_avx_epi32(acc[i], dot0, s0),
+                        dot1,
+                        s1,
+                    );
+                } else {
+                    let scaled =
+                        _mm256_add_epi32(_mm256_madd_epi16(dot0, s0), _mm256_madd_epi16(dot1, s1));
+                    acc[i] = _mm256_add_epi32(acc[i], scaled);
+                }
             }
         }
         for i in 0..N {
-            // Combine 16-element activation sums into 32-element groups.
-            // The lane shuffle restores sequential order after horizontal add.
-            let bs = acts[i][b].bsums.as_ptr();
-            let pairs = _mm256_hadd_epi32(
-                _mm256_loadu_si256(bs.cast()),
-                _mm256_loadu_si256(bs.add(8).cast()),
-            );
-            let pairs = _mm256_permute4x64_epi64::<0xd8>(pairs);
-            let small = _mm_packs_epi32(
-                _mm256_castsi256_si128(pairs),
-                _mm256_extracti128_si256::<1>(pairs),
-            );
+            let small = _mm_loadu_si128(acts[i][b].sums32().as_ptr().cast());
             let prod = _mm_madd_epi16(small, offsets);
             let pair = _mm_add_epi32(prod, _mm_srli_si128::<8>(prod));
             let offset = _mm_cvtsi128_si32(_mm_add_epi32(pair, _mm_srli_si128::<4>(pair)));
-            let d = acts[i][b].d;
+            let d = acts[i][b].scale();
             if !INFER {
                 scalar[i] +=
                     d_w * d * (hsum256_epi32(acc[i]) as f32) - dmin_w * d * (offset as f32);
@@ -542,14 +607,14 @@ pub(crate) unsafe fn dot_q6_batch<const N: usize>(
     if !std::arch::is_x86_feature_detected!("f16c") || !has_avx2_fma() {
         return acts.map(|a| crate::kernels::vec_dot_q6_k_q8_k_scalar(w_raw, a, cols));
     }
-    k6_rows::<N, false>(w_raw, acts, cols)
+    k6_rows::<N, false, false>(w_raw, acts, cols)
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn k6_rows<const N: usize, const INFER: bool>(
+#[inline(always)]
+unsafe fn k6_rows<const N: usize, const INFER: bool, const VNNI: bool>(
     w_raw: &[u8],
-    acts: [&[Q8_KActivationBlock]; N],
+    acts: [&[impl KInput]; N],
     cols: usize,
 ) -> [f32; N] {
     use std::arch::x86_64::*;
@@ -604,29 +669,28 @@ unsafe fn k6_rows<const N: usize, const INFER: bool>(
                     _mm_set1_epi16(i16::from(*scale)),
                 );
                 for i in 0..N {
-                    let x = acts[i][b].qs.as_ptr().add(a_off + j * 32);
+                    let x = acts[i][b].qs().as_ptr().add(a_off + j * 32);
                     let pairs = _mm256_maddubs_epi16(quant, _mm256_loadu_si256(x.cast()));
-                    acc[i] = _mm256_add_epi32(acc[i], _mm256_madd_epi16(pairs, factors));
+                    acc[i] = if VNNI {
+                        _mm256_dpwssd_avx_epi32(acc[i], pairs, factors)
+                    } else {
+                        _mm256_add_epi32(acc[i], _mm256_madd_epi16(pairs, factors))
+                    };
                 }
             }
         }
         let scales = _mm256_cvtepi8_epi16(_mm_loadu_si128(scales.cast()));
         for i in 0..N {
             let a = &acts[i][b];
-            let bs = a.bsums.as_ptr();
-            // Pair consecutive 16-element groups. The signed group sums fit in i16.
-            let sums = _mm256_permute4x64_epi64::<0xd8>(_mm256_packs_epi32(
-                _mm256_loadu_si256(bs.cast()),
-                _mm256_loadu_si256(bs.add(8).cast()),
-            ));
+            let sums = _mm256_loadu_si256(a.sums16().as_ptr().cast());
             let center = _mm256_slli_epi32::<5>(_mm256_madd_epi16(scales, sums));
             let integer = _mm256_sub_epi32(acc[i], center);
             if !INFER {
-                scalar[i] += d_w * a.d * hsum256_epi32(integer) as f32;
+                scalar[i] += d_w * a.scale() * hsum256_epi32(integer) as f32;
                 continue;
             }
             let dot = _mm256_cvtepi32_ps(integer);
-            lanes[i] = _mm256_fmadd_ps(_mm256_set1_ps(d_w * a.d), dot, lanes[i]);
+            lanes[i] = _mm256_fmadd_ps(_mm256_set1_ps(d_w * a.scale()), dot, lanes[i]);
         }
     }
     if INFER {
@@ -646,6 +710,79 @@ mod tests {
         quantize_row_to_gguf_q8_0, vec_dot_q4_0_q8_0_scalar, vec_dot_q4_k_q8_k_scalar,
         vec_dot_q5_k_q8_k_scalar, vec_dot_q6_k_q8_k_scalar, vec_dot_q8_0_q8_0_scalar,
     };
+
+    #[test]
+    fn vnni_matches_avx2_for_q5_q6_and_remainders() {
+        if !has_avx2_fma()
+            || !std::arch::is_x86_feature_detected!("f16c")
+            || !std::arch::is_x86_feature_detected!("avxvnni")
+        {
+            return;
+        }
+        const COLS: usize = 768;
+        let input: Vec<f32> = (0..13 * COLS)
+            .map(|j| ((j * 17 + j / 43) % 127) as f32 * 0.017 - 1.1)
+            .collect();
+        let mut raw = vec![Q8_KActivationBlock::default(); input.len() / 256];
+        quantize_row_q8_k_into(&input, &mut raw);
+        let matrix: Vec<_> = raw.iter().map(MatrixBlock::from).collect();
+        for q5 in [true, false] {
+            let encode = if q5 {
+                quantize_row_to_gguf_q5_k
+            } else {
+                quantize_row_to_gguf_q6_k
+            };
+            let weights: Vec<_> = input[..COLS * 3]
+                .as_chunks::<COLS>()
+                .0
+                .iter()
+                .flat_map(|row| encode(row))
+                .collect();
+            for tokens in [1, 3, 4, 5, 13] {
+                let mut fallback = vec![0.0; tokens * 3];
+                let mut vnni = vec![f32::NAN; tokens * 3];
+                // Both variants consume three complete rows of the selected format.
+                unsafe {
+                    if q5 {
+                        project_tiles::<true, false>(
+                            &weights,
+                            &matrix,
+                            COLS,
+                            tokens,
+                            fallback.as_mut_ptr(),
+                            3,
+                        );
+                        project_k_vnni::<true>(
+                            &weights,
+                            &matrix,
+                            COLS,
+                            tokens,
+                            vnni.as_mut_ptr(),
+                            3,
+                        );
+                    } else {
+                        project_tiles::<false, false>(
+                            &weights,
+                            &matrix,
+                            COLS,
+                            tokens,
+                            fallback.as_mut_ptr(),
+                            3,
+                        );
+                        project_k_vnni::<false>(
+                            &weights,
+                            &matrix,
+                            COLS,
+                            tokens,
+                            vnni.as_mut_ptr(),
+                            3,
+                        );
+                    }
+                }
+                assert_eq!(vnni, fallback);
+            }
+        }
+    }
 
     #[test]
     fn avx2_quantized_and_f32_kernels_match_scalar_reference() {
@@ -718,7 +855,37 @@ mod tests {
 #[target_feature(enable = "avx2,fma,f16c")]
 pub(crate) unsafe fn project_k<const Q5: bool>(
     weights: &[u8],
-    input: &[Q8_KActivationBlock],
+    input: &[MatrixBlock],
+    cols: usize,
+    tokens: usize,
+    out: *mut f32,
+    pitch: usize,
+) {
+    if std::arch::is_x86_feature_detected!("avxvnni") {
+        project_k_vnni::<Q5>(weights, input, cols, tokens, out, pitch)
+    } else {
+        project_tiles::<Q5, false>(weights, input, cols, tokens, out, pitch)
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c,avxvnni")]
+unsafe fn project_k_vnni<const Q5: bool>(
+    weights: &[u8],
+    input: &[MatrixBlock],
+    cols: usize,
+    tokens: usize,
+    out: *mut f32,
+    pitch: usize,
+) {
+    project_tiles::<Q5, true>(weights, input, cols, tokens, out, pitch)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn project_tiles<const Q5: bool, const VNNI: bool>(
+    weights: &[u8],
+    input: &[MatrixBlock],
     cols: usize,
     tokens: usize,
     out: *mut f32,
@@ -729,13 +896,13 @@ pub(crate) unsafe fn project_k<const Q5: bool>(
     let mut m = 0;
     macro_rules! tile {
         ($n:literal) => {{
-            let acts: [&[Q8_KActivationBlock]; $n] =
+            let acts: [&[MatrixBlock]; $n] =
                 std::array::from_fn(|i| &input[(m + i) * stride..(m + i + 1) * stride]);
             for (j, row) in weights.chunks_exact(bytes).enumerate() {
                 let y = if Q5 {
-                    k5_rows::<$n, true>(row, acts, cols)
+                    k5_rows::<$n, true, VNNI>(row, acts, cols)
                 } else {
-                    k6_rows::<$n, true>(row, acts, cols)
+                    k6_rows::<$n, true, VNNI>(row, acts, cols)
                 };
                 for (i, value) in y.into_iter().enumerate() {
                     *out.add((m + i) * pitch + j) = value;
@@ -753,5 +920,59 @@ pub(crate) unsafe fn project_k<const Q5: bool>(
     }
     while m < tokens {
         tile!(1);
+    }
+}
+
+/// Quantize complete blocks only. The caller handles the final partial block.
+/// Mask unordered products before conversion to preserve Rust's NaN-to-zero cast.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub(crate) unsafe fn quantize_blocks(src: &[[f32; 256]], dst: &mut [Q8_KActivationBlock]) {
+    use std::arch::x86_64::*;
+    for (input, block) in src.iter().zip(dst) {
+        let sp = input.as_ptr();
+        let mut peaks = [_mm256_setzero_ps(); 4];
+        for j in (0..256).step_by(32) {
+            for (i, peak) in peaks.iter_mut().enumerate() {
+                let v = _mm256_loadu_ps(sp.add(j + 8 * i));
+                *peak = _mm256_max_ps(_mm256_andnot_ps(_mm256_set1_ps(-0.0), v), *peak);
+            }
+        }
+        let peak = _mm256_max_ps(
+            _mm256_max_ps(peaks[0], peaks[1]),
+            _mm256_max_ps(peaks[2], peaks[3]),
+        );
+        let max = std::mem::transmute::<__m256, [f32; 8]>(peak)
+            .into_iter()
+            .fold(0.0, f32::max);
+        let factor = if max > 0.0 { 127.0 / max } else { 0.0 };
+        block.d = if factor > 0.0 { factor.recip() } else { 0.0 };
+        for j in (0..256).step_by(32) {
+            let convert = |offset: usize| {
+                let v = _mm256_mul_ps(_mm256_loadu_ps(sp.add(j + offset)), _mm256_set1_ps(factor));
+                let finite = _mm256_and_ps(v, _mm256_cmp_ps::<_CMP_ORD_Q>(v, v));
+                let clamped = _mm256_min_ps(
+                    _mm256_set1_ps(127.0),
+                    _mm256_max_ps(_mm256_set1_ps(-127.0), finite),
+                );
+                _mm256_cvttps_epi32(_mm256_round_ps::<8>(clamped))
+            };
+            let lo = _mm256_packs_epi32(convert(0), convert(8));
+            let hi = _mm256_packs_epi32(convert(16), convert(24));
+            // Both packing operations act independently in each 128-bit half.
+            let q = _mm256_permutevar8x32_epi32(
+                _mm256_packs_epi16(lo, hi),
+                _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7),
+            );
+            _mm256_storeu_si256(block.qs.as_mut_ptr().add(j).cast(), q);
+            let sums = _mm256_madd_epi16(
+                _mm256_maddubs_epi16(_mm256_set1_epi8(1), q),
+                _mm256_set1_epi16(1),
+            );
+            let pairs = _mm256_hadd_epi32(sums, sums);
+            let totals = _mm256_hadd_epi32(pairs, pairs);
+            block.bsums[j / 16] = _mm256_extract_epi32::<0>(totals);
+            block.bsums[j / 16 + 1] = _mm256_extract_epi32::<4>(totals);
+        }
     }
 }
