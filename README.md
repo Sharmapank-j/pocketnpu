@@ -4,21 +4,23 @@
 
 PocketNPU is an ARM-first inference engine written in Rust. Try the Android chat app, run the CLI, or integrate the engine through the [Android SDK](android/engine), [C API](include/pocketnpu.h) or [Python bindings](python/pocketnpu.py).
 
-[Alpha.7 prerelease](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.0-alpha.7) · [Device benchmarks](#alpha7-android-measurements) · [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) · [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
+[Release v0.1.0](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.0) · [Benchmarks](docs/MEDIMIND-MATRIX-20261217.md) · [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) · [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
 
-## Downloads
+## Android app
 
-Bring your own [compatible GGUF model](POCKETNPU_MODEL_COMPATIBILITY.md) for chat. The CLI self-test runs without a model download.
+**[Download the chat app for Android 10+ ARM64](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0/pocketnpu-app-0.1.0-android-arm64.apk)** · [APK checksum](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0/pocketnpu-app-0.1.0-android-arm64.apk.sha256) · [App source and setup](android/app)
 
-| Platform | Artifact | First step |
+The sideload APK includes the inference engine. Select a local GGUF model after installation. The APK retains the Alpha.7 signing certificate for in-place updates.
+
+## Engine downloads
+
+| Platform | Run the CLI | Integrate the engine |
 | --- | --- | --- |
-| Android 10+ ARM64 | [Preview APK](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0-alpha.7/pocketnpu-v0.1.0-alpha.7-android-arm64-preview.apk) | Install the debug-signed build and select your GGUF file |
-| Android ARM64 | [CLI ZIP](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0-alpha.7/pocketnpu-v0.1.0-alpha.7-android-arm64-cli.zip) | Extract, copy the binary to a writable executable directory and run `./pocketnpu version` |
-| Windows x64 | [CLI ZIP](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0-alpha.7/pocketnpu-v0.1.0-alpha.7-windows-x64-cli.zip) | Extract and run `.\pocketnpu.exe version` in PowerShell |
-| Android SDK | [ARM64 AAR](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0-alpha.7/pocketnpu-engine-0.1.0-alpha.7.aar) | Copy to `app/libs` and add `implementation(files("libs/pocketnpu-engine-0.1.0-alpha.7.aar"))` |
-| Linux x86-64 | [CLI container](https://github.com/Sharmapank-j/pocketnpu/pkgs/container/pocketnpu) | Run `docker run --rm ghcr.io/sharmapank-j/pocketnpu:0.1.0-alpha.7 version` |
+| Android ARM64 | [CLI ZIP](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0/pocketnpu-engine-0.1.0-android-arm64-cli.zip) | [AAR](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0/pocketnpu-engine-0.1.0.aar) · [SDK ZIP](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0/pocketnpu-engine-0.1.0-android-arm64-sdk.zip) · [Setup](android/engine) |
+| Windows x64 | [CLI ZIP](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0/pocketnpu-engine-0.1.0-windows-x64-cli.zip) | [C and Python SDK ZIP](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0/pocketnpu-engine-0.1.0-windows-x64-sdk.zip) · [Setup](docs/WINDOWS-SDK.md) |
+| Linux x86-64 | [Container](https://github.com/Sharmapank-j/pocketnpu/pkgs/container/pocketnpu) | `docker run --rm ghcr.io/sharmapank-j/pocketnpu:0.1.0 version` |
 
-Check the [AAR checksum](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0-alpha.7/pocketnpu-engine-0.1.0-alpha.7.aar.sha256) or the [APK and ZIP checksums](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0-alpha.7/SHA256SUMS) before installation.
+[All SHA-256 checksums](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0/SHA256SUMS) · [AAR checksum](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.0/pocketnpu-engine-0.1.0.aar.sha256) · [Separate app and engine builds](docs/RELEASING.md)
 
 ## Try the CLI
 
@@ -40,7 +42,7 @@ On Android, use `./pocketnpu` in place of `.\pocketnpu.exe`.
 
 The Linux image runs as a non-root user. Mount a readable model directory with `-v "$PWD/models:/models:ro"` or [build locally](Dockerfile).
 
-Android projects using GitHub Packages can resolve `com.pocketnpu:pocketnpu-engine:0.1.0-alpha.7` from `https://maven.pkg.github.com/sharmapank-j/pocketnpu` with GitHub package read access. The standalone AAR above includes the same Java and JNI libraries and requires no GitHub login. Choose one integration method to avoid duplicate classes.
+Android projects using GitHub Packages can resolve `com.pocketnpu:pocketnpu-engine:0.1.0` from `https://maven.pkg.github.com/sharmapank-j/pocketnpu` with GitHub package read access. The standalone AAR above includes the same Java and JNI libraries and requires no GitHub login. Choose one integration method to avoid duplicate classes.
 
 ## Release status
 
@@ -103,7 +105,7 @@ Run a local smoke test with `cargo run --release -p pocketnpu-cli -- run --self-
 </details>
 
 <details>
-<summary>Android engine JAR, signed APK and regression tests</summary>
+<summary>Android engine AAR, signed APK and regression tests</summary>
 
 ```powershell
 # Windows with JDK 17+, Android SDK platform 35, build-tools 35 or 36 and the Android NDK
@@ -111,10 +113,10 @@ rustup target add aarch64-linux-android
 cargo clippy --target aarch64-linux-android -p pocketnpu-hw -p pocketnpu-core -p pocketnpu-jni -p pocketnpu-cli --all-targets -- -D warnings
 powershell -ExecutionPolicy Bypass -File scripts/build_android_apk.ps1
 ```
-Run `android/tests/PocketNpuAndroidTests.java` against `pocketnpu-engine.jar` (`--host` on desktop JVM and via `d8` + `app_process` on Android).
+Run `android/tests/PocketNpuAndroidTests.java` against `android/build/app/pocketnpu-engine.jar` (`--host` on desktop JVM and via `d8` + `app_process` on Android).
 
 </details>
 
 ## Third-Party Notices
 
-The bundled SqueezeNet 1.1 fallback classifier uses TorchVision's ImageNet-1K SqueezeNet 1.1 weights converted to FP16. See [crates/pocketnpu-core/assets/NOTICE.txt](crates/pocketnpu-core/assets/NOTICE.txt) and [android/app/src/main/res/raw/vision_notice.txt](android/app/src/main/res/raw/vision_notice.txt).
+The bundled SqueezeNet 1.1 fallback classifier uses TorchVision's ImageNet-1K SqueezeNet 1.1 weights converted to FP16. See [crates/pocketnpu-core/assets/NOTICE.txt](crates/pocketnpu-core/assets/NOTICE.txt).

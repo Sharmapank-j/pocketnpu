@@ -160,7 +160,7 @@ dependencies = [
 
 [[package]]
 name = "pocketnpu-cli"
-version = "0.1.0-alpha.7"
+version = "0.1.0"
 dependencies = [
  "base64",
  "image",
@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "pocketnpu-core"
-version = "0.1.0-alpha.7"
+version = "0.1.0"
 dependencies = [
  "libc",
  "pocketnpu-hw",
@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "pocketnpu-hw"
-version = "0.1.0-alpha.7"
+version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "pocketnpu-jni"
-version = "0.1.0-alpha.7"
+version = "0.1.0"
 dependencies = [
  "pocketnpu-core",
  "pocketnpu-hw",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "pocketnpu-vulkan"
-version = "0.1.0-alpha.7"
+version = "0.1.0"
 dependencies = [
  "libc",
  "pocketnpu-core",

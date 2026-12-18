@@ -1,0 +1,4 @@
+# The JNI bridge resolves callback methods by name.
+-keep class com.pocketnpu.engine.PocketNpuNative { *; }
+-keep interface com.pocketnpu.engine.PocketNpuNative$ChatCallbacks { *; }
+-keepclassmembers class * implements com.pocketnpu.engine.PocketNpuNative$ChatCallbacks { *; }

@@ -10,7 +10,7 @@ $tools = Get-ChildItem -LiteralPath "$sdk\build-tools" -Directory |
     Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
     Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
 $jar = "$sdk\platforms\android-35\android.jar"
-$build = "$root\android\build"
+$build = "$root\android\build\app"
 $out = "$root\target\android-chat-smoke"
 New-Item -ItemType Directory -Path $out -Force | Out-Null
 function Invoke-PocketDevice {

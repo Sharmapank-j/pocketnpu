@@ -15,24 +15,26 @@ _TOKEN_CB_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p
 def _find_library(explicit_path: str | None = None) -> Path:
     if explicit_path:
         p = Path(explicit_path)
-        if p.exists():
-            return p
+        if p.is_file():
+            return p.resolve()
         raise FileNotFoundError(f"PocketNPU shared library not found at {p}")
 
     env_path = os.environ.get("POCKETNPU_LIB")
-    if env_path and Path(env_path).exists():
-        return Path(env_path)
+    if env_path and Path(env_path).is_file():
+        return Path(env_path).resolve()
 
-    root = Path(__file__).resolve().parent.parent
+    module_dir = Path(__file__).resolve().parent
     lib_names = (
         ["pocketnpu_jni.dll", "libpocketnpu_jni.dll"]
         if sys.platform == "win32"
         else (["libpocketnpu_jni.dylib"] if sys.platform == "darwin" else ["libpocketnpu_jni.so"])
     )
-    for profile in ("release", "debug"):
+    # SDK archives place the shared library next to this module.
+    target = module_dir.parent / "target"
+    for directory in (module_dir, target / "release", target / "debug"):
         for name in lib_names:
-            candidate = root / "target" / profile / name
-            if candidate.exists():
+            candidate = directory / name
+            if candidate.is_file():
                 return candidate
     raise FileNotFoundError(
         "Could not locate pocketnpu_jni shared library. Build with `cargo build --release -p pocketnpu-jni` "

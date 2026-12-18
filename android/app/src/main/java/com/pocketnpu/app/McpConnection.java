@@ -51,7 +51,7 @@ final class McpConnection implements AutoCloseable {
             throw new IOException("Bearer tokens require HTTPS.");
         }
         if (!this.bearer.matches("[!-~]*")) throw new IOException("Invalid bearer token.");
-        JSONObject info = new JSONObject().put("name", "PocketNPU").put("version", "0.1.0-alpha.7");
+        JSONObject info = new JSONObject().put("name", "PocketNPU").put("version", "0.1.0");
         JSONObject params = new JSONObject().put("protocolVersion", OFFERED_VERSION)
             .put("capabilities", new JSONObject()).put("clientInfo", info);
         try {
