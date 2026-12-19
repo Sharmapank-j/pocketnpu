@@ -50,8 +50,13 @@ jobs:
           gh release download "$TAG" --dir downloads
           python scripts/verify_release.py downloads "$version"
           apk="downloads/pocketnpu-app-$version-android-arm64.apk"
-          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
-          "$signer" verify --print-certs "$apk" | grep -Fx "Signer #1 certificate SHA-256 digest: 03761b2c4bb747ed373d9d678e2444632f207954185b2d1fc03d5e90b1d87b22"
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          if [[ ! -x "$signer" ]]; then
+            sdkmanager "build-tools;35.0.0"
+          fi
+          "$signer" verify --print-certs "$apk" | tee "$RUNNER_TEMP/pocketnpu-cert.txt"
+          digest=$(awk '/certificate SHA-256 digest:/ {print $NF}' "$RUNNER_TEMP/pocketnpu-cert.txt" | tr -d '\r')
+          [[ "$digest" == "03761b2c4bb747ed373d9d678e2444632f207954185b2d1fc03d5e90b1d87b22" ]]
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]]
             echo "$CHECKSUM  downloads/pocketnpu-engine-$version.aar" | sha256sum -c -
