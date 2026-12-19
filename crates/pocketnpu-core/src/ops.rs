@@ -16,40 +16,44 @@ pub fn rmsnorm_into(
     eps: f32,
     out: &mut [f32],
 ) -> Result<(), KernelError> {
-    let n = x.len();
-    if weight.len() != n {
+    let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::RmsNorm);
+    if weight.len() != x.len() {
         return Err(KernelError::LengthMismatch {
-            expected: n,
+            expected: x.len(),
             actual: weight.len(),
         });
     }
-    if out.len() != n {
+    if out.len() != x.len() {
         return Err(KernelError::LengthMismatch {
-            expected: n,
+            expected: x.len(),
             actual: out.len(),
         });
     }
-    if n == 0 {
-        return Ok(());
+    rmsnorm_into_inner(x, weight, eps, out);
+    Ok(())
+}
+
+fn rmsnorm_into_inner(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    if x.is_empty() {
+        return;
     }
 
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("neon") {
             unsafe { rmsnorm_neon(x, weight, eps, out) };
-            return Ok(());
+            return;
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
         if crate::kernels_x86::has_avx2_fma() {
             unsafe { crate::kernels_x86::rmsnorm_avx2_fma(x, weight, eps, out) };
-            return Ok(());
+            return;
         }
     }
 
     rmsnorm_scalar(x, weight, eps, out);
-    Ok(())
 }
 
 /// Apply RMSNorm in place on `x`.
@@ -524,6 +528,94 @@ pub fn rope_apply_inplace(
     freq_base: f32,
     style: RopeStyle,
 ) -> Result<(), KernelError> {
+    let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::Rope);
+    rope_apply_inplace_inner(heads, n_heads, head_dim, rope_dim, pos, freq_base, style)
+}
+
+fn rope_fill_trig(
+    active_dim: usize,
+    pos: usize,
+    freq_base: f32,
+    cos_buf: &mut [f32],
+    sin_buf: &mut [f32],
+) {
+    let half = active_dim / 2;
+    const MAX_CACHED_POS: usize = 512;
+    if pos < MAX_CACHED_POS {
+        struct RopeTrigCache {
+            freq_bits: u32,
+            active_dim: usize,
+            cos: Vec<f32>,
+            sin: Vec<f32>,
+            valid: Vec<bool>,
+        }
+        thread_local! {
+            static ROPE_CACHE: std::cell::RefCell<Option<RopeTrigCache>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        let freq_bits = freq_base.to_bits();
+        let hit = ROPE_CACHE.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let rebuild = slot
+                .as_ref()
+                .is_none_or(|c| c.freq_bits != freq_bits || c.active_dim != active_dim);
+            if rebuild {
+                let total = MAX_CACHED_POS * half;
+                *slot = Some(RopeTrigCache {
+                    freq_bits,
+                    active_dim,
+                    cos: vec![0.0f32; total],
+                    sin: vec![0.0f32; total],
+                    valid: vec![false; MAX_CACHED_POS],
+                });
+            }
+            if let Some(ref mut c) = *slot {
+                let base = pos * half;
+                if !c.valid[pos] {
+                    let theta_scale = freq_base.powf(-2.0 / active_dim as f32);
+                    let mut theta = pos as f32;
+                    for p in 0..half {
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        let pair = windows_math::sin_cos(theta);
+                        #[cfg(not(all(windows, target_arch = "x86_64")))]
+                        let pair = theta.sin_cos();
+                        (c.sin[base + p], c.cos[base + p]) = pair;
+                        theta *= theta_scale;
+                    }
+                    c.valid[pos] = true;
+                }
+                cos_buf[..half].copy_from_slice(&c.cos[base..base + half]);
+                sin_buf[..half].copy_from_slice(&c.sin[base..base + half]);
+                true
+            } else {
+                false
+            }
+        });
+        if hit {
+            return;
+        }
+    }
+    let theta_scale = freq_base.powf(-2.0 / active_dim as f32);
+    let mut theta = pos as f32;
+    for p in 0..half {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        let pair = windows_math::sin_cos(theta);
+        #[cfg(not(all(windows, target_arch = "x86_64")))]
+        let pair = theta.sin_cos();
+        (sin_buf[p], cos_buf[p]) = pair;
+        theta *= theta_scale;
+    }
+}
+
+fn rope_apply_inplace_inner(
+    heads: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    freq_base: f32,
+    style: RopeStyle,
+) -> Result<(), KernelError> {
     let expected = n_heads.saturating_mul(head_dim);
     if heads.len() != expected {
         return Err(KernelError::LengthMismatch {
@@ -554,12 +646,7 @@ pub fn rope_apply_inplace(
         (&mut cos_heap[..], &mut sin_heap[..])
     };
 
-    let theta_scale = freq_base.powf(-2.0 / active_dim as f32);
-    let mut theta = pos as f32;
-    for p in 0..half {
-        (sin_buf[p], cos_buf[p]) = theta.sin_cos();
-        theta *= theta_scale;
-    }
+    rope_fill_trig(active_dim, pos, freq_base, cos_buf, sin_buf);
 
     for h in 0..n_heads {
         let head = &mut heads[h * head_dim..(h + 1) * head_dim];
@@ -694,6 +781,7 @@ pub fn rope_apply_ext_batch(
             batch, seq_len, n_heads, head_dim, rope_dim, start_pos, freq_base, style,
         );
     };
+    let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::Rope);
     let stride = n_heads.saturating_mul(head_dim);
     let expected = seq_len.saturating_mul(stride);
     if batch.len() != expected {
@@ -855,6 +943,7 @@ pub fn rope_pixtral_2d_apply_batch(
 
 /// Compute SwiGLU pointwise nonlinearity: `out[i] = (gate[i] / (1 + exp(-gate[i]))) * up[i]`.
 pub fn silu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<(), KernelError> {
+    let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::SiluMul);
     let n = gate.len();
     if up.len() != n {
         return Err(KernelError::LengthMismatch {
@@ -874,6 +963,7 @@ pub fn silu_mul_into(gate: &[f32], up: &[f32], out: &mut [f32]) -> Result<(), Ke
 
 /// Compute SwiGLU pointwise nonlinearity in place into `gate`: `gate[i] = silu(gate[i]) * up[i]`.
 pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) -> Result<(), KernelError> {
+    let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::SiluMul);
     let n = gate.len();
     if up.len() != n {
         return Err(KernelError::LengthMismatch {
@@ -971,6 +1061,48 @@ unsafe fn silu_mul_neon(gate: *const f32, up: *const f32, out: *mut f32, n: usiz
     let vbias = vdupq_n_s32(127);
 
     let mut i = 0usize;
+    while i + 8 <= n {
+        let vg0 = vld1q_f32(gate.add(i));
+        let vg1 = vld1q_f32(gate.add(i + 4));
+        let vu0 = vld1q_f32(up.add(i));
+        let vu1 = vld1q_f32(up.add(i + 4));
+        let x0 = vminq_f32(vmaxq_f32(vnegq_f32(vg0), vmin_x), vmax_x);
+        let x1 = vminq_f32(vmaxq_f32(vnegq_f32(vg1), vmin_x), vmax_x);
+        let big = vdupq_n_f32(12_582_912.0);
+        let kf0 = vsubq_f32(vfmaq_f32(big, x0, vlog2e), big);
+        let kf1 = vsubq_f32(vfmaq_f32(big, x1, vlog2e), big);
+        let ki0 = vcvtq_s32_f32(kf0);
+        let ki1 = vcvtq_s32_f32(kf1);
+        let r0 = vfmsq_f32(vfmsq_f32(x0, kf0, vln2_hi), kf0, vln2_lo);
+        let r1 = vfmsq_f32(vfmsq_f32(x1, kf1, vln2_hi), kf1, vln2_lo);
+        let u0 = vmulq_f32(r0, r0);
+        let u1 = vmulq_f32(r1, r1);
+        let poly0 = vfmaq_f32(
+            vmulq_f32(vc1, r0),
+            vfmaq_f32(vfmaq_f32(vc2, vc3, r0), vfmaq_f32(vc4, vc5, r0), u0),
+            u0,
+        );
+        let poly1 = vfmaq_f32(
+            vmulq_f32(vc1, r1),
+            vfmaq_f32(vfmaq_f32(vc2, vc3, r1), vfmaq_f32(vc4, vc5, r1), u1),
+            u1,
+        );
+        let pow2k0 = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(ki0, vbias)));
+        let pow2k1 = vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(ki1, vbias)));
+        let exp0 = vfmaq_f32(pow2k0, poly0, pow2k0);
+        let exp1 = vfmaq_f32(pow2k1, poly1, pow2k1);
+        let act0 = vdivq_f32(vg0, vaddq_f32(vone, exp0));
+        let act1 = vdivq_f32(vg1, vaddq_f32(vone, exp1));
+        let m0 = vcgeq_f32(vg0, vmin_x);
+        let m1 = vcgeq_f32(vg1, vmin_x);
+        let res0 =
+            vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vmulq_f32(act0, vu0)), m0));
+        let res1 =
+            vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(vmulq_f32(act1, vu1)), m1));
+        vst1q_f32(out.add(i), res0);
+        vst1q_f32(out.add(i + 4), res1);
+        i += 8;
+    }
     while i + 4 <= n {
         let vg = vld1q_f32(gate.add(i));
         let vu = vld1q_f32(up.add(i));
@@ -1011,12 +1143,24 @@ unsafe fn silu_mul_neon(gate: *const f32, up: *const f32, out: *mut f32, n: usiz
 
 /// Elementwise vector addition in place (`dst[i] += src[i]`), used for residuals and biases.
 pub fn add_assign(dst: &mut [f32], src: &[f32]) -> Result<(), KernelError> {
+    let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::AddAssign);
     let n = dst.len();
     if src.len() != n {
         return Err(KernelError::LengthMismatch {
             expected: n,
             actual: src.len(),
         });
+    }
+    add_assign_inner(dst, src);
+    Ok(())
+}
+
+fn add_assign_inner(dst: &mut [f32], src: &[f32]) {
+    let n = dst.len();
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels_x86::has_avx2_fma() {
+        unsafe { add_assign_avx2(dst.as_mut_ptr(), src.as_ptr(), n) };
+        return;
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -1035,13 +1179,120 @@ pub fn add_assign(dst: &mut [f32], src: &[f32]) -> Result<(), KernelError> {
                     i += 1;
                 }
             }
-            return Ok(());
+            return;
         }
     }
     for (d, &s) in dst.iter_mut().zip(src.iter()) {
         *d += s;
     }
-    Ok(())
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn add_assign_avx2(dst: *mut f32, src: *const f32, n: usize) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let d0 = _mm256_add_ps(_mm256_loadu_ps(dst.add(i)), _mm256_loadu_ps(src.add(i)));
+        let d1 = _mm256_add_ps(
+            _mm256_loadu_ps(dst.add(i + 8)),
+            _mm256_loadu_ps(src.add(i + 8)),
+        );
+        _mm256_storeu_ps(dst.add(i), d0);
+        _mm256_storeu_ps(dst.add(i + 8), d1);
+        i += 16;
+    }
+    while i + 8 <= n {
+        _mm256_storeu_ps(
+            dst.add(i),
+            _mm256_add_ps(_mm256_loadu_ps(dst.add(i)), _mm256_loadu_ps(src.add(i))),
+        );
+        i += 8;
+    }
+    while i < n {
+        *dst.add(i) += *src.add(i);
+        i += 1;
+    }
+}
+
+pub(crate) fn silu_mul_inplace_pool(
+    gate: &mut [f32],
+    up: &[f32],
+    pool: Option<&crate::pool::ClusterPool>,
+    core_weights: Option<&[u32]>,
+) -> Result<(), KernelError> {
+    let n = gate.len();
+    if up.len() != n {
+        return Err(KernelError::LengthMismatch {
+            expected: n,
+            actual: up.len(),
+        });
+    }
+    let silu_par_min = if cfg!(target_arch = "aarch64") {
+        65_536
+    } else {
+        524_288
+    };
+    if n >= silu_par_min {
+        if let Some(p) = pool.filter(|p| p.worker_count() > 1) {
+            let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::SiluMul);
+            let g_addr = gate.as_mut_ptr() as usize;
+            let u_addr = up.as_ptr() as usize;
+            let uniform = [100u32; 64];
+            let w = core_weights.unwrap_or(&uniform[..p.worker_count().clamp(1, 64)]);
+            p.execute_weighted(n, w, |_, range| {
+                let len = range.end - range.start;
+                unsafe {
+                    silu_mul_ptr(
+                        (g_addr as *const f32).add(range.start),
+                        (u_addr as *const f32).add(range.start),
+                        (g_addr as *mut f32).add(range.start),
+                        len,
+                    );
+                }
+            });
+            return Ok(());
+        }
+    }
+    silu_mul_inplace(gate, up)
+}
+
+pub(crate) fn add_assign_pool(
+    dst: &mut [f32],
+    src: &[f32],
+    pool: Option<&crate::pool::ClusterPool>,
+) -> Result<(), KernelError> {
+    let n = dst.len();
+    if src.len() != n {
+        return Err(KernelError::LengthMismatch {
+            expected: n,
+            actual: src.len(),
+        });
+    }
+    let add_par_min = if cfg!(target_arch = "aarch64") {
+        usize::MAX
+    } else {
+        1_048_576
+    };
+    if n >= add_par_min {
+        if let Some(p) = pool.filter(|p| p.worker_count() > 1) {
+            let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::AddAssign);
+            let d_addr = dst.as_mut_ptr() as usize;
+            let s_addr = src.as_ptr() as usize;
+            p.execute_dynamic_aligned(n, 256, |_, range| {
+                let len = range.end - range.start;
+                unsafe {
+                    let dp =
+                        std::slice::from_raw_parts_mut((d_addr as *mut f32).add(range.start), len);
+                    let sp =
+                        std::slice::from_raw_parts((s_addr as *const f32).add(range.start), len);
+                    add_assign_inner(dp, sp);
+                }
+            });
+            return Ok(());
+        }
+    }
+    add_assign(dst, src)
 }
 
 /// Numerically stable softmax in place over `logits`.
@@ -1121,6 +1372,89 @@ pub fn decode_vec_to_f32(
         });
     }
     dequantize_row_to_f32(quant, raw, len, &mut out[..len])
+}
+
+// MinGW's scalar math can differ by one ULP from the Windows reference.
+// Use single-precision UCRT functions in RoPE and online softmax. Resolution
+// is process-wide and optional, including for self-contained GNU builds.
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod windows_math {
+    use std::ffi::{c_char, c_void, CStr};
+    use std::sync::OnceLock;
+
+    type Unary = unsafe extern "C" fn(f32) -> f32;
+    struct Functions {
+        exp: Unary,
+        sin: Unary,
+        cos: Unary,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+
+    fn functions() -> Option<&'static Functions> {
+        static MATH: OnceLock<Option<Functions>> = OnceLock::new();
+        MATH.get_or_init(|| {
+            const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+            let name: Vec<u16> = "ucrtbase.dll\0".encode_utf16().collect();
+            // SAFETY: the wide string is NUL terminated. Only load the system
+            // copy, retaining its handle for the lifetime of the cached functions.
+            unsafe {
+                let module = LoadLibraryExW(
+                    name.as_ptr(),
+                    std::ptr::null_mut(),
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                );
+                if module.is_null() {
+                    return None;
+                }
+                // All three named CRT exports have the unary float ABI.
+                let resolve = |name: &CStr| {
+                    let p = GetProcAddress(module, name.as_ptr());
+                    if p.is_null() {
+                        return None;
+                    }
+                    Some(std::mem::transmute::<*mut c_void, Unary>(p))
+                };
+                Some(Functions {
+                    exp: resolve(c"expf")?,
+                    sin: resolve(c"sinf")?,
+                    cos: resolve(c"cosf")?,
+                })
+            }
+        })
+        .as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn exp(x: f32) -> f32 {
+        // SAFETY: the cached CRT functions accept any f32.
+        match functions() {
+            Some(f) => unsafe { (f.exp)(x) },
+            None => x.exp(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn sin_cos(x: f32) -> (f32, f32) {
+        // SAFETY: the cached CRT functions accept any f32.
+        match functions() {
+            Some(f) => unsafe { ((f.sin)(x), (f.cos)(x)) },
+            None => x.sin_cos(),
+        }
+    }
+
+    #[test]
+    fn softmax_rescale_uses_single_precision_crt() {
+        if functions().is_some() {
+            // MediMind, position 8, layer 26, attention head 7.
+            let delta = 1.379_115_1_f32 - 2.410_928_2_f32;
+            assert_eq!(exp(delta), 0.356_360_23);
+        }
+    }
 }
 
 #[cfg(test)]

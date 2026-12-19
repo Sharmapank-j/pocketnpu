@@ -191,6 +191,7 @@ impl KvCache {
         k: &[f32],
         v: &[f32],
     ) -> Result<(), KvCacheError> {
+        let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::KvWrite);
         if layer >= self.n_layers {
             return Err(KvCacheError::InvalidShape(format!(
                 "layer index {layer} >= n_layers {}",
@@ -441,8 +442,213 @@ unsafe fn load_half4(ptr: *const u8) -> std::arch::aarch64::float32x4_t {
     out
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::needless_range_loop)]
+#[inline]
+unsafe fn dot_kv_slot_f16_group_neon(
+    slot: &[u8],
+    q_base: *const f32,
+    head_dim: usize,
+    group_size: usize,
+    dots_out: &mut [f32],
+) {
+    use std::arch::aarch64::*;
+    if !head_dim.is_multiple_of(16) || group_size > 16 {
+        for g in 0..group_size {
+            let q = std::slice::from_raw_parts(q_base.add(g * head_dim), head_dim);
+            dots_out[g] = dot_kv_slot(KvCacheDtype::F16, slot, q, head_dim);
+        }
+        return;
+    }
+    let mut acc_f64 = [0.0f64; 16];
+    let sp = slot.as_ptr();
+    for start in (0..head_dim).step_by(64) {
+        let mut s0 = [vdupq_n_f32(0.0); 16];
+        let mut s1 = [vdupq_n_f32(0.0); 16];
+        let mut s2 = [vdupq_n_f32(0.0); 16];
+        let mut s3 = [vdupq_n_f32(0.0); 16];
+        let end = (start + 64).min(head_dim);
+        for i in (start..end).step_by(16) {
+            let k0 = load_half4(sp.add(i * 2));
+            let k1 = load_half4(sp.add((i + 4) * 2));
+            let k2 = load_half4(sp.add((i + 8) * 2));
+            let k3 = load_half4(sp.add((i + 12) * 2));
+            for g in 0..group_size {
+                let qp = q_base.add(g * head_dim + i);
+                s0[g] = vfmaq_f32(s0[g], vld1q_f32(qp), k0);
+                s1[g] = vfmaq_f32(s1[g], vld1q_f32(qp.add(4)), k1);
+                s2[g] = vfmaq_f32(s2[g], vld1q_f32(qp.add(8)), k2);
+                s3[g] = vfmaq_f32(s3[g], vld1q_f32(qp.add(12)), k3);
+            }
+        }
+        for g in 0..group_size {
+            acc_f64[g] += f64::from(vaddvq_f32(vaddq_f32(
+                vaddq_f32(s0[g], s2[g]),
+                vaddq_f32(s1[g], s3[g]),
+            )));
+        }
+    }
+    for g in 0..group_size {
+        dots_out[g] = acc_f64[g] as f32;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::needless_range_loop)]
+#[inline]
+unsafe fn accum_kv_slot_f16_group_neon(
+    slot: &[u8],
+    weights: &[f32],
+    acc_base: *mut f32,
+    head_dim: usize,
+    group_size: usize,
+) {
+    use std::arch::aarch64::*;
+    if !head_dim.is_multiple_of(4) {
+        for g in 0..group_size {
+            let acc = std::slice::from_raw_parts_mut(acc_base.add(g * head_dim), head_dim);
+            accum_kv_slot(KvCacheDtype::F16, slot, weights[g], acc, head_dim);
+        }
+        return;
+    }
+    let sp = slot.as_ptr();
+    for i in (0..head_dim).step_by(4) {
+        let v = load_half4(sp.add(i * 2));
+        for g in 0..group_size {
+            let dst = acc_base.add(g * head_dim + i);
+            let vw = vdupq_n_f32(weights[g]);
+            vst1q_f32(dst, vfmaq_f32(vld1q_f32(dst), v, vw));
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_kv_slot_f16_avx2(slot: *const u8, q: *const f32, head_dim: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut i = 0usize;
+    while i + 16 <= head_dim {
+        let k0 = _mm256_cvtph_ps(_mm_loadu_si128(slot.add(i * 2).cast()));
+        let k1 = _mm256_cvtph_ps(_mm_loadu_si128(slot.add((i + 8) * 2).cast()));
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i)), k0, a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i + 8)), k1, a1);
+        i += 16;
+    }
+    while i + 8 <= head_dim {
+        let k0 = _mm256_cvtph_ps(_mm_loadu_si128(slot.add(i * 2).cast()));
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q.add(i)), k0, a0);
+        i += 8;
+    }
+    let sum = _mm256_add_ps(a0, a1);
+    let r = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps::<1>(sum));
+    let r = _mm_hadd_ps(r, r);
+    let mut acc = _mm_cvtss_f32(_mm_hadd_ps(r, r));
+    while i < head_dim {
+        let bits = u16::from_le_bytes([*slot.add(2 * i), *slot.add(2 * i + 1)]);
+        acc += *q.add(i) * f16_to_f32(bits);
+        i += 1;
+    }
+    acc
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn accum_kv_slot_f16_avx2(slot: *const u8, weight: f32, acc: *mut f32, head_dim: usize) {
+    use std::arch::x86_64::*;
+    let vw = _mm256_set1_ps(weight);
+    let mut i = 0usize;
+    while i + 8 <= head_dim {
+        let v = _mm256_cvtph_ps(_mm_loadu_si128(slot.add(i * 2).cast()));
+        let cur = _mm256_loadu_ps(acc.add(i));
+        _mm256_storeu_ps(acc.add(i), _mm256_fmadd_ps(v, vw, cur));
+        i += 8;
+    }
+    while i < head_dim {
+        let bits = u16::from_le_bytes([*slot.add(2 * i), *slot.add(2 * i + 1)]);
+        *acc.add(i) += weight * f16_to_f32(bits);
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn dot_kv_slot_f16_group_avx2(
+    slot: *const u8,
+    q_base: *const f32,
+    head_dim: usize,
+    group_size: usize,
+    dots_out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    if !head_dim.is_multiple_of(16) || group_size > 16 {
+        for (g, out_slot) in dots_out.iter_mut().enumerate().take(group_size) {
+            *out_slot = dot_kv_slot_f16_avx2(slot, q_base.add(g * head_dim), head_dim);
+        }
+        return;
+    }
+    let mut a0 = [_mm256_setzero_ps(); 16];
+    let mut a1 = [_mm256_setzero_ps(); 16];
+    for i in (0..head_dim).step_by(16) {
+        let k0 = _mm256_cvtph_ps(_mm_loadu_si128(slot.add(i * 2).cast()));
+        let k1 = _mm256_cvtph_ps(_mm_loadu_si128(slot.add((i + 8) * 2).cast()));
+        for g in 0..group_size {
+            let qp = q_base.add(g * head_dim + i);
+            a0[g] = _mm256_fmadd_ps(_mm256_loadu_ps(qp), k0, a0[g]);
+            a1[g] = _mm256_fmadd_ps(_mm256_loadu_ps(qp.add(8)), k1, a1[g]);
+        }
+    }
+    for g in 0..group_size {
+        let sum = _mm256_add_ps(a0[g], a1[g]);
+        let r = _mm_add_ps(_mm256_castps256_ps128(sum), _mm256_extractf128_ps::<1>(sum));
+        let r = _mm_hadd_ps(r, r);
+        dots_out[g] = _mm_cvtss_f32(_mm_hadd_ps(r, r));
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+unsafe fn accum_kv_slot_f16_group_avx2(
+    slot: *const u8,
+    weights: &[f32],
+    acc_base: *mut f32,
+    head_dim: usize,
+    group_size: usize,
+) {
+    use std::arch::x86_64::*;
+    let mut i = 0usize;
+    while i + 8 <= head_dim {
+        let v = _mm256_cvtph_ps(_mm_loadu_si128(slot.add(i * 2).cast()));
+        for (g, &wt) in weights.iter().enumerate().take(group_size) {
+            let dst = acc_base.add(g * head_dim + i);
+            let vw = _mm256_set1_ps(wt);
+            _mm256_storeu_ps(dst, _mm256_fmadd_ps(v, vw, _mm256_loadu_ps(dst)));
+        }
+        i += 8;
+    }
+    while i < head_dim {
+        let bits = u16::from_le_bytes([*slot.add(2 * i), *slot.add(2 * i + 1)]);
+        let fv = f16_to_f32(bits);
+        for (g, &wt) in weights.iter().enumerate().take(group_size) {
+            let dst = acc_base.add(g * head_dim + i);
+            *dst += wt * fv;
+        }
+        i += 1;
+    }
+}
+
 #[inline]
 fn dot_kv_slot(dtype: KvCacheDtype, slot: &[u8], q_head: &[f32], head_dim: usize) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if dtype == KvCacheDtype::F16
+        && q_head.len() == head_dim
+        && crate::kernels_x86::has_avx2_fma()
+        && std::arch::is_x86_feature_detected!("f16c")
+    {
+        assert!(head_dim * 2 <= slot.len());
+        return unsafe { dot_kv_slot_f16_avx2(slot.as_ptr(), q_head.as_ptr(), head_dim) };
+    }
     #[cfg(target_arch = "aarch64")]
     if dtype == KvCacheDtype::F16 && head_dim.is_multiple_of(16) && q_head.len() == head_dim {
         assert!(head_dim <= slot.len() / 2);
@@ -505,6 +711,16 @@ fn dot_kv_slot(dtype: KvCacheDtype, slot: &[u8], q_head: &[f32], head_dim: usize
 
 #[inline]
 fn accum_kv_slot(dtype: KvCacheDtype, slot: &[u8], weight: f32, acc: &mut [f32], head_dim: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if dtype == KvCacheDtype::F16
+        && acc.len() == head_dim
+        && crate::kernels_x86::has_avx2_fma()
+        && std::arch::is_x86_feature_detected!("f16c")
+    {
+        assert!(head_dim * 2 <= slot.len());
+        unsafe { accum_kv_slot_f16_avx2(slot.as_ptr(), weight, acc.as_mut_ptr(), head_dim) };
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     if dtype == KvCacheDtype::F16 && head_dim.is_multiple_of(4) && acc.len() == head_dim {
         assert!(head_dim <= slot.len() / 2);
@@ -581,6 +797,155 @@ fn accum_weighted_f32(acc: &mut [f32], v: &[f32], weight: f32) {
 // The Windows F16 flash path rounds the query once and retains a half
 // accumulator across positions. Perform products in F32 and narrow on store.
 #[cfg(target_arch = "x86_64")]
+#[inline]
+fn attention_exp(x: f32) -> f32 {
+    #[cfg(windows)]
+    {
+        crate::ops::windows_math::exp(x)
+    }
+    #[cfg(not(windows))]
+    x.exp()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+unsafe fn half_attention_group_x86(
+    kv: &KvCache,
+    layer: usize,
+    kvh: usize,
+    q_group: &[f32],
+    head_dim: usize,
+    group_size: usize,
+    limit: usize,
+    scale: f32,
+    out_ptr: *mut f32,
+) {
+    use std::arch::x86_64::*;
+    debug_assert!(head_dim <= 128 && group_size <= 8 && head_dim.is_multiple_of(16));
+    let mut query = [[0u16; 128]; 8];
+    let mut sum = [[0u16; 128]; 8];
+    let mut peak = [f32::NEG_INFINITY; 8];
+    let mut denom = [0.0f32; 8];
+
+    for g in 0..group_size {
+        let qp = q_group.as_ptr().add(g * head_dim);
+        for i in (0..head_dim).step_by(8) {
+            _mm_storeu_si128(
+                query[g].as_mut_ptr().add(i).cast(),
+                _mm256_cvtps_ph::<0>(_mm256_loadu_ps(qp.add(i))),
+            );
+        }
+    }
+
+    let stride_u16 = head_dim * 2;
+    for t in 0..limit {
+        let off = kv.slot_offset(layer, kvh, t);
+        let keys = kv.k_buf.as_ptr().add(off);
+        let values = kv.v_buf.as_ptr().add(off);
+        let mut p0 = [_mm256_setzero_ps(); 8];
+        let mut p1 = [_mm256_setzero_ps(); 8];
+        let mut p2 = [_mm256_setzero_ps(); 8];
+        let mut p3 = [_mm256_setzero_ps(); 8];
+
+        let mut i = 0usize;
+        while i + 32 <= head_dim {
+            let k0 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add(i * 2).cast()));
+            let k1 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 8) * 2).cast()));
+            let k2 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 16) * 2).cast()));
+            let k3 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 24) * 2).cast()));
+            for g in 0..group_size {
+                let qp = query[g].as_ptr().add(i);
+                p0[g] = _mm256_fmadd_ps(k0, _mm256_cvtph_ps(_mm_loadu_si128(qp.cast())), p0[g]);
+                p1[g] = _mm256_fmadd_ps(
+                    k1,
+                    _mm256_cvtph_ps(_mm_loadu_si128(qp.add(8).cast())),
+                    p1[g],
+                );
+                p2[g] = _mm256_fmadd_ps(
+                    k2,
+                    _mm256_cvtph_ps(_mm_loadu_si128(qp.add(16).cast())),
+                    p2[g],
+                );
+                p3[g] = _mm256_fmadd_ps(
+                    k3,
+                    _mm256_cvtph_ps(_mm_loadu_si128(qp.add(24).cast())),
+                    p3[g],
+                );
+            }
+            i += 32;
+        }
+        while i < head_dim {
+            let k0 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add(i * 2).cast()));
+            let k1 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 8) * 2).cast()));
+            for g in 0..group_size {
+                let qp = query[g].as_ptr().add(i);
+                p0[g] = _mm256_fmadd_ps(k0, _mm256_cvtph_ps(_mm_loadu_si128(qp.cast())), p0[g]);
+                p1[g] = _mm256_fmadd_ps(
+                    k1,
+                    _mm256_cvtph_ps(_mm_loadu_si128(qp.add(8).cast())),
+                    p1[g],
+                );
+            }
+            i += 16;
+        }
+
+        let mut shifts = [1.0f32; 8];
+        let mut ws = [0.0f32; 8];
+        for g in 0..group_size {
+            let r = _mm256_add_ps(_mm256_add_ps(p0[g], p2[g]), _mm256_add_ps(p1[g], p3[g]));
+            let r = _mm_add_ps(_mm256_castps256_ps128(r), _mm256_extractf128_ps::<1>(r));
+            let r = _mm_hadd_ps(r, r);
+            let score = scale * _mm_cvtss_f32(_mm_hadd_ps(r, r));
+            let (shift, w) = if score > peak[g] {
+                let sh = attention_exp(peak[g] - score);
+                peak[g] = score;
+                (sh, 1.0)
+            } else {
+                (1.0, attention_exp(score - peak[g]))
+            };
+            denom[g] = denom[g].mul_add(shift, w);
+            shifts[g] = shift;
+            ws[g] = w;
+        }
+
+        for i in (0..head_dim).step_by(8) {
+            let val = _mm256_cvtph_ps(_mm_loadu_si128(values.add(i * 2).cast()));
+            for g in 0..group_size {
+                let dst = sum[g].as_mut_ptr().add(i).cast::<__m128i>();
+                let mut cur = _mm256_cvtph_ps(_mm_loadu_si128(dst));
+                if shifts[g] != 1.0 {
+                    cur = _mm256_cvtph_ps(_mm256_cvtps_ph::<0>(_mm256_mul_ps(
+                        cur,
+                        _mm256_set1_ps(shifts[g]),
+                    )));
+                }
+                _mm_storeu_si128(
+                    dst,
+                    _mm256_cvtps_ph::<0>(_mm256_fmadd_ps(val, _mm256_set1_ps(ws[g]), cur)),
+                );
+            }
+        }
+    }
+    let _ = stride_u16;
+
+    for g in 0..group_size {
+        let inv = if denom[g] > 0.0 { 1.0 / denom[g] } else { 0.0 };
+        let vinv = _mm256_set1_ps(inv);
+        let dst = out_ptr.add(g * head_dim);
+        for i in (0..head_dim).step_by(8) {
+            _mm256_storeu_ps(
+                dst.add(i),
+                _mm256_mul_ps(
+                    _mm256_cvtph_ps(_mm_loadu_si128(sum[g].as_ptr().add(i).cast())),
+                    vinv,
+                ),
+            );
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn half_attention(
     kv: &KvCache,
@@ -623,14 +988,13 @@ unsafe fn half_attention(
         let r = _mm_add_ps(_mm256_castps256_ps128(r), _mm256_extractf128_ps::<1>(r));
         let r = _mm_hadd_ps(r, r);
         let score = scale * _mm_cvtss_f32(_mm_hadd_ps(r, r));
-        let shift = if score > peak {
-            let v = (peak - score).exp();
+        let (shift, w) = if score > peak {
+            let shift = attention_exp(peak - score);
             peak = score;
-            v
+            (shift, 1.0)
         } else {
-            1.0
+            (1.0, attention_exp(score - peak))
         };
-        let w = (score - peak).exp();
         denom = denom.mul_add(shift, w);
         for i in (0..n).step_by(8) {
             let dst = sum.as_mut_ptr().add(i).cast::<__m128i>();
@@ -672,6 +1036,22 @@ pub fn tiled_gqa_attention(
     out: &mut [f32],
     pool: Option<&ClusterPool>,
 ) -> Result<(), KvCacheError> {
+    tiled_gqa_attention_weighted(kv, layer, q, start_pos, m_rows, n_heads, out, pool, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tiled_gqa_attention_weighted(
+    kv: &KvCache,
+    layer: usize,
+    q: &[f32],
+    start_pos: usize,
+    m_rows: usize,
+    n_heads: usize,
+    out: &mut [f32],
+    pool: Option<&ClusterPool>,
+    core_weights: Option<&[u32]>,
+) -> Result<(), KvCacheError> {
+    let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::Attn);
     if m_rows == 0 {
         return Ok(());
     }
@@ -742,7 +1122,7 @@ pub fn tiled_gqa_attention(
             if kv.dtype == KvCacheDtype::F16
                 && head_dim <= MAX_STACK_HEAD_DIM
                 && head_dim.is_multiple_of(32)
-                && m_rows < PREFILL_TILE_Q
+                && m_rows <= 512
                 && pool.is_some_and(|p| p.is_inference())
                 && crate::kernels_x86::has_avx2_fma()
                 && std::arch::is_x86_feature_detected!("f16c")
@@ -822,10 +1202,289 @@ pub fn tiled_gqa_attention(
         }
     };
 
+    let worker_n = pool.map_or(1, |p| p.worker_count());
+    let total_kv_groups = m_rows * n_kv_heads;
+
+    #[cfg(target_arch = "x86_64")]
+    if kv.dtype == KvCacheDtype::F16
+        && pool.is_some_and(|p| p.is_inference())
+        && m_rows <= 512
+        && group_size > 1
+        && group_size <= 8
+        && head_dim <= 128
+        && head_dim.is_multiple_of(16)
+        && (total_kv_groups >= worker_n * 2 || worker_n <= 1)
+        && crate::kernels_x86::has_avx2_fma()
+        && std::arch::is_x86_feature_detected!("f16c")
+    {
+        let run_half_group = |range: std::ops::Range<usize>| {
+            let out_ptr = out_addr as *mut f32;
+            for item in range {
+                let m = item / n_kv_heads;
+                let kvh = item % n_kv_heads;
+                let causal_limit = start_pos + m + 1;
+                let qh_base = kvh * group_size;
+                let q_off = m * q_stride + qh_base * head_dim;
+                let q_group = &q[q_off..q_off + group_size * head_dim];
+                unsafe {
+                    half_attention_group_x86(
+                        kv,
+                        layer,
+                        kvh,
+                        q_group,
+                        head_dim,
+                        group_size,
+                        causal_limit,
+                        attn_scale,
+                        out_ptr.add(q_off),
+                    );
+                }
+            }
+        };
+        if let Some(p) = pool {
+            if total_kv_groups >= p.worker_count() * 2 {
+                let uniform = [100u32; 64];
+                let w = core_weights.unwrap_or(&uniform[..p.worker_count().clamp(1, 64)]);
+                p.execute_weighted(total_kv_groups, w, |_idx, range| run_half_group(range));
+                return Ok(());
+            }
+        }
+        run_half_group(0..total_kv_groups);
+        return Ok(());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let skip_grouped_for_x86_half = kv.dtype == KvCacheDtype::F16
+        && m_rows <= 512
+        && crate::kernels_x86::has_avx2_fma()
+        && std::arch::is_x86_feature_detected!("f16c");
+    #[cfg(not(target_arch = "x86_64"))]
+    let skip_grouped_for_x86_half = false;
+
+    if !skip_grouped_for_x86_half
+        && group_size > 1
+        && group_size <= 16
+        && head_dim <= MAX_STACK_HEAD_DIM
+        && kv.dtype == KvCacheDtype::F16
+        && m_rows >= PREFILL_TILE_Q
+        && (total_kv_groups >= worker_n * 2 || worker_n <= 1)
+    {
+        #[cfg(target_arch = "x86_64")]
+        let x86_f16_ok =
+            crate::kernels_x86::has_avx2_fma() && std::arch::is_x86_feature_detected!("f16c");
+        let run_kv_group_range = |range: std::ops::Range<usize>| {
+            let out_ptr = out_addr as *mut f32;
+            let mut scores = [[0.0f32; KV_TILE]; 16];
+            let mut acc_group = [0.0f32; 16 * MAX_STACK_HEAD_DIM];
+            let mut running_m = [f32::NEG_INFINITY; 16];
+            let mut running_l = [0.0f32; 16];
+            let mut dots_t = [0.0f32; 16];
+            let mut weights_t = [0.0f32; 16];
+
+            for item in range {
+                let m = item / n_kv_heads;
+                let kvh = item % n_kv_heads;
+                let causal_limit = start_pos + m + 1;
+                let qh_base = kvh * group_size;
+                let q_off = m * q_stride + qh_base * head_dim;
+                let q_group = &q[q_off..q_off + group_size * head_dim];
+
+                for g in 0..group_size {
+                    running_m[g] = f32::NEG_INFINITY;
+                    running_l[g] = 0.0f32;
+                    acc_group[g * head_dim..(g + 1) * head_dim].fill(0.0);
+                }
+
+                let mut t_start = 0usize;
+                while t_start < causal_limit {
+                    let tile_len = (causal_limit - t_start).min(KV_TILE);
+                    let mut tile_max = [f32::NEG_INFINITY; 16];
+
+                    #[allow(clippy::needless_range_loop)]
+                    for offset in 0..tile_len {
+                        let off = kv.slot_offset(layer, kvh, t_start + offset);
+                        let slot = &kv.k_buf[off..off + kv.slot_bytes];
+                        #[cfg(target_arch = "aarch64")]
+                        if std::arch::is_aarch64_feature_detected!("neon") {
+                            unsafe {
+                                dot_kv_slot_f16_group_neon(
+                                    slot,
+                                    q_group.as_ptr(),
+                                    head_dim,
+                                    group_size,
+                                    &mut dots_t,
+                                );
+                            }
+                        } else {
+                            for g in 0..group_size {
+                                dots_t[g] = dot_kv_slot(
+                                    KvCacheDtype::F16,
+                                    slot,
+                                    &q_group[g * head_dim..(g + 1) * head_dim],
+                                    head_dim,
+                                );
+                            }
+                        }
+                        #[cfg(target_arch = "x86_64")]
+                        if x86_f16_ok {
+                            unsafe {
+                                dot_kv_slot_f16_group_avx2(
+                                    slot.as_ptr(),
+                                    q_group.as_ptr(),
+                                    head_dim,
+                                    group_size,
+                                    &mut dots_t,
+                                );
+                            }
+                        } else {
+                            for g in 0..group_size {
+                                dots_t[g] = dot_kv_slot(
+                                    KvCacheDtype::F16,
+                                    slot,
+                                    &q_group[g * head_dim..(g + 1) * head_dim],
+                                    head_dim,
+                                );
+                            }
+                        }
+                        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                        for g in 0..group_size {
+                            dots_t[g] = dot_kv_slot(
+                                KvCacheDtype::F16,
+                                slot,
+                                &q_group[g * head_dim..(g + 1) * head_dim],
+                                head_dim,
+                            );
+                        }
+                        for g in 0..group_size {
+                            let s = dots_t[g] * attn_scale;
+                            scores[g][offset] = s;
+                            if s > tile_max[g] {
+                                tile_max[g] = s;
+                            }
+                        }
+                    }
+
+                    let mut new_m = [0.0f32; 16];
+                    for g in 0..group_size {
+                        new_m[g] = running_m[g].max(tile_max[g]);
+                        let alpha = if running_l[g] > 0.0 {
+                            (running_m[g] - new_m[g]).exp()
+                        } else {
+                            0.0
+                        };
+                        if alpha != 1.0 {
+                            for a in &mut acc_group[g * head_dim..(g + 1) * head_dim] {
+                                *a *= alpha;
+                            }
+                        }
+                        running_l[g] *= alpha;
+                        running_m[g] = new_m[g];
+                    }
+
+                    #[allow(clippy::needless_range_loop)]
+                    for offset in 0..tile_len {
+                        for g in 0..group_size {
+                            let p = (scores[g][offset] - new_m[g]).exp();
+                            weights_t[g] = p;
+                            running_l[g] += p;
+                        }
+                        let off = kv.slot_offset(layer, kvh, t_start + offset);
+                        let slot = &kv.v_buf[off..off + kv.slot_bytes];
+                        #[cfg(target_arch = "aarch64")]
+                        if std::arch::is_aarch64_feature_detected!("neon") {
+                            unsafe {
+                                accum_kv_slot_f16_group_neon(
+                                    slot,
+                                    &weights_t,
+                                    acc_group.as_mut_ptr(),
+                                    head_dim,
+                                    group_size,
+                                );
+                            }
+                        } else {
+                            for g in 0..group_size {
+                                accum_kv_slot(
+                                    KvCacheDtype::F16,
+                                    slot,
+                                    weights_t[g],
+                                    &mut acc_group[g * head_dim..(g + 1) * head_dim],
+                                    head_dim,
+                                );
+                            }
+                        }
+                        #[cfg(target_arch = "x86_64")]
+                        if x86_f16_ok {
+                            unsafe {
+                                accum_kv_slot_f16_group_avx2(
+                                    slot.as_ptr(),
+                                    &weights_t,
+                                    acc_group.as_mut_ptr(),
+                                    head_dim,
+                                    group_size,
+                                );
+                            }
+                        } else {
+                            for g in 0..group_size {
+                                accum_kv_slot(
+                                    KvCacheDtype::F16,
+                                    slot,
+                                    weights_t[g],
+                                    &mut acc_group[g * head_dim..(g + 1) * head_dim],
+                                    head_dim,
+                                );
+                            }
+                        }
+                        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                        for g in 0..group_size {
+                            accum_kv_slot(
+                                KvCacheDtype::F16,
+                                slot,
+                                weights_t[g],
+                                &mut acc_group[g * head_dim..(g + 1) * head_dim],
+                                head_dim,
+                            );
+                        }
+                    }
+
+                    t_start += tile_len;
+                }
+
+                for g in 0..group_size {
+                    let inv_l = if running_l[g] > 0.0 {
+                        1.0f32 / running_l[g]
+                    } else {
+                        0.0
+                    };
+                    unsafe {
+                        let dst = std::slice::from_raw_parts_mut(
+                            out_ptr.add(q_off + g * head_dim),
+                            head_dim,
+                        );
+                        let src = &acc_group[g * head_dim..(g + 1) * head_dim];
+                        for (d, &a) in dst.iter_mut().zip(src.iter()) {
+                            *d = a * inv_l;
+                        }
+                    }
+                }
+            }
+        };
+
+        if let Some(p) = pool {
+            if total_kv_groups >= p.worker_count() * 2 {
+                let uniform = [100u32; 64];
+                let w = core_weights.unwrap_or(&uniform[..p.worker_count().clamp(1, 64)]);
+                p.execute_weighted(total_kv_groups, w, |_idx, range| run_kv_group_range(range));
+                return Ok(());
+            }
+        }
+        run_kv_group_range(0..total_kv_groups);
+        return Ok(());
+    }
+
     if let Some(p) = pool {
         if total_heads >= p.worker_count() * 2 {
             let uniform = [100u32; 64];
-            let w = &uniform[..p.worker_count().clamp(1, 64)];
+            let w = core_weights.unwrap_or(&uniform[..p.worker_count().clamp(1, 64)]);
             p.execute_weighted(total_heads, w, |_idx, range| run_head_range(range));
             return Ok(());
         }

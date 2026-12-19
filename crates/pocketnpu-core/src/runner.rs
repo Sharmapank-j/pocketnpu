@@ -372,12 +372,19 @@ impl<'a> InferenceRuntime<'a> {
         let model = TransformerModel::bind(mapped, pack)?;
         let tokenizer = Tokenizer::from_gguf_data(tok_data)?;
         // Configure cluster pools directly from calibrated ClusterExecutionPlan.
-        let prefill_cores: Vec<usize> = plan
+        let mut prefill_cores: Vec<usize> = plan
             .prefill_shares
             .iter()
             .filter(|s| s.weight_permille > 0)
             .map(|s| s.core_id)
             .collect();
+        if let Ok(raw) = std::env::var("POCKETNPU_PREFILL_THREADS") {
+            if let Ok(limit) = raw.trim().parse::<usize>() {
+                if limit > 0 && limit < prefill_cores.len() {
+                    prefill_cores.truncate(limit);
+                }
+            }
+        }
         let prefill_weights: Vec<u32> = plan
             .prefill_shares
             .iter()
@@ -649,10 +656,17 @@ impl<'a> InferenceRuntime<'a> {
                 &hw.memory,
                 MemoryGatePolicy::Safe,
             )?;
+            let max_prefill_batch = if hw.memory.available_kib >= 1_500_000 {
+                512
+            } else if hw.memory.available_kib >= 1_000_000 {
+                256
+            } else {
+                PREFILL_TILE_Q.max(1)
+            };
             let batch_cap = if persistent_mode {
                 PREFILL_TILE_Q.max(1)
             } else {
-                prompt_ids.len().clamp(1, PREFILL_TILE_Q)
+                prompt_ids.len().clamp(1, max_prefill_batch)
             };
             *slot = Some(PrefixKvState {
                 model_fingerprint: model_fp,
@@ -691,7 +705,22 @@ impl<'a> InferenceRuntime<'a> {
         let mut reader = crate::scheduler::ThermalReader::start(&thermal_ctrl);
         let mut cooldown_decode_pool: Option<ClusterPool> = None;
 
+        // On desktop x86-64 CPUs, waking SMT siblings / extra guest vCPUs only pays off
+        // when enough prompt tokens can share each matrix tile.
+        let smt_prefill = cfg!(all(
+            any(windows, target_os = "linux"),
+            target_arch = "x86_64"
+        )) && !plan.calibration_applied
+            && hw
+                .cpu
+                .clusters
+                .iter()
+                .all(|c| c.role == pocketnpu_hw::cpu::ClusterRole::Uniform)
+            && prefill_pool
+                .as_ref()
+                .is_some_and(|p| p.worker_count() > plan.decode_cores.len());
         let wide_prefill = suffix_len > 1
+            && (!smt_prefill || suffix_len >= 32)
             && prefill_pool
                 .as_ref()
                 .is_some_and(|p| !p.narrow_k_quant_decode || suffix_len >= 32)
@@ -699,7 +728,7 @@ impl<'a> InferenceRuntime<'a> {
         let (pp_pool, pp_weights, primary_core) = if wide_prefill || decode_pool.is_none() {
             (
                 prefill_pool.as_ref(),
-                Some(prefill_weights.as_slice()),
+                (!smt_prefill).then_some(prefill_weights.as_slice()),
                 plan.prefill_shares
                     .iter()
                     .find(|s| s.weight_permille > 0)
@@ -768,6 +797,7 @@ impl<'a> InferenceRuntime<'a> {
 
         let mut affinity = DecodeAffinity::bind(plan.decode_cores.first());
         let mut evicted = false;
+        crate::stage_profile::set_decode_phase(true);
         let t_decode_start = Instant::now();
         let mut decode_forward_steps = 0usize;
         for step in 0..config.max_tokens {
@@ -859,6 +889,12 @@ impl<'a> InferenceRuntime<'a> {
 
         let decode_elapsed = t_decode_start.elapsed().as_secs_f64();
         let decode_ms = decode_elapsed * 1000.0;
+        crate::stage_profile::finish_and_print_stderr(
+            evaluated_prompt_tokens,
+            decode_forward_steps,
+            prefill_ms,
+            decode_ms,
+        );
         let decode_tok_per_sec = if decode_elapsed > 0.0 && decode_forward_steps > 0 {
             decode_forward_steps as f64 / decode_elapsed
         } else {

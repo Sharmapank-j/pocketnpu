@@ -133,17 +133,27 @@ def compare_pair(left, right):
     runs = {r["engine"]: r for r in (left, right)}
     engine, reference = runs["PocketNPU"], runs["llama.cpp"]
     a, b = engine["text"], reference["text"]
+    # llama-completion appends a display marker on early EOS. Preserve the
+    # original output in runs and only exclude the marker when both engines
+    # stopped early at the same step. Never trim arbitrary generated suffixes.
+    eos = (engine["stop"] == "eos" and b.endswith(" [end of text]")
+           and engine["generated_tokens"] == reference["decode_steps"]
+           and reference["decode_steps"] < engine["requested_output"] - 1)
+    if eos:
+        b = b.removesuffix(" [end of text]").rstrip()
     prefix = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
     # A full-length greedy run performs one fewer decode than emitted tokens.
     same_work = (engine["prompt_tokens"] == reference["prompt_tokens"]
                  and engine["stop"] == "max_tokens"
                  and engine["generated_tokens"] == engine["requested_output"]
                  and engine["generated_tokens"] - 1 == reference["decode_steps"])
+    equal_steps = same_work or (eos and engine["prompt_tokens"] == reference["prompt_tokens"])
     return dict(pair=engine["pair"], matched_text=a == b, equal_full_workload=same_work,
+                matched_early_eos=eos, equal_decode_steps=equal_steps,
                 shared_characters=prefix, first_difference=None if a == b else prefix,
                 pocketnpu_next=a[prefix:prefix+32], llama_next=b[prefix:prefix+32],
                 decode_ratio=engine["decode_tps"] / reference["decode_tps"]
-                if same_work and reference["decode_tps"] > 0 else None)
+                if equal_steps and reference["decode_tps"] > 0 else None)
 
 
 def main():

@@ -11,16 +11,21 @@ $env:RUSTFLAGS = "--remap-path-prefix=$HOME=/build"
 cargo build --release --locked -p pocketnpu-cli -p pocketnpu-jni
 cargo build --release --locked --target aarch64-linux-android -p pocketnpu-cli
 powershell -ExecutionPolicy Bypass -File scripts/build_android_engine.ps1
-powershell -ExecutionPolicy Bypass -File scripts/build_android_apk.ps1 -EngineAar android/build/engine/pocketnpu-engine-0.1.0.aar
+powershell -ExecutionPolicy Bypass -File scripts/build_android_apk.ps1 -EngineAar android/build/engine/pocketnpu-engine-0.1.1.aar
 python scripts/package_release.py
 ```
 
 Check the APK signer with apksigner before publishing. The existing sideload signing certificate SHA-256 is `03761b2c4bb747ed373d9d678e2444632f207954185b2d1fc03d5e90b1d87b22`. A newly generated local key cannot update that app. Keep signing material private.
 
-The packaging step validates the two Android payloads and writes to `target/distributions/v0.1.0/`.
+The packaging step validates the two Android payloads and writes to `target/distributions/v0.1.1/`.
 
 - `app/` contains the signed APK and its checksum.
 - `engine/` contains the AAR, its checksum, two SDK ZIPs and two CLI ZIPs.
 - The root contains SHA256SUMS and NOTICE.txt. Checksums use flat filenames for GitHub's release downloads.
 
-Upload only those files to the corresponding GitHub tag. A version tag triggers the CLI container workflow. After the AAR is public, dispatch the Android SDK workflow with the version and AAR digest. Check both package jobs and the public download digests.
+## GitHub release
+
+1. Push the versioned source to main. Check the Linux, Windows and Android jobs in Engine and app checks. Pull requests run the same checks with read-only repository access. The Windows runner creates a disposable test signing key. Its APK stays on that runner.
+2. Run `python scripts/verify_release.py target/distributions/v0.1.1 0.1.1` locally. Verify the APK certificate above. Create the version tag on the tested commit and stage all ten files as flat downloads on a draft GitHub release. Exclude keys, local models and build directories.
+3. Check uploaded sizes and SHA-256 digests against the staged files, then publish the draft. Publication triggers both package workflows. The container workflow checks the version, runs the CLI self-test and pushes the same image. The Android workflow validates the ten downloads, signer and bundled engine before publishing the AAR to GitHub Packages.
+4. Check both workflows and the public download links. For a failed job, rerun that job or dispatch its workflow from main with the existing tag for the container, or the bare version and verified AAR SHA-256 for Android. Check for an existing package version before retrying.

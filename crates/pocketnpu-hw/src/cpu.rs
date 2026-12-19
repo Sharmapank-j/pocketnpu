@@ -475,18 +475,30 @@ pub fn build_clusters(cores: &[CpuCoreInfo]) -> Vec<CpuCluster> {
             .then_with(|| a.cluster_id.cmp(&b.cluster_id))
     });
 
-    match clusters.len() {
-        0 | 1 => {}
-        2 => {
-            clusters[0].role = ClusterRole::Big;
-            clusters[1].role = ClusterRole::Little;
-        }
-        n => {
-            clusters[0].role = ClusterRole::Big;
-            for mid in &mut clusters[1..(n - 1)] {
-                mid.role = ClusterRole::Mid;
+    // Only mark big/mid/little when clusters actually differ in capability,
+    // frequency, or microarchitecture. Virtualized/CCX topologies (e.g., WSL2)
+    // expose per-core cluster IDs with identical capacity and no max freq.
+    let heterogeneous = clusters.len() > 1
+        && clusters.iter().any(|c| {
+            c.capacity_per_core != clusters[0].capacity_per_core
+                || c.max_freq_khz != clusters[0].max_freq_khz
+                || c.microarch != clusters[0].microarch
+        });
+
+    if heterogeneous {
+        match clusters.len() {
+            0 | 1 => {}
+            2 => {
+                clusters[0].role = ClusterRole::Big;
+                clusters[1].role = ClusterRole::Little;
             }
-            clusters[n - 1].role = ClusterRole::Little;
+            n => {
+                clusters[0].role = ClusterRole::Big;
+                for mid in &mut clusters[1..(n - 1)] {
+                    mid.role = ClusterRole::Mid;
+                }
+                clusters[n - 1].role = ClusterRole::Little;
+            }
         }
     }
 
@@ -596,5 +608,25 @@ CPU part\t: 0xd41";
         assert_eq!(clusters[1].role, ClusterRole::Little);
         assert_eq!(clusters[1].microarch, "ARM Cortex-A55");
         assert_eq!(clusters[1].core_ids, vec![0, 1]);
+    }
+
+    #[test]
+    fn keeps_identical_multi_cluster_cores_uniform() {
+        let cores: Vec<CpuCoreInfo> = (0..4)
+            .map(|id| CpuCoreInfo {
+                id,
+                cluster_id: id / 2,
+                implementer: None,
+                part: None,
+                microarch: "13th Gen Intel(R) Core(TM) i5-13450HX".to_string(),
+                capacity: Some(ARM_CPU_CAPACITY_SCALE),
+                min_freq_khz: None,
+                max_freq_khz: None,
+                current_governor: None,
+            })
+            .collect();
+        let clusters = build_clusters(&cores);
+        assert_eq!(clusters.len(), 2);
+        assert!(clusters.iter().all(|c| c.role == ClusterRole::Uniform));
     }
 }

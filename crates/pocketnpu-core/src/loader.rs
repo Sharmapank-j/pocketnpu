@@ -177,6 +177,16 @@ impl MappingBacking {
         #[cfg(not(unix))]
         false
     }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn advise_willneed_all(&self) {
+        let Self::Mmap { ptr, len } = *self;
+        if len > 0 {
+            unsafe {
+                libc::madvise(ptr, len, libc::MADV_WILLNEED);
+            }
+        }
+    }
 }
 
 /// OOM-gated, zero-copy memory-mapped GGUF model file.
@@ -234,6 +244,10 @@ impl MappedGgufFile {
         Self::check_budget(gated_bytes, mem, policy)?;
 
         let backing = map_file_backing(&mut file, file_len as usize)?;
+        #[cfg(target_os = "linux")]
+        if (file_len / 1024) <= (mem.safe_model_budget_kib / 2).max(1) {
+            backing.advise_willneed_all();
+        }
         Ok(Self::from_parts(meta, backing))
     }
 

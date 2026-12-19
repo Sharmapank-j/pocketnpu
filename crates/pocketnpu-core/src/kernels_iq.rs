@@ -161,7 +161,14 @@ pub fn vec_dot_q5_0_q8_0(w_raw: &[u8], act: &[Q8_0ActivationBlock], cols: usize)
         }
         unsafe { vec_dot_q5_0_q8_0_neon(w_raw, act, cols) }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            return unsafe { crate::kernels_x86::vec_dot_q5_0_q8_0_avx2(w_raw, act, cols) };
+        }
+        vec_dot_q5_0_q8_0_scalar(w_raw, act, cols)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     vec_dot_q5_0_q8_0_scalar(w_raw, act, cols)
 }
 

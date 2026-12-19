@@ -1,0 +1,74 @@
+name: Engine and app checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  engine:
+    name: Rust and CLI (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install stable Rust
+        shell: bash
+        run: |
+          toolchain=stable
+          if [[ "$RUNNER_OS" == Windows ]]; then toolchain=stable-x86_64-pc-windows-gnu; fi
+          rustup toolchain install "$toolchain" --profile minimal --component clippy,rustfmt
+          rustup override set "$toolchain"
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --locked --workspace
+      - run: python scripts/test_compare.py
+      - run: cargo run --locked -p pocketnpu-cli -- run --self-test --max-tokens 8
+
+  android:
+    name: Android ARM64 library and chat app
+    runs-on: windows-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare Android tools
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --target aarch64-linux-android
+          rustup override set stable
+          & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" "platforms;android-35" "build-tools;35.0.0"
+      - run: cargo clippy --target aarch64-linux-android --workspace --all-targets --locked -- -D warnings
+      - name: Build standalone AAR and assemble test APK
+        run: |
+          ./scripts/build_android_engine.ps1
+          $aar = Get-ChildItem android/build/engine/*.aar
+          if (@($aar).Count -ne 1) { throw "Expected a single SDK archive" }
+          ./scripts/build_android_apk.ps1 -EngineAar $aar.FullName
+      - name: Check SDK and app separation
+        run: |
+          $jar = 'android/build/app/pocketnpu-engine.jar'
+          $sdk = "$env:ANDROID_HOME/platforms/android-35/android.jar"
+          javac -encoding UTF-8 -cp "$jar;$sdk" -d target/java-tests android/tests/PocketNpuAndroidTests.java
+          if ($LASTEXITCODE) { exit 1 }
+          java -cp "target/java-tests;$jar;$sdk" com.pocketnpu.tests.PocketNpuAndroidTests --host

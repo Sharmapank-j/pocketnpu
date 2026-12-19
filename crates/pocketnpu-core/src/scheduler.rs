@@ -366,18 +366,49 @@ impl ClusterExecutionPlan {
                 }
                 _ => {
                     if let Some(primary) = hw.cpu.clusters.first() {
-                        decode_cores.extend_from_slice(&primary.core_ids);
+                        if primary.role == ClusterRole::Uniform {
+                            for cluster in hw
+                                .cpu
+                                .clusters
+                                .iter()
+                                .filter(|c| c.role == ClusterRole::Uniform)
+                            {
+                                decode_cores.extend_from_slice(&cluster.core_ids);
+                            }
+                        } else {
+                            decode_cores.extend_from_slice(&primary.core_ids);
+                        }
                     }
                 }
             }
         }
 
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        if bench.is_none() && !thermally_throttled && hw.cpu.clusters.len() == 1 {
-            if let Some(cores) = crate::pool::performance_cores(&decode_cores) {
+        let performance_threads =
+            if bench.is_none() && !thermally_throttled && hw.cpu.clusters.len() == 1 {
+                crate::pool::performance_cores(&decode_cores).map(|(cores, threads)| {
+                    decode_cores = cores;
+                    threads
+                })
+            } else {
+                None
+            };
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let performance_threads = if bench.is_none()
+            && !thermally_throttled
+            && hw
+                .cpu
+                .clusters
+                .iter()
+                .all(|c| c.role == ClusterRole::Uniform)
+        {
+            crate::pool::linux_allowed_x86_threads(&decode_cores).map(|(cores, threads)| {
                 decode_cores = cores;
-            }
-        }
+                threads
+            })
+        } else {
+            None
+        };
         let max_decode_threads = decode_cores.len().max(1);
 
         let measured_ratio = bench.and_then(|b| b.calibration.recommended_big_little_ratio);
@@ -406,14 +437,12 @@ impl ClusterExecutionPlan {
             }
         }
 
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        if bench.is_none()
-            && !thermally_throttled
-            && hw.cpu.clusters.len() == 1
-            && decode_cores.len() >= 2
-        {
-            prefill_raw.retain(|(id, _, _)| decode_cores.contains(id));
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(threads) = performance_threads {
+            prefill_raw.retain(|(id, _, _)| threads.contains(id));
         }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let _ = performance_threads;
         let prefill_shares = normalize_prefill_shares(prefill_raw);
 
         let weight_layout = if hw.cpu.isa.dotprod {

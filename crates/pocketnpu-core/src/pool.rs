@@ -12,7 +12,10 @@ use std::thread::{self, JoinHandle};
 
 use serde::Serialize;
 
-const SPIN_PAUSE_ITERS: u32 = 4096;
+#[cfg(target_arch = "aarch64")]
+const SPIN_PAUSE_ITERS: u32 = 32_768;
+#[cfg(not(target_arch = "aarch64"))]
+const SPIN_PAUSE_ITERS: u32 = 4_096;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PoolAffinityStats {
@@ -461,11 +464,11 @@ unsafe extern "system" {
     ) -> i32;
 }
 
-// One representative per physical performance core. On hybrid CPUs an
-// equal split over SMT siblings and efficiency cores stalls each barrier.
-// Leave custom, restricted and multi-group plans alone.
+// Return one logical CPU per performance core for single-token decode
+// and all performance threads for long prompt tiles. Leave custom,
+// restricted and multi-group plans alone.
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-pub(crate) fn performance_cores(allowed: &[usize]) -> Option<Vec<usize>> {
+pub(crate) fn performance_cores(allowed: &[usize]) -> Option<(Vec<usize>, Vec<usize>)> {
     if allowed.len() > 64 || !allowed.iter().copied().eq(0..allowed.len()) {
         return None;
     }
@@ -507,14 +510,75 @@ pub(crate) fn performance_cores(allowed: &[usize]) -> Option<Vec<usize>> {
     if cpus.iter().all(|c| c.2 == best) {
         return None;
     }
-    let mut seen = [false; 256];
-    let cores: Vec<_> = cpus
-        .into_iter()
-        .filter(|&(_, id, level)| level == best && !std::mem::replace(&mut seen[id as usize], true))
-        .map(|c| c.0)
-        .collect();
-    (cores.len() >= 2).then_some(cores)
+    select_performance_threads(&cpus, best)
 }
+
+#[cfg(any(test, all(target_os = "windows", target_arch = "x86_64")))]
+fn select_performance_threads(
+    cpus: &[(usize, u8, u8)],
+    best: u8,
+) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut seen = [false; 256];
+    let mut cores = Vec::new();
+    let mut threads = Vec::new();
+    for &(cpu, id, class) in cpus {
+        if class != best {
+            continue;
+        }
+        threads.push(cpu);
+        if !std::mem::replace(&mut seen[id as usize], true) {
+            cores.push(cpu);
+        }
+    }
+    (cores.len() >= 2).then_some((cores, threads))
+}
+// On Linux x86-64, respect `sched_getaffinity`, keep one logical CPU per physical
+// core for single-token decode (avoiding SMT contention on bandwidth-bound GEMV),
+// and keep all allowed logical CPUs for wide prompt prefill.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[allow(clippy::unnecessary_cast)]
+pub(crate) fn linux_allowed_x86_threads(cores: &[usize]) -> Option<(Vec<usize>, Vec<usize>)> {
+    let mut allowed = Vec::with_capacity(cores.len());
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of_val(&set), &mut set) != 0 {
+            return None;
+        }
+        for &c in cores {
+            if c < libc::CPU_SETSIZE as usize && libc::CPU_ISSET(c, &set) {
+                allowed.push(c);
+            }
+        }
+    }
+    if allowed.is_empty() {
+        return None;
+    }
+    let mut seen_phys = std::collections::BTreeSet::new();
+    let mut decode = Vec::with_capacity(allowed.len());
+    for &cpu in &allowed {
+        let base = format!("/sys/devices/system/cpu/cpu{cpu}/topology");
+        let pkg = std::fs::read_to_string(format!("{base}/physical_package_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let core_id = std::fs::read_to_string(format!("{base}/core_id"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        match core_id {
+            Some(cid) => {
+                if seen_phys.insert((pkg, cid)) {
+                    decode.push(cpu);
+                }
+            }
+            None => decode.push(cpu),
+        }
+    }
+    if decode.is_empty() {
+        return None;
+    }
+    Some((decode, allowed))
+}
+
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 fn bind_windows(core: usize) -> Option<usize> {
     if core >= usize::BITS as usize {
@@ -566,7 +630,7 @@ pub(crate) struct DecodeAffinity {
     #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
     previous: usize,
     #[cfg(all(
-        target_arch = "aarch64",
+        any(target_arch = "aarch64", target_arch = "x86_64"),
         any(target_os = "android", target_os = "linux")
     ))]
     previous: libc::cpu_set_t,
@@ -577,7 +641,7 @@ impl DecodeAffinity {
     #[allow(clippy::unnecessary_cast)]
     pub(crate) fn bind(core: Option<&usize>) -> Option<Self> {
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         unsafe {
@@ -605,7 +669,7 @@ impl DecodeAffinity {
         #[cfg(not(any(
             all(target_os = "windows", target_arch = "x86_64"),
             all(
-                target_arch = "aarch64",
+                any(target_arch = "aarch64", target_arch = "x86_64"),
                 any(target_os = "android", target_os = "linux")
             )
         )))]
@@ -622,7 +686,7 @@ impl Drop for DecodeAffinity {
             SetThreadAffinityMask(GetCurrentThread(), self.previous);
         }
         #[cfg(all(
-            target_arch = "aarch64",
+            any(target_arch = "aarch64", target_arch = "x86_64"),
             any(target_os = "android", target_os = "linux")
         ))]
         unsafe {
@@ -633,6 +697,23 @@ impl Drop for DecodeAffinity {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hybrid_cpu_selection_keeps_siblings_for_prompt_only() {
+        let topology = [
+            (0, 0, 0),
+            (1, 1, 1),
+            (2, 2, 1),
+            (3, 1, 1),
+            (4, 2, 1),
+            (5, 3, 0),
+        ];
+        assert_eq!(
+            super::select_performance_threads(&topology, 1),
+            Some((vec![1, 2], vec![1, 2, 3, 4]))
+        );
+        assert!(super::select_performance_threads(&topology[..2], 1).is_none());
+    }
+
     use super::*;
 
     #[test]

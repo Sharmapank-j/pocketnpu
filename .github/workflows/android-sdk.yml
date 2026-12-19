@@ -1,43 +1,67 @@
 name: Publish Android SDK
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       version:
-        description: Published SDK version without the v prefix
+        description: Existing release version without the v prefix
         required: true
         type: string
       sha256:
-        description: Verified SHA-256 of the release AAR
+        description: Expected release AAR SHA-256
         required: true
         type: string
+
 permissions:
   contents: read
   packages: write
+
+concurrency:
+  group: sdk-${{ inputs.version || github.event.release.tag_name }}
+  cancel-in-progress: false
+
 jobs:
   publish:
-    if: github.ref == 'refs/heads/main'
+    if: (github.event_name == 'release' && startsWith(github.event.release.tag_name, 'v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     env:
-      VERSION: ${{ inputs.version }}
+      TAG: ${{ github.event.release.tag_name || format('v{0}', inputs.version) }}
       CHECKSUM: ${{ inputs.sha256 }}
     steps:
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
-      - name: Verify release library
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check release downloads and APK signing identity
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          [[ "$VERSION" =~ ^[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.]+)?$ ]]
-          [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]]
-          curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/pocketnpu-engine-$VERSION.aar" -o engine.aar
-          echo "$CHECKSUM  engine.aar" | sha256sum -c -
-          unzip -t engine.aar
-      - name: Publish to GitHub Packages
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[a-zA-Z0-9.]+)?$ ]]
+          version="${TAG#v}"
+          gh release download "$TAG" --dir downloads
+          python scripts/verify_release.py downloads "$version"
+          apk="downloads/pocketnpu-app-$version-android-arm64.apk"
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --print-certs "$apk" | grep -Fx "Signer #1 certificate SHA-256 digest: 03761b2c4bb747ed373d9d678e2444632f207954185b2d1fc03d5e90b1d87b22"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]]
+            echo "$CHECKSUM  downloads/pocketnpu-engine-$version.aar" | sha256sum -c -
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      - name: Publish verified AAR to GitHub Packages
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           mvn -B -ntp org.apache.maven.plugins:maven-deploy-plugin:3.1.4:deploy-file \
             -DrepositoryId=github -Durl="https://maven.pkg.github.com/${GITHUB_REPOSITORY,,}" \
             -DgroupId=com.pocketnpu -DartifactId=pocketnpu-engine -Dversion="$VERSION" \
-            -Dpackaging=aar -Dfile=engine.aar -DgeneratePom=true
+            -Dpackaging=aar -Dfile="downloads/pocketnpu-engine-$VERSION.aar" -DgeneratePom=true

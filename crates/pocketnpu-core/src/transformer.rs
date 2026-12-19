@@ -15,12 +15,12 @@ use crate::kernels::{
     quantize_row_to_gguf_q5_k, quantize_row_to_gguf_q6_k, quantize_row_to_gguf_q8_0,
     quantized_gemm_batch_shared, ActivationScratch, FusedProjection, KernelError,
 };
-use crate::kv_cache::{tiled_gqa_attention, KvCache, KvCacheError};
+use crate::kv_cache::{tiled_gqa_attention_weighted, KvCache, KvCacheError};
 use crate::loader::{LoaderError, MappedGgufFile, MemoryGatePolicy};
 use crate::memory::KvCacheDtype;
 use crate::ops::{
-    add_assign, decode_vec_to_f32, embed_lookup_row, rmsnorm_into, rmsnorm_scalar,
-    rope_apply_ext_batch, silu_mul_inplace, softmax_inplace,
+    add_assign, add_assign_pool, decode_vec_to_f32, embed_lookup_row, rmsnorm_into, rmsnorm_scalar,
+    rope_apply_ext_batch, silu_mul_inplace, silu_mul_inplace_pool, softmax_inplace,
 };
 use crate::pack::{build_pnpu_pack_sidecar, MappedPnpuPack, PackError};
 use crate::pool::ClusterPool;
@@ -224,6 +224,14 @@ impl<'a> LinearWeight<'a> {
         core_weights: Option<&[u32]>,
         backend: Option<&mut B>,
     ) -> Result<(), TransformerError> {
+        let stage = if self.rows > self.cols.saturating_mul(4) {
+            crate::stage_profile::Stage::LmHead
+        } else if self.cols > self.rows {
+            crate::stage_profile::Stage::FfnDown
+        } else {
+            crate::stage_profile::Stage::OProj
+        };
+        let _prof = crate::stage_profile::guard(stage);
         if m_rows > 1 {
             if let Some(gpu) = backend {
                 if gpu
@@ -305,6 +313,13 @@ fn forward_pair_or_triple<B: PrefillGemmBackend + ?Sized>(
     core_weights: Option<&[u32]>,
     backend: Option<&mut B>,
 ) -> Result<(), TransformerError> {
+    let _prof = if weights.len() == 3 {
+        crate::stage_profile::guard(crate::stage_profile::Stage::QkvProj)
+    } else if weights.len() == 2 {
+        crate::stage_profile::guard(crate::stage_profile::Stage::FfnGateUp)
+    } else {
+        None
+    };
     if m_rows > 1 {
         if let Some(gpu) = backend {
             for (w, out) in weights.iter().zip(outs.iter_mut()) {
@@ -821,7 +836,7 @@ impl<'a> TransformerModel<'a> {
 
         kv.append_kv(layer_idx, start_pos, m_rows, k, v)?;
         let attn_out = &mut scratch.attn_out[..q_len];
-        tiled_gqa_attention(
+        tiled_gqa_attention_weighted(
             kv,
             layer_idx,
             q,
@@ -830,6 +845,7 @@ impl<'a> TransformerModel<'a> {
             self.config.n_heads,
             attn_out,
             pool,
+            core_weights,
         )?;
 
         let proj = &mut scratch.proj[..m_rows * d];
@@ -842,7 +858,7 @@ impl<'a> TransformerModel<'a> {
             core_weights,
             backend.as_deref_mut(),
         )?;
-        add_assign(hidden, proj)?;
+        add_assign_pool(hidden, proj, pool)?;
 
         for m in 0..m_rows {
             rmsnorm_into(
@@ -867,7 +883,7 @@ impl<'a> TransformerModel<'a> {
             core_weights,
             backend.as_deref_mut(),
         )?;
-        silu_mul_inplace(gate, up)?;
+        silu_mul_inplace_pool(gate, up, pool, core_weights)?;
         layer.w_down.forward_with_scratch(
             gate,
             m_rows,
@@ -877,7 +893,7 @@ impl<'a> TransformerModel<'a> {
             core_weights,
             backend,
         )?;
-        add_assign(hidden, proj)?;
+        add_assign_pool(hidden, proj, pool)?;
         Ok(())
     }
 
@@ -1959,7 +1975,7 @@ impl RefTransformerFp32 {
 
         kv.append_kv(layer_idx, start_pos, m_rows, &k, &v)?;
         let mut attn_out = vec![0.0f32; m_rows * q_dim];
-        tiled_gqa_attention(
+        crate::kv_cache::tiled_gqa_attention(
             kv,
             layer_idx,
             &q,

@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import shutil
 import statistics
 import subprocess
@@ -17,7 +18,9 @@ def trial(opt, engine, prompt, count):
                 "--max-tokens", str(count), "--ctx", "256", "--temp", "0",
                 "--repeat-penalty", "1", "--kv", "f16", "--json"]
     else:
-        args = [opt.llama, "-t", str(opt.threads), "-tb", str(opt.threads),
+        batch_mask = getattr(opt, "batch_mask", None)
+        batch_threads = int(batch_mask, 16).bit_count() if batch_mask else opt.threads
+        args = [opt.llama, "-t", str(opt.threads), "-tb", str(batch_threads),
                 "-m", opt.model, "-p", prompt, "-n", str(count), "-c", "256", "-ngl", "0",
                 "--device", "none", "--no-op-offload", "--no-kv-offload",
                 "--cache-type-k", "f16", "--cache-type-v", "f16", "--flash-attn", "auto",
@@ -27,6 +30,8 @@ def trial(opt, engine, prompt, count):
             args.append("--no-warmup")
         if opt.cpu_mask:
             args.extend(["-C", opt.cpu_mask, "--cpu-strict", "1"])
+        if batch_mask:
+            args.extend(["-Cb", batch_mask, "--cpu-strict-batch", "1"])
     start = time.perf_counter()
     run = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=240)
     wall = time.perf_counter() - start
@@ -49,6 +54,7 @@ def main():
     parser.add_argument("--llama", default="llama-completion")
     parser.add_argument("--threads", type=int, required=True)
     parser.add_argument("--cpu-mask", help="Optional hexadecimal mask for the reference workers")
+    parser.add_argument("--batch-mask", help="Hex mask for reference prefill, one thread per set bit")
     parser.add_argument("--reference-warmup", action="store_true",
                         help="Allow llama.cpp to warm up inside each process")
     parser.add_argument("--case", choices=[c[0] for c in workloads(True)], help="Only run this workload")
@@ -58,6 +64,9 @@ def main():
     opt = parser.parse_args()
     if min(opt.threads, opt.pairs) < 1:
         parser.error("Thread and pair counts must be positive.")
+    if opt.batch_mask is not None and (not re.fullmatch(r"[0-9a-fA-F]+", opt.batch_mask)
+                                       or int(opt.batch_mask, 16) == 0):
+        parser.error("Use a nonzero hexadecimal batch mask.")
     ref = shutil.which(opt.llama)
     if ref is None:
         parser.error("Reference CLI not found.")
