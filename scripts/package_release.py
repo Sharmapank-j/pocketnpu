@@ -52,6 +52,8 @@ def main():
     shutil.copyfile(BUILD / "app/pocketnpu-app-arm64.apk", apk)
     shutil.copyfile(BUILD / "engine" / aar.name, aar)
     with zipfile.ZipFile(apk) as app, zipfile.ZipFile(aar) as sdk:
+        require(all("\\" not in member.orig_filename for member in app.infolist()
+                    if member.orig_filename.startswith("assets/")), "Nonportable APK asset path")
         require(app.testzip() is None and sdk.testzip() is None, "Corrupt APK or AAR")
         require("classes.dex" in app.namelist() and "classes.dex" not in sdk.namelist(), "Unexpected DEX layout")
         require("proguard.txt" in sdk.namelist(), "Missing JNI consumer rules")

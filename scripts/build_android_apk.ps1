@@ -58,7 +58,7 @@ try {
     $baseApk = "$buildDir\base.apk"
     & $aapt2 compile --dir $resDir -o $resZip
     if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
-    & $aapt2 link -o $baseApk -I $androidJar --manifest $manifest --java $genDir -R $resZip --auto-add-overlay -A "$buildDir\assets"
+    & $aapt2 link -o $baseApk -I $androidJar --manifest $manifest --java $genDir -R $resZip --auto-add-overlay
     if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
     $appJavaFiles = @(
@@ -76,6 +76,13 @@ try {
     Copy-Item $baseApk $unalignedApk -Force
     $zip = [System.IO.Compression.ZipFile]::Open($unalignedApk, [System.IO.Compression.ZipArchiveMode]::Update)
     try {
+        # AAPT2 on Windows can write backslashes in nested asset names.
+        # Use the same portable entry names as the standalone AAR.
+        foreach ($name in @("VERSION","NOTICE.txt","LICENSE-APACHE","LICENSE-MIT")) {
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                $zip, "$assets\$name", "assets/pocketnpu/$name", [System.IO.Compression.CompressionLevel]::Optimal
+            ) | Out-Null
+        }
         [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
             $zip, "$dexDir\classes.dex", "classes.dex", [System.IO.Compression.CompressionLevel]::Optimal
         ) | Out-Null

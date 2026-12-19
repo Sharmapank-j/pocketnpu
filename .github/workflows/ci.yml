@@ -65,6 +65,14 @@ jobs:
           $aar = Get-ChildItem android/build/engine/*.aar
           if (@($aar).Count -ne 1) { throw "Expected a single SDK archive" }
           ./scripts/build_android_apk.ps1 -EngineAar $aar.FullName
+      - name: Verify portable APK metadata
+        run: |
+          $apk = [System.IO.Compression.ZipFile]::OpenRead((Resolve-Path android/build/app/pocketnpu-app-arm64.apk).Path)
+          try {
+            foreach ($name in @('VERSION', 'NOTICE.txt', 'LICENSE-APACHE', 'LICENSE-MIT')) {
+              if (!$apk.GetEntry("assets/pocketnpu/$name")) { throw "Missing APK metadata $name" }
+            }
+          } finally { $apk.Dispose() }
       - name: Check SDK and app separation
         run: |
           $jar = 'android/build/app/pocketnpu-engine.jar'

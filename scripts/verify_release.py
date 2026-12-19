@@ -36,8 +36,22 @@ def verify(directory, version):
             if archive.testzip() is not None:
                 raise ValueError(f"Corrupt archive {name}")
     with zipfile.ZipFile(files[apk]) as app, zipfile.ZipFile(files[aar]) as sdk:
-        for z in (app, sdk):
-            if z.read("assets/pocketnpu/VERSION").decode("ascii").strip() != version:
+        # The original Windows AAPT2 builds used a backslash in APK
+        # metadata only. Match exact raw entry names on both Windows and
+        # Linux. Reject duplicate aliases and require canonical AAR paths.
+        for name in ("VERSION", "NOTICE.txt", "LICENSE-APACHE", "LICENSE-MIT"):
+            path = "assets/pocketnpu/" + name
+            accepted = {path}
+            if version in ("0.1.0", "0.1.1"):
+                accepted.add("assets/pocketnpu\\" + name)
+            app_entries = [z for z in app.infolist() if z.orig_filename in accepted]
+            sdk_entries = [z for z in sdk.infolist() if z.orig_filename == path]
+            if len(app_entries) != 1 or len(sdk_entries) != 1:
+                raise ValueError(f"Missing or ambiguous Android metadata {name}")
+            payload = sdk.read(sdk_entries[0])
+            if app.read(app_entries[0]) != payload:
+                raise ValueError(f"Android metadata mismatch {name}")
+            if name == "VERSION" and payload.decode("ascii").strip() != version:
                 raise ValueError("Android version mismatch")
         if app.read("lib/arm64-v8a/libpocketnpu_jni.so") != sdk.read("jni/arm64-v8a/libpocketnpu_jni.so"):
             raise ValueError("Android engine mismatch")

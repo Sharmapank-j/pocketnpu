@@ -23,6 +23,8 @@ The packaging step validates the two Android payloads and writes to `target/dist
 - `engine/` contains the AAR, its checksum, two SDK ZIPs and two CLI ZIPs.
 - The root contains SHA256SUMS and NOTICE.txt. Checksums use flat filenames for GitHub's release downloads.
 
+The v0.1.0 and v0.1.1 APKs contain Windows separators in four metadata entries. Verification accepts either spelling only for these releases and compares the contents with the canonical AAR entries. New builds write portable ZIP paths directly. Keep previously published files and hashes unchanged.
+
 ## GitHub release
 
 1. Push the versioned source to main. Check the Linux, Windows and Android jobs in Engine and app checks. Pull requests run the same checks with read-only repository access. The Windows runner creates a disposable test signing key. Its APK stays on that runner.
