@@ -48,6 +48,8 @@ final class ServerScreen {
     }
 
     View buildView(DesignTokens tokens) {
+        if (statusBadge != null) statusBadge.removeCallbacks(pollTask);
+        revealKey = false;
         this.t = tokens;
         ScrollView sv = new ScrollView(activity);
         sv.setBackgroundColor(t.bgPrimary);
@@ -59,13 +61,13 @@ final class ServerScreen {
 
         LinearLayout hdr = new LinearLayout(activity);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = UiKit.label(activity, "OpenAI API Server", 18, t.textPrimary, true);
+        TextView title = UiKit.pageTitle(activity, t, "API server");
         hdr.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
         statusBadge = UiKit.badge(activity, "STOPPED", t.textSecondary, t.surfaceAlt, t.border);
         hdr.addView(statusBadge);
         page.addView(hdr);
 
-        TextView sub = UiKit.label(activity, "Shares active Engine model cleanly with zero duplicate RAM.", 12, t.textSecondary, false);
+        TextView sub = UiKit.label(activity, "Use the loaded model with OpenAI-compatible clients.", 12, t.textSecondary, false);
         sub.setPadding(0, DesignTokens.dp(activity, 2), 0, DesignTokens.dp(activity, 10));
         page.addView(sub);
 
@@ -86,14 +88,18 @@ final class ServerScreen {
         btnRow.addView(startStopBtn, s1);
 
         Button copyUrlBtn = UiKit.secondaryButton(activity, t, "Copy Endpoint");
-        copyUrlBtn.setOnClickListener(v -> UiKit.copyToClipboard(activity, "API Endpoint", currentEndpointUrl()));
+        copyUrlBtn.setOnClickListener(v -> {
+            String url = currentEndpointUrl();
+            if (url.isEmpty()) activity.showFeedback("Enter a valid port first.", true);
+            else UiKit.copyToClipboard(activity, "API endpoint", url);
+        });
         btnRow.addView(copyUrlBtn);
         statCard.addView(btnRow);
         page.addView(statCard);
 
         // Configuration & Security Card
         LinearLayout cfgCard = UiKit.card(activity, t);
-        cfgCard.addView(UiKit.label(activity, "Network & Authentication", 15, t.textPrimary, true));
+        cfgCard.addView(UiKit.label(activity, "Network and access", 15, t.textPrimary, true));
 
         String savedKey = activity.preferences().getString("server_api_key", "");
         if (savedKey.isEmpty()) {
@@ -101,7 +107,8 @@ final class ServerScreen {
             activity.preferences().edit().putString("server_api_key", savedKey).apply();
         }
         lanSwitch = new Switch(activity);
-        lanSwitch.setText("Expose on LAN Wi-Fi (0.0.0.0) · Requires Bearer Key");
+        UiKit.styleSwitch(lanSwitch, t);
+        lanSwitch.setText("Allow LAN access with a key");
         lanSwitch.setTextColor(t.textPrimary);
         lanSwitch.setMinHeight(DesignTokens.dp(activity, 48));
         lanSwitch.setChecked(activity.preferences().getBoolean("server_lan", false));
@@ -112,11 +119,22 @@ final class ServerScreen {
         rateInput = field("Rate Limit / min", String.valueOf(activity.preferences().getInt("server_rate_limit", 60)), true);
         LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(0, -2, 1f);
         plp.setMarginEnd(DesignTokens.dp(activity, 8));
+        LinearLayout captions = new LinearLayout(activity);
+        TextView portLabel = UiKit.label(activity, "Port", 12, t.textSecondary, true);
+        TextView rateLabel = UiKit.label(activity, "Requests per minute", 12, t.textSecondary, true);
+        portInput.setId(View.generateViewId());
+        rateInput.setId(View.generateViewId());
+        portLabel.setLabelFor(portInput.getId());
+        rateLabel.setLabelFor(rateInput.getId());
+        captions.addView(portLabel, new LinearLayout.LayoutParams(plp));
+        captions.addView(rateLabel, new LinearLayout.LayoutParams(0, -2, 1f));
+        captions.setPadding(0, 0, 0, DesignTokens.dp(activity, 6));
+        cfgCard.addView(captions);
         portRow.addView(portInput, plp);
         portRow.addView(rateInput, new LinearLayout.LayoutParams(0, -2, 1f));
         cfgCard.addView(portRow);
 
-        TextView keyLbl = UiKit.label(activity, "Bearer API Key (masked by default)", 12, t.textSecondary, false);
+        TextView keyLbl = UiKit.label(activity, "API key", 12, t.textSecondary, false);
         keyLbl.setPadding(0, DesignTokens.dp(activity, 10), 0, DesignTokens.dp(activity, 4));
         cfgCard.addView(keyLbl);
 
@@ -137,7 +155,11 @@ final class ServerScreen {
         Button copyKeyBtn = UiKit.secondaryButton(activity, t, "Copy Key");
         copyKeyBtn.setOnClickListener(v -> UiKit.copyToClipboard(activity, "Bearer API Key", keyInput.getText().toString()));
         Button regenBtn = UiKit.secondaryButton(activity, t, "Rotate");
-        regenBtn.setOnClickListener(v -> {
+        regenBtn.setOnClickListener(v -> new android.app.AlertDialog.Builder(activity)
+            .setTitle("Replace API key?")
+            .setMessage("Connected clients will need the new key.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Replace key", (dialog, which) -> {
             String next = LocalOpenAiServer.generateApiKey();
             keyInput.setText(next);
             activity.preferences().edit().putString("server_api_key", next).apply();
@@ -148,7 +170,7 @@ final class ServerScreen {
                 activity.showFeedback(e.getMessage(), true);
             }
             updateCodePreview();
-        });
+        }).show());
         LinearLayout.LayoutParams k1 = new LinearLayout.LayoutParams(0, -2, 1f);
         k1.setMarginEnd(DesignTokens.dp(activity, 6));
         LinearLayout.LayoutParams k2 = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -162,8 +184,8 @@ final class ServerScreen {
         // QR Code Card (endpoint URL only; never puts raw secret key in visual QR)
         LinearLayout qrCard = UiKit.card(activity, t);
         qrCard.setGravity(Gravity.CENTER_HORIZONTAL);
-        qrCard.addView(UiKit.label(activity, "Quick Connect Endpoint QR", 15, t.textPrimary, true));
-        TextView qrNote = UiKit.label(activity, "Encodes endpoint URI only (Bearer key stays masked).", 12, t.textSecondary, false);
+        qrCard.addView(UiKit.label(activity, "Endpoint QR code", 15, t.textPrimary, true));
+        TextView qrNote = UiKit.label(activity, "Only the address is shared. The key stays private.", 12, t.textSecondary, false);
         qrNote.setPadding(0, DesignTokens.dp(activity, 2), 0, DesignTokens.dp(activity, 8));
         qrCard.addView(qrNote);
         qrView = new QrCodeView(activity);
@@ -278,14 +300,18 @@ final class ServerScreen {
         }
         boolean lan = lanSwitch.isChecked();
         String key = keyInput.getText().toString().trim();
-        activity.preferences().edit()
-            .putBoolean("server_lan", lan)
-            .putInt("server_port", port)
-            .putInt("server_rate_limit", rate)
-            .putString("server_api_key", key)
-            .apply();
+        if (lan && key.isEmpty()) {
+            activity.showFeedback("LAN access requires an API key.", true);
+            return;
+        }
         try {
             srv.start(lan, port, key, rate);
+            activity.preferences().edit()
+                .putBoolean("server_lan", lan)
+                .putInt("server_port", port)
+                .putInt("server_rate_limit", rate)
+                .putString("server_api_key", key)
+                .apply();
             activity.showFeedback("API server started.", false);
         } catch (Exception e) {
             activity.showFeedback(e.getMessage(), true);
@@ -296,17 +322,23 @@ final class ServerScreen {
     void refresh() {
         if (statusBadge == null) return;
         LocalOpenAiServer.StatusSnapshot s = activity.engine().server().snapshot();
+        lanSwitch.setEnabled(!s.running);
+        portInput.setEnabled(!s.running);
+        rateInput.setEnabled(!s.running);
+        keyInput.setEnabled(!s.running);
         statusBadge.setText(s.running ? "LISTENING" : "STOPPED");
         int c = s.running ? t.success : t.textSecondary;
         statusBadge.setTextColor(c);
         statusBadge.setBackground(UiKit.shape(activity, (c & 0x00FFFFFF) | 0x20000000, 99, c, 1));
         startStopBtn.setText(s.running ? "Stop Server" : "Start Server");
-        String url = currentEndpointUrl();
-        endpointText.setText(url + "\nModel: " + s.activeModel + (s.authEnabled ? " · Auth: Bearer" : ""));
+        String url = endpointFor(s);
+        boolean auth = s.running ? s.authEnabled : !keyInput.getText().toString().trim().isEmpty();
+        endpointText.setText((url.isEmpty() ? "Enter a valid port" : url) + "\nModel: " + s.activeModel + (auth ? " · Auth: Bearer" : ""));
         statsText.setText(String.format(Locale.US,
             "Active clients: %d | Total req: %d | Avg latency: %.0f ms | Last decode: %.1f t/s",
             s.activeClients, s.totalRequests, s.avgLatencyMs, s.lastDecodeTps));
-        qrView.setContent(url);
+        qrView.setVisibility(url.isEmpty() ? View.GONE : View.VISIBLE);
+        if (!url.isEmpty()) qrView.setContent(url);
         updateCodePreview();
 
         if (s.logs.isEmpty()) {
@@ -326,15 +358,30 @@ final class ServerScreen {
     }
 
     private String currentEndpointUrl() {
-        LocalOpenAiServer.StatusSnapshot s = activity.engine().server().snapshot();
-        String host = "0.0.0.0".equals(s.host) ? s.lanIp : "127.0.0.1";
-        return "http://" + host + ":" + s.port + "/v1";
+        return endpointFor(activity.engine().server().snapshot());
+    }
+
+    private String endpointFor(LocalOpenAiServer.StatusSnapshot s) {
+        boolean lan = s.running ? "0.0.0.0".equals(s.host) : lanSwitch.isChecked();
+        int port = s.port;
+        if (!s.running) {
+            try { port = Integer.parseInt(portInput.getText().toString()); }
+            catch (NumberFormatException ignored) { return ""; }
+            if (port < 1024 || port > 65535) return "";
+        }
+        String host = lan ? s.lanIp : "127.0.0.1";
+        return "http://" + host + ":" + port + "/v1";
     }
 
     private void updateCodePreview() {
         if (codePreview == null) return;
         String url = currentEndpointUrl();
-        String model = activity.engine().activeModelLabel();
+        if (url.isEmpty()) {
+            codePreview.setText("Enter a valid port to preview the client example.");
+            return;
+        }
+        String quoted = org.json.JSONObject.quote(activity.engine().activeModelLabel());
+        String model = quoted.substring(1, quoted.length() - 1).replace("'", "\\u0027");
         String keyPlaceholder = "$POCKETNPU_API_KEY";
         if ("Python".equals(selectedSnippetLang)) {
             codePreview.setText("from openai import OpenAI\nclient = OpenAI(base_url=\"" + url + "\", api_key=\"<YOUR_KEY>\")\nresp = client.chat.completions.create(\n    model=\"" + model + "\",\n    messages=[{\"role\": \"user\", \"content\": \"Hello!\"}]\n)\nprint(resp.choices[0].message.content)");

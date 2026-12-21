@@ -39,14 +39,14 @@ final class SettingsScreen {
         page.setPadding(p, p, p, DesignTokens.dp(activity, 24));
         sv.addView(page);
 
-        page.addView(UiKit.label(activity, "Settings & Platform", 18, t.textPrimary, true));
-        TextView ver = UiKit.monoLabel(activity, activity.engine().nativeVersionSafe(), 12, t.textSecondary);
+        page.addView(UiKit.pageTitle(activity, t, "Settings"));
+        TextView ver = UiKit.label(activity, "Engine  ·  " + activity.engine().nativeVersionSafe(), 13, t.textSecondary, false);
         ver.setPadding(0, DesignTokens.dp(activity, 2), 0, DesignTokens.dp(activity, 12));
         page.addView(ver);
 
-        // Appearance & Mode Card
+        // Appearance Card
         LinearLayout uiCard = UiKit.card(activity, t);
-        uiCard.addView(UiKit.label(activity, "Appearance & Mode", 15, t.textPrimary, true));
+        uiCard.addView(UiKit.label(activity, "Appearance", 15, t.textPrimary, true));
         Spinner themeSpin = new Spinner(activity);
         String curTheme = activity.preferences().getString("theme_mode", "amoled");
         DesignTokens.ThemeMode[] modes = DesignTokens.ThemeMode.values();
@@ -62,6 +62,11 @@ final class SettingsScreen {
             public void onItemSelected(android.widget.AdapterView<?> a, View v, int pos, long id) {
                 String next = modes[pos].wire;
                 if (!next.equals(activity.preferences().getString("theme_mode", "amoled"))) {
+                    if (activity.chatScreen().isBusy()) {
+                        themeSpin.setSelection(DesignTokens.ThemeMode.fromWire(curTheme).ordinal());
+                        activity.showFeedback("Finish the current turn before changing the theme.", false);
+                        return;
+                    }
                     activity.preferences().edit().putString("theme_mode", next).apply();
                     activity.applyThemeAndRefresh();
                 }
@@ -69,14 +74,14 @@ final class SettingsScreen {
             public void onNothingSelected(android.widget.AdapterView<?> a) {}
         });
 
-        Switch devSw = toggle("Developer Mode (GGUF tensors, logs, benchmarks)", activity.preferences().getBoolean("developer_mode", false));
+        Switch devSw = toggle("Developer tools", activity.preferences().getBoolean("developer_mode", false));
         devSw.setOnCheckedChangeListener((b, c) -> {
             activity.preferences().edit().putBoolean("developer_mode", c).apply();
             activity.rebuildCurrentTab();
         });
         uiCard.addView(devSw);
 
-        Switch zenSw = toggle("Hide Chat Telemetry Strip (Distraction-free Zen)", activity.preferences().getBoolean("zen_mode", false));
+        Switch zenSw = toggle("Hide chat performance stats", activity.preferences().getBoolean("zen_mode", false));
         zenSw.setOnCheckedChangeListener((b, c) -> {
             activity.preferences().edit().putBoolean("zen_mode", c).apply();
             activity.chatScreen().refreshTelemetryVisibility();
@@ -84,12 +89,12 @@ final class SettingsScreen {
         uiCard.addView(zenSw);
         page.addView(uiCard);
 
-        // Generation Defaults Card
+        // Chat preferences Card
         LinearLayout genCard = UiKit.card(activity, t);
-        genCard.addView(UiKit.label(activity, "Generation Defaults", 15, t.textPrimary, true));
-        Button legacyGen = UiKit.secondaryButton(activity, t, "Context, Reply Length & System Prompt");
+        genCard.addView(UiKit.label(activity, "Chat preferences", 15, t.textPrimary, true));
+        Button legacyGen = UiKit.secondaryButton(activity, t, "Context, reply length and instructions");
         legacyGen.setOnClickListener(v -> showGenerationDialog());
-        Button convBtn = UiKit.secondaryButton(activity, t, "Memory & Imported RAG Documents");
+        Button convBtn = UiKit.secondaryButton(activity, t, "Memory and documents");
         convBtn.setOnClickListener(v -> activity.legacySettings().show());
         LinearLayout.LayoutParams lpTop = new LinearLayout.LayoutParams(-1, -2);
         lpTop.topMargin = DesignTokens.dp(activity, 8);
@@ -99,7 +104,7 @@ final class SettingsScreen {
 
         // Storage Manager Card
         LinearLayout stCard = UiKit.card(activity, t);
-        stCard.addView(UiKit.label(activity, "Storage Hierarchy Manager", 15, t.textPrimary, true));
+        stCard.addView(UiKit.label(activity, "Storage", 15, t.textPrimary, true));
         List<StorageInspector.StorageVolumeInfo> vols = StorageInspector.inspectVolumes(activity);
         for (StorageInspector.StorageVolumeInfo vol : vols) {
             LinearLayout row = new LinearLayout(activity);
@@ -207,6 +212,7 @@ final class SettingsScreen {
 
     private Switch toggle(String text, boolean checked) {
         Switch s = new Switch(activity);
+        UiKit.styleSwitch(s, t);
         s.setText(text);
         s.setTextColor(t.textPrimary);
         s.setChecked(checked);
@@ -245,7 +251,7 @@ final class SettingsScreen {
         box.addView(sys);
 
         new AlertDialog.Builder(activity)
-            .setTitle("Generation Defaults")
+            .setTitle("Chat preferences")
             .setView(box)
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Save", (d, w) -> {

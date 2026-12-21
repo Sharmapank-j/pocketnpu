@@ -88,3 +88,6 @@ jobs:
             throw 'Unexpected test library digest'
           }
           java -ea -cp "target/java-tests;$jar;$json;$sdk" com.pocketnpu.tests.PocketNpuAndroidTests
+          if ($LASTEXITCODE) { exit 1 }
+          # Compile device checks on CI. Execution needs a signed installation and real hardware.
+          javac -encoding UTF-8 --release 11 -cp "$jar;$sdk" -d target/device-tests android/tests/DeviceChatSmoke.java android/tests/DeviceHistorySmoke.java android/app/src/main/java/com/pocketnpu/app/ChatStorage.java

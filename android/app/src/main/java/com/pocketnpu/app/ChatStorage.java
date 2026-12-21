@@ -53,13 +53,25 @@ final class ChatStorage extends SQLiteOpenHelper {
         throw new IllegalStateException("No migration from " + from + " to " + to);
     }
 
-    long saveTurn(long chat, String user, String photoEvidence, String assistant, String sources) {
+    long saveTurn(long chat, String user, String photoEvidence, String assistant, String sources, int branchTrim) {
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
             ContentValues updated = new ContentValues();
             updated.put("updated", System.currentTimeMillis());
-            if (chat == 0) {
+            if (branchTrim > 0) {
+                // Copy the prefix and save the new exchange atomically. Never truncate the source.
+                long source = chat;
+                long count = android.database.DatabaseUtils.longForQuery(db,
+                    "SELECT COUNT(*) FROM messages WHERE chat=?", args(source));
+                long keep = count - 2L * branchTrim;
+                if (source == 0 || keep < 0 || (keep & 1) != 0) throw new IllegalStateException("Invalid branch point");
+                updated.put("title", "Branch · " + shorten(compact(user), 66));
+                chat = db.insertOrThrow("chats", null, updated);
+                db.execSQL("INSERT INTO messages(chat, role, body, sources) "
+                    + "SELECT ?, role, body, sources FROM messages WHERE chat=? ORDER BY _id LIMIT ?",
+                    new Object[]{chat, source, keep});
+            } else if (chat == 0) {
                 String title = compact(user);
                 updated.put("title", shorten(title, 76));
                 chat = db.insertOrThrow("chats", null, updated);
@@ -152,26 +164,12 @@ final class ChatStorage extends SQLiteOpenHelper {
         getWritableDatabase().delete("chats", "_id=?", args(id));
     }
 
-    void deleteTrailingTurns(long chatId, int turnsToDelete) {
-        if (chatId == 0 || turnsToDelete <= 0) return;
-        SQLiteDatabase db = getWritableDatabase();
-        db.beginTransaction();
-        try {
-            int msgLimit = turnsToDelete * 2;
-            db.execSQL(
-                "DELETE FROM messages WHERE chat=? AND _id IN ("
-                + "SELECT _id FROM messages WHERE chat=? ORDER BY _id DESC LIMIT ?)",
-                new Object[] {chatId, chatId, msgLimit}
-            );
-            try (Cursor c = db.rawQuery("SELECT COUNT(*) FROM messages WHERE chat=?", args(chatId))) {
-                if (c.moveToFirst() && c.getInt(0) == 0) {
-                    db.delete("chats", "_id=?", args(chatId));
-                }
-            }
-            db.setTransactionSuccessful();
-        } finally {
-            db.endTransaction();
-        }
+    void renameChat(long id, String name) {
+        String title = compact(name);
+        if (title.isEmpty()) return;
+        ContentValues values = new ContentValues();
+        values.put("title", shorten(title, 76));
+        getWritableDatabase().update("chats", values, "_id=?", args(id));
     }
 
     String exportChatMarkdown(long chatId) {

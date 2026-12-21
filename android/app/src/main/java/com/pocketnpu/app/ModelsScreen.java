@@ -68,7 +68,7 @@ final class ModelsScreen {
 
         LinearLayout topRow = new LinearLayout(activity);
         topRow.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = UiKit.label(activity, "Models & Bundles", 18, t.textPrimary, true);
+        TextView title = UiKit.pageTitle(activity, t, "Models");
         topRow.addView(title, new LinearLayout.LayoutParams(0, -2, 1f));
 
         Button gridBtn = UiKit.secondaryButton(activity, t, gridMode ? "List" : "Grid");
@@ -82,22 +82,29 @@ final class ModelsScreen {
         gLp.setMarginEnd(DesignTokens.dp(activity, 6));
         topRow.addView(gridBtn, gLp);
 
-        Button importBtn = UiKit.primaryButton(activity, t, "+ Import GGUF");
+        header.addView(topRow);
+        LinearLayout imports = new LinearLayout(activity);
+        imports.setPadding(0, DesignTokens.dp(activity, 8), 0, 0);
+        Button importBtn = UiKit.primaryButton(activity, t, "Import GGUF");
         importBtn.setOnClickListener(v -> pickModelFiles(null));
         LinearLayout.LayoutParams imLp = new LinearLayout.LayoutParams(-2, -2);
         imLp.setMarginEnd(DesignTokens.dp(activity, 6));
-        topRow.addView(importBtn, imLp);
+        imLp.width = 0;
+        imLp.weight = 1;
+        imports.addView(importBtn, imLp);
 
-        Button urlBtn = UiKit.secondaryButton(activity, t, "+ URL");
+        Button urlBtn = UiKit.secondaryButton(activity, t, "Add URL");
         urlBtn.setMinimumWidth(0);
         urlBtn.setOnClickListener(v -> showAddRemoteUrlDialog());
-        topRow.addView(urlBtn);
-        header.addView(topRow);
+        imports.addView(urlBtn);
+        header.addView(imports);
 
         searchBox = UiKit.searchInput(activity, t, "Search models, architectures, shards…");
         LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(-1, -2);
         sLp.topMargin = DesignTokens.dp(activity, 10);
         header.addView(searchBox, sLp);
+        searchBox.setText(queryText);
+        searchBox.setSelection(searchBox.length());
         searchBox.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             public void onTextChanged(CharSequence s, int start, int before, int count) {
@@ -270,6 +277,12 @@ final class ModelsScreen {
             boolean isMulti = spec.sources.size() > 1;
             boolean isInt = false;
             StringBuilder matchBuf = new StringBuilder(spec.displayName.toLowerCase(Locale.ROOT));
+            BundleInspectResult known = cachedInspects.get(spec.id);
+            if (activity.engine().activeSpec() != null && activity.engine().activeSpec().id.equals(spec.id)) {
+                known = activity.engine().activeInspect();
+            }
+            if (known != null) matchBuf.append(' ').append(known.primaryArch.toLowerCase(Locale.ROOT))
+                .append(' ').append(known.modelName.toLowerCase(Locale.ROOT));
             for (BundleSource s : spec.sources) {
                 matchBuf.append(' ').append(s.name.toLowerCase(Locale.ROOT));
                 if (!s.filePath.isEmpty() && (s.filePath.startsWith(internalRoot) || s.filePath.contains("/files/models"))) {
@@ -284,13 +297,14 @@ final class ModelsScreen {
             filtered.add(spec);
         }
 
+        BundleSpec selected = activity.engine().activeSpec();
+        filtered.sort(java.util.Comparator.comparingInt(item ->
+            selected != null && item.id.equals(selected.id) ? 0 : favs.contains(item.id) ? 1 : 2));
         if (filtered.isEmpty()) {
             LinearLayout empty = UiKit.card(activity, t);
             empty.addView(UiKit.label(activity, "No GGUF models found matching filters", 15, t.textPrimary, true));
             TextView sub = UiKit.label(activity,
-                "Tap + Import GGUF to pick single files or multi-shard + mmproj + mtp bundles, or place models in:\n"
-                + StorageInspector.internalModelsDir(activity).getAbsolutePath() + "\n"
-                + (StorageInspector.externalModelsDir(activity) != null ? StorageInspector.externalModelsDir(activity).getAbsolutePath() : ""),
+                "Try a different search or filter, or import a local model.",
                 13, t.textSecondary, false);
             sub.setPadding(0, DesignTokens.dp(activity, 6), 0, DesignTokens.dp(activity, 10));
             empty.addView(sub);
@@ -309,6 +323,7 @@ final class ModelsScreen {
                 if (i % 2 == 0) {
                     rowPair = new LinearLayout(activity);
                     rowPair.setOrientation(LinearLayout.HORIZONTAL);
+                    rowPair.setPadding(0, 0, 0, DesignTokens.dp(activity, 10));
                     LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, -2, 1f);
                     p1.setMarginEnd(DesignTokens.dp(activity, 8));
                     rowPair.addView(card, p1);
@@ -336,22 +351,35 @@ final class ModelsScreen {
         LinearLayout hdr = new LinearLayout(activity);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         TextView name = UiKit.label(activity, inspect != null && !inspect.modelName.isEmpty() ? inspect.modelName : spec.displayName, 15, t.textPrimary, true);
-        name.setSingleLine(true);
+        name.setMaxLines(2);
         name.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        hdr.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
+        if (compactCard) {
+            name.setTextSize(14);
+            name.setMinLines(2);
+            name.setTooltipText(name.getText());
+            hdr.addView(UiKit.label(activity, isActive ? "●  Ready" : spec.sources.size() > 1 ? "Bundle" : "Model",
+                12, isActive ? t.success : t.textSecondary, true), new LinearLayout.LayoutParams(0, -2, 1f));
+        } else hdr.addView(name, new LinearLayout.LayoutParams(0, -2, 1f));
 
         boolean isFav = favs.contains(spec.id);
         TextView star = UiKit.label(activity, isFav ? "★" : "☆", 18, isFav ? t.warning : t.textSecondary, true);
         star.setPadding(DesignTokens.dp(activity, 8), DesignTokens.dp(activity, 4), DesignTokens.dp(activity, 6), DesignTokens.dp(activity, 4));
+        star.setMinWidth(DesignTokens.dp(activity, 48));
+        star.setMinHeight(DesignTokens.dp(activity, 48));
+        star.setGravity(Gravity.CENTER);
+        star.setContentDescription((isFav ? "Unfavorite " : "Favorite ") + spec.displayName);
         star.setOnClickListener(v -> {
             toggleFavourite(spec.id);
             refreshCatalog();
         });
         hdr.addView(star);
         if (isActive) {
-            hdr.addView(UiKit.badge(activity, "LOADED", t.success, (t.success & 0x00FFFFFF) | 0x22000000, t.success));
+            card.setBackground(UiKit.shape(activity, t.surface, 16, t.accentSecondary, 1));
+            TextView loaded = UiKit.badge(activity, "Ready", t.success, (t.success & 0x00FFFFFF) | 0x18000000, 0);
+            if (!compactCard) hdr.addView(loaded);
         }
         card.addView(hdr);
+        if (compactCard) card.addView(name);
 
         long totalBytes = 0;
         boolean hasSaf = false;
@@ -362,9 +390,10 @@ final class ModelsScreen {
         String subStr = (inspect != null && !inspect.primaryArch.isEmpty() ? inspect.primaryArch + " · " : "")
             + spec.sources.size() + (spec.sources.size() == 1 ? " file" : " components")
             + (totalBytes > 0 ? " · " + StorageInspector.formatBytes(totalBytes) : (inspect != null ? " · " + StorageInspector.formatBytes(inspect.totalWeightBytes) : ""))
-            + (hasSaf ? " · SAF URI" : " · Local Storage");
+            + (spec.id.startsWith("url:") ? " · Remote" : hasSaf ? " · Files" : " · Local");
         TextView sub = UiKit.label(activity, subStr, 12, t.textSecondary, false);
         sub.setPadding(0, DesignTokens.dp(activity, 3), 0, DesignTokens.dp(activity, 8));
+        if (compactCard) sub.setMinLines(2);
         card.addView(sub);
 
         HorizontalScrollView compScroll = new HorizontalScrollView(activity);
@@ -382,24 +411,29 @@ final class ModelsScreen {
             compRow.addView(pill, lp);
         }
         compScroll.addView(compRow);
-        card.addView(compScroll);
+        if (spec.sources.size() > 1 && !compactCard) card.addView(compScroll);
 
         TextView assessView = UiKit.monoLabel(activity, "", 12, t.textSecondary);
         assessView.setPadding(0, DesignTokens.dp(activity, 8), 0, 0);
         assessView.setVisibility(View.GONE);
         if (inspect != null) {
             renderInspectSummary(inspect, assessView);
+            if (!inspect.hasError()) assessView.setVisibility(View.GONE);
         }
         card.addView(assessView);
 
         int btnPadH = DesignTokens.dp(activity, compactCard ? 6 : 12);
         int btnPadV = DesignTokens.dp(activity, 10);
         Button loadBtn = UiKit.primaryButton(activity, t, isActive ? "Reload" : "Load");
-        loadBtn.setSingleLine(true);
+        loadBtn.setSingleLine(false);
         loadBtn.setMinWidth(0);
         loadBtn.setMinimumWidth(0);
         loadBtn.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
         loadBtn.setOnClickListener(v -> {
+            if (activity.chatScreen().isBusy()) {
+                activity.showFeedback("Finish the current chat turn before switching models.", false);
+                return;
+            }
             String prof = activity.preferences().getString("operating_profile", "balanced");
             String mtp = activity.preferences().getString("mtp_policy", "auto");
             BundleSpec configured = new BundleSpec(
@@ -414,22 +448,38 @@ final class ModelsScreen {
             activity.navigateTo(MainActivity.Tab.CHAT);
         });
 
-        Button assessBtn = UiKit.secondaryButton(activity, t, "Assess");
-        assessBtn.setSingleLine(true);
+        Button assessBtn = UiKit.secondaryButton(activity, t, inspect != null ? "Details" : "Assess");
+        assessBtn.setSingleLine(false);
         assessBtn.setMinWidth(0);
         assessBtn.setMinimumWidth(0);
         assessBtn.setPadding(btnPadH, btnPadV, btnPadH, btnPadV);
         assessBtn.setOnClickListener(v -> {
+            BundleInspectResult details = inspect != null ? inspect : cachedInspects.get(spec.id);
+            if (details != null && !details.hasError()) {
+                if (assessView.getVisibility() == View.VISIBLE) {
+                    assessView.setVisibility(View.GONE);
+                    assessBtn.setText("Details");
+                } else {
+                    renderInspectSummary(details, assessView);
+                    assessBtn.setText("Hide");
+                }
+                return;
+            }
+            assessBtn.setEnabled(false);
             assessView.setVisibility(View.VISIBLE);
             assessView.setText("Inspecting GGUF metadata & out-of-core schedule…");
             String prof = activity.preferences().getString("operating_profile", "balanced");
             BundleSpec configured = new BundleSpec(
                 spec.id, spec.displayName, spec.sources,
                 OperatingProfile.fromWire(prof), com.pocketnpu.engine.MtpPolicy.fromWire(activity.preferences().getString("mtp_policy", "auto")),
-                spec.cacheDir, "", 0, false, spec.discoverSiblings
+                spec.cacheDir, activity.preferences().getString("kv_override", ""),
+                activity.preferences().getInt("context_length", 2048),
+                activity.preferences().getBoolean("allow_remote_streaming", false), spec.discoverSiblings
             );
             activity.engine().inspectBundleAsync(configured, (res, err) -> activity.postIfActive(() -> {
+                assessBtn.setEnabled(true);
                 if (res != null) {
+                    assessBtn.setText(res.hasError() ? "Retry" : "Hide");
                     cachedInspects.put(spec.id, res);
                     renderInspectSummary(res, assessView);
                 } else {
@@ -466,7 +516,7 @@ final class ModelsScreen {
             trailingBtn.setOnClickListener(v -> confirmRemoveBundle(spec));
         }
 
-        if (compactCard) {
+        if (compactCard || activity.getResources().getConfiguration().fontScale > 1.15f) {
             LinearLayout row1 = new LinearLayout(activity);
             row1.setPadding(0, DesignTokens.dp(activity, 10), 0, 0);
             LinearLayout.LayoutParams r1a = new LinearLayout.LayoutParams(0, -2, 1f);
@@ -632,7 +682,7 @@ final class ModelsScreen {
           .append("Mode: ").append(r.memoryMode)
           .append(" | Est. Cache: ").append(StorageInspector.formatBytes(r.expertCacheBudgetBytes))
           .append(" | KV: ").append(r.kvDtype).append(" (ctx ").append(r.maxContextLen).append(")\n")
-          .append("MTP: ").append(r.mtpRecommended ? "Enabled" : "Disabled")
+          .append("MTP: ").append(r.mtpRecommended ? "Recommended" : "Not recommended")
           .append(" (").append(r.mtpReason).append(")\n");
         for (BundleInspectResult.ComponentInfo c : r.components) {
             sb.append(" • ").append(c.role).append(": ")

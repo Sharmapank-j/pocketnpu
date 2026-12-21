@@ -52,10 +52,10 @@ import java.util.concurrent.Executors;
  */
 public final class MainActivity extends Activity implements EngineCallbacks {
     enum Tab {
-        CHAT("Chat", R.drawable.chat_compose),
-        MODELS("Models", R.drawable.chat_core),
-        ENGINE("Engine", R.drawable.tool_apps),
-        SERVER("Server", R.drawable.tool_share),
+        CHAT("Chat", R.drawable.nav_conversation),
+        MODELS("Models", R.drawable.nav_library),
+        ENGINE("Engine", R.drawable.chat_core),
+        SERVER("Server", R.drawable.nav_server),
         SETTINGS("Settings", R.drawable.chat_settings);
 
         final String title;
@@ -118,6 +118,7 @@ public final class MainActivity extends Activity implements EngineCallbacks {
         }
 
         long savedChat = preferences.getLong("active_chat", 0);
+        chatScreen.restoreState(savedState, savedChat);
         if (savedChat != 0) chatScreen.loadChat(savedChat);
 
         if (!preferences.getBoolean("onboarding_done", false)) {
@@ -256,10 +257,29 @@ public final class MainActivity extends Activity implements EngineCallbacks {
     }
 
     void navigateTo(Tab next) {
+        boolean changed = activeTab != next;
         activeTab = next;
+        if (changed) {
+            View focused = getCurrentFocus();
+            if (focused != null) {
+                ((android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE))
+                    .hideSoftInputFromWindow(focused.getWindowToken(), 0);
+                focused.clearFocus();
+            }
+        }
         for (Tab tab : Tab.values()) {
             View v = tabViews[tab.ordinal()];
-            if (v != null) v.setVisibility(tab == next ? View.VISIBLE : View.GONE);
+            if (v == null) continue;
+            v.animate().cancel();
+            v.setAlpha(1f);
+            v.setTranslationY(0);
+            v.setVisibility(tab == next ? View.VISIBLE : View.GONE);
+            if (changed && tab == next && DesignTokens.animationsEnabled()) {
+                v.setAlpha(.6f);
+                v.setTranslationY(dp(5));
+                v.animate().alpha(1f).translationY(0).setDuration(150)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
+            }
         }
         engineScreen.setVisibleMonitoring(next == Tab.ENGINE);
         serverScreen.setVisibleMonitoring(next == Tab.SERVER);
@@ -280,7 +300,8 @@ public final class MainActivity extends Activity implements EngineCallbacks {
             TextView tv = (TextView) item.getChildAt(1);
             iv.setColorFilter(c);
             tv.setTextColor(c);
-            item.setBackground(sel ? UiKit.shape(this, (tokens.accentPrimary & 0x00FFFFFF) | 0x22000000, 12, 0, 0) : null);
+            item.setSelected(sel);
+            item.setBackground(UiKit.touchSurface(this, tokens, sel ? tokens.userBubbleBg : 0, 16, 0));
         }
     }
 
@@ -346,7 +367,8 @@ public final class MainActivity extends Activity implements EngineCallbacks {
     }
 
     void unloadActiveModel() {
-        preferences.edit().remove("active_bundle_json").apply();
+        preferences.edit().remove("active_bundle_json").remove("model_bundle_json")
+            .remove("model_uri").remove("model_name").apply();
         engine.unloadModel(this);
         modelsScreen.refreshCatalog();
         chatScreen.refreshHeaderAndTelemetry();
@@ -455,6 +477,13 @@ public final class MainActivity extends Activity implements EngineCallbacks {
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putInt("active_tab", activeTab.ordinal());
+        chatScreen.saveState(out);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (activeTab != Tab.CHAT) navigateTo(Tab.CHAT);
+        else super.onBackPressed();
     }
 
     @Override

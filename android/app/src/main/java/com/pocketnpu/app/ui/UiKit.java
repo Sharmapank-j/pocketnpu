@@ -54,6 +54,21 @@ public final class UiKit {
         return tv;
     }
 
+    public static TextView pageTitle(Context ctx, DesignTokens t, String title) {
+        TextView view = label(ctx, title, 24, t.textPrimary, true);
+        view.setLetterSpacing(-0.025f);
+        view.setAccessibilityHeading(true);
+        return view;
+    }
+
+    public static void styleSwitch(android.widget.Switch control, DesignTokens t) {
+        control.setTextSize(14);
+        control.setSwitchPadding(DesignTokens.dp(control.getContext(), 12));
+        int[][] states = {{android.R.attr.state_checked}, {}};
+        control.setTrackTintList(new ColorStateList(states, new int[]{t.accentPrimary, t.border}));
+        control.setThumbTintList(new ColorStateList(states, new int[]{t.onAccent, t.textSecondary}));
+    }
+
     public static TextView sectionHeader(Context ctx, DesignTokens t, String title) {
         TextView tv = label(ctx, title, 13, t.accentSecondary, true);
         tv.setPadding(DesignTokens.dp(ctx, 2), DesignTokens.dp(ctx, 14), 0, DesignTokens.dp(ctx, 6));
@@ -123,18 +138,18 @@ public final class UiKit {
         cell.setPadding(DesignTokens.dp(ctx, 10), DesignTokens.dp(ctx, 10), DesignTokens.dp(ctx, 10), DesignTokens.dp(ctx, 10));
         cell.setBackground(shape(ctx, t.bgSecondary, 12, t.border, 1));
         TextView h = label(ctx, title, 11, t.textSecondary, false);
-        h.setSingleLine(true);
+        h.setMaxLines(2);
         h.setEllipsize(TextUtils.TruncateAt.END);
         TextView v = monoLabel(ctx, value, 15, t.textPrimary);
         v.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
-        v.setSingleLine(true);
+        v.setMaxLines(2);
         v.setEllipsize(TextUtils.TruncateAt.END);
         v.setPadding(0, DesignTokens.dp(ctx, 2), 0, 0);
         cell.addView(h);
         cell.addView(v);
         if (sub != null && !sub.isEmpty()) {
             TextView s = label(ctx, sub, 11, t.textSecondary, false);
-            s.setSingleLine(true);
+            s.setMaxLines(2);
             s.setEllipsize(TextUtils.TruncateAt.END);
             s.setPadding(0, DesignTokens.dp(ctx, 2), 0, 0);
             cell.addView(s);
@@ -162,7 +177,7 @@ public final class UiKit {
         int p = DesignTokens.dp(ctx, 11);
         btn.setPadding(p, p, p, p);
         btn.setColorFilter(accent ? t.onAccent : t.textPrimary);
-        btn.setBackground(touchSurface(ctx, t, accent ? t.accentPrimary : t.bgPrimary, 24, accent ? t.accentPrimary : t.bgPrimary));
+        btn.setBackground(touchSurface(ctx, t, accent ? t.accentPrimary : 0, 24, accent ? t.accentPrimary : 0));
         btn.setContentDescription(desc);
         btn.setTooltipText(desc);
         return btn;

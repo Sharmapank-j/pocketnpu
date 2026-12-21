@@ -30,7 +30,7 @@ final class EngineScreen {
     private DesignTokens t;
     private boolean monitoringActive = false;
 
-    private TextView cpuVal, ramVal, batVal, batSub, thermalVal, clockText, accelText;
+    private TextView cpuVal, ramVal, ramSub, batVal, batSub, thermalVal, clockText, accelText;
     private SparklineView cpuSpark, tpsSpark;
     private MemBarView memBar;
     private TextView infDecode, infPrefill, infTtft, infCtx, infBackend, infCache, moeFlowText;
@@ -69,20 +69,21 @@ final class EngineScreen {
         page.setPadding(p, p, p, DesignTokens.dp(activity, 24));
         sv.addView(page);
 
-        TextView title = UiKit.label(activity, "Engine & Hardware Monitor", 18, t.textPrimary, true);
+        TextView title = UiKit.pageTitle(activity, t, "Engine");
         page.addView(title);
-        TextView sub = UiKit.label(activity, "Live ARM64 telemetry · zero synthetic metrics", 12, t.textSecondary, false);
+        TextView sub = UiKit.label(activity, "Live device readings and last response", 12, t.textSecondary, false);
         sub.setPadding(0, DesignTokens.dp(activity, 2), 0, DesignTokens.dp(activity, 10));
         page.addView(sub);
 
-        // Hardware Overview Card
+        // Device Card
         LinearLayout hwCard = UiKit.card(activity, t);
-        hwCard.addView(UiKit.label(activity, "Hardware Overview", 15, t.textPrimary, true));
+        hwCard.addView(UiKit.label(activity, "Device", 15, t.textPrimary, true));
         LinearLayout row1 = twoColRow();
         LinearLayout cTile = UiKit.metricTile(activity, t, "CPU Load", "--%", "NEON/DotProd");
         cpuVal = (TextView) cTile.getChildAt(1);
-        LinearLayout rTile = UiKit.metricTile(activity, t, "RAM / Process PSS", "-- MiB", "Available / app");
+        LinearLayout rTile = UiKit.metricTile(activity, t, "Available memory", "—", "App memory");
         ramVal = (TextView) rTile.getChildAt(1);
+        ramSub = (TextView) rTile.getChildAt(2);
         addPair(row1, cTile, rTile);
         hwCard.addView(row1);
 
@@ -146,9 +147,9 @@ final class EngineScreen {
         infCard.addView(layoutDetails);
         page.addView(infCard);
 
-        // MoE & Out-of-Core Data Flow Card
+        // Expert streaming Card
         LinearLayout moeCard = UiKit.card(activity, t);
-        moeCard.addView(UiKit.label(activity, "MoE & Out-of-Core Data Flow", 15, t.textPrimary, true));
+        moeCard.addView(UiKit.label(activity, "Expert streaming", 15, t.textPrimary, true));
         moeFlowText = UiKit.monoLabel(activity,
             "Storage -> Staging/ExpertCache -> Compute -> Evict & Recycle\nNo active out-of-core turn yet.",
             12, t.textSecondary);
@@ -158,7 +159,7 @@ final class EngineScreen {
 
         // Adaptive Operating Profile Card
         LinearLayout profCard = UiKit.card(activity, t);
-        profCard.addView(UiKit.label(activity, "Adaptive Operating Profiles", 15, t.textPrimary, true));
+        profCard.addView(UiKit.label(activity, "Performance profile", 15, t.textPrimary, true));
         String curProf = activity.preferences().getString("operating_profile", "balanced");
         profSpinner = new android.widget.Spinner(activity);
         String[] profTitles = new String[OperatingProfile.values().length];
@@ -233,6 +234,7 @@ final class EngineScreen {
         });
 
         thinkSw = new Switch(activity);
+        UiKit.styleSwitch(thinkSw, t);
         thinkSw.setText("Enable Qwen4 <think> reasoning tags");
         thinkSw.setTextColor(t.textPrimary);
         thinkSw.setChecked(activity.preferences().getBoolean("enable_thinking", true));
@@ -243,6 +245,7 @@ final class EngineScreen {
         profCard.addView(thinkSw);
 
         remoteSw = new Switch(activity);
+        UiKit.styleSwitch(remoteSw, t);
         remoteSw.setText("Allow HTTP/HTTPS range streaming");
         remoteSw.setTextColor(t.textPrimary);
         remoteSw.setChecked(activity.preferences().getBoolean("allow_remote_streaming", false));
@@ -382,7 +385,8 @@ final class EngineScreen {
         if (ramVal != null && s.ramTotalMiB > 0) {
             long used = Math.max(0L, s.ramTotalMiB - s.ramAvailMiB);
             long otherUsed = Math.max(0L, used - s.processPssMiB);
-            ramVal.setText(s.ramAvailMiB + " free / " + s.processPssMiB + " MiB PSS");
+            ramVal.setText(s.ramAvailMiB + " MiB");
+            ramSub.setText(s.processPssMiB > 0 ? "App · " + s.processPssMiB + " MiB PSS" : "App PSS unavailable");
             // A configured cache limit is not measured memory usage.
             memBar.setFractions(
                 otherUsed / (float) s.ramTotalMiB,
@@ -427,8 +431,8 @@ final class EngineScreen {
             infCtx.setText("");
             infDecode.setText("—");
             infPrefill.setText("—");
-            infTtft.setText("-- ms");
-            infCache.setText("--%");
+            infTtft.setText("—");
+            infCache.setText("—");
             moeFlowText.setText("Storage -> Staging/ExpertCache -> Compute -> Evict & Recycle\nNo active out-of-core turn yet.");
             return;
         }

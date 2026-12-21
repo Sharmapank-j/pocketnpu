@@ -1,6 +1,6 @@
 # Android measurement and interaction rules
 
-The engine dashboard is the first screen covered by these rules. Other surfaces require a device review.
+Chat, Models, Engine, Server and Settings share theme colors, headings, touch controls and navigation. The [device checklist](ANDROID_UI_SPECIFICATION.md) records the scope of visual testing.
 
 | Signal | Presentation rule |
 | --- | --- |

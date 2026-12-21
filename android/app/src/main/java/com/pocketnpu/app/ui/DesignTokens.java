@@ -86,14 +86,14 @@ public final class DesignTokens {
                 return new DesignTokens(
                     m, true,
                     0xFF000000, 0xFF0B0D10, 0xFF141820, 0xFF1B2028, 0xFF273041,
-                    0xFF6366F1, 0xFF22D3EE, 0xFFF1F5F9, 0xFF94A3B8,
+                    0xFF5955DA, 0xFF6ADCEB, 0xFFF1F5F9, 0xFF94A3B8,
                     0xFF22C55E, 0xFFF59E0B, 0xFFEF4444, 0xFF1E2238, 0xFFFFFFFF
                 );
             case DARK:
                 return new DesignTokens(
                     m, true,
                     0xFF0B0D10, 0xFF12161C, 0xFF1B2028, 0xFF232A36, 0xFF2F394A,
-                    0xFF6366F1, 0xFF22D3EE, 0xFFF1F5F9, 0xFF94A3B8,
+                    0xFF5955DA, 0xFF6ADCEB, 0xFFF1F5F9, 0xFF94A3B8,
                     0xFF22C55E, 0xFFF59E0B, 0xFFEF4444, 0xFF20253D, 0xFFFFFFFF
                 );
             case LIGHT:
@@ -101,8 +101,8 @@ public final class DesignTokens {
                 return new DesignTokens(
                     m, false,
                     0xFFF8FAFC, 0xFFF1F5F9, 0xFFFFFFFF, 0xFFE2E8F0, 0xFFCBD5E1,
-                    0xFF4F46E5, 0xFF0891B2, 0xFF0F172A, 0xFF475569,
-                    0xFF16A34A, 0xFFD97706, 0xFFDC2626, 0xFFE0E7FF, 0xFFFFFFFF
+                    0xFF4F46E5, 0xFF07667B, 0xFF0F172A, 0xFF475569,
+                    0xFF137043, 0xFF995700, 0xFFBD2437, 0xFFE0E7FF, 0xFFFFFFFF
                 );
         }
     }
