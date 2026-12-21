@@ -1,15 +1,12 @@
 package com.pocketnpu.app;
 
 import android.app.Dialog;
-import android.app.SearchManager;
 import android.content.ActivityNotFoundException;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.ResolveInfo;
 import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
-import android.net.Uri;
-import android.provider.CalendarContract;
 import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
@@ -32,9 +29,6 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import java.util.TimeZone;
-import org.json.JSONException;
-import org.json.JSONObject;
-import org.json.JSONTokener;
 
 /** Native Android handoffs. Model suggestions and manual selections use the same editable forms. */
 final class PhoneActions {
@@ -84,14 +78,18 @@ final class PhoneActions {
 
     void show() {
         LinearLayout body = column();
+        group(body, "On this device");
+        row(body, "Local date and time", R.drawable.tool_time, false, this::time);
         if (activity.modelReadyForActions()) {
             row(body, "Describe an action", R.drawable.chat_core, true, activity::enterActionMode);
         }
+        group(body, "Open in another app");
         for (Tool tool : Tool.values()) {
             row(body, tool.title, tool.icon, false, () -> form(tool, "", "", "", ""));
         }
-        row(body, "Local date and time", R.drawable.tool_time, false, this::time);
-        row(body, "Connected MCP tools", R.drawable.chat_tools, false, activity::openMcpTools);
+        group(body, "Connections");
+        row(body, "MCP tools", R.drawable.chat_tools, false, activity::openMcpTools);
+        row(body, "Document search", R.drawable.tool_search, false, activity.legacySettings()::documentSettings);
         open("Tools", body);
     }
 
@@ -115,36 +113,15 @@ final class PhoneActions {
     }
 
     boolean suggestion(String generation, String request) {
-        String text = generation.trim();
-        if (text.startsWith("~~~") || text.startsWith("```")) {
-            int line = text.indexOf('\n');
-            String end = text.substring(0, 3);
-            if (line < 0 || !text.endsWith(end) || line >= text.length()-3) return false;
-            text = text.substring(line + 1, text.length() - 3).trim();
-        }
-        try {
-            JSONTokener reader = new JSONTokener(text);
-            Object parsed = reader.nextValue();
-            if (!(parsed instanceof JSONObject) || reader.nextClean() != 0) return false;
-            JSONObject call = (JSONObject) parsed;
-            Object name = call.opt("tool");
-            Object value = call.opt("value");
-            if (!(name instanceof String) || !(value instanceof String) || ((String)value).length() > 8192) return false;
-            for (Tool tool : Tool.values()) {
-                if (tool.id.equals(name)) {
-                    form(tool, (String)value, optional(call, "subject"), optional(call, "body"), request);
-                    return true;
-                }
+        ToolRequest candidate = ToolRequest.parse(generation);
+        if (candidate == null) return false;
+        for (Tool tool : Tool.values()) {
+            if (tool.id.equals(candidate.tool)) {
+                form(tool, candidate.value, candidate.subject, candidate.body, request);
+                return true;
             }
-        } catch (JSONException ignored) {
-            // The caller keeps the request and presents the manual tools.
         }
         return false;
-    }
-
-    private static String optional(JSONObject call, String field) {
-        Object value = call.opt(field);
-        return value instanceof String ? ChatStorage.shorten((String) value, 8192) : "";
     }
 
     private void form(Tool tool, String value, String subject, String bodyText, String command) {
@@ -153,6 +130,7 @@ final class PhoneActions {
             return;
         }
         LinearLayout body = column();
+        body.addView(activity.label("Review the details before continuing to another app.", 13, MainActivity.MUTED, false));
         EditText input = field(body, tool.hint, value, tool == Tool.SHARE, tool == Tool.EMAIL);
         EditText mailSubject = tool == Tool.EMAIL ? field(body, "Subject", subject, false, false) : null;
         EditText mailBody = tool == Tool.EMAIL ? field(body, "Message", bodyText, true, false) : null;
@@ -160,52 +138,21 @@ final class PhoneActions {
         go.setOnClickListener(v -> {
             String arg = input.getText().toString().trim();
             if (arg.isEmpty()) { input.setError(tool.hint); input.requestFocus(); return; }
-            Intent intent;
-            String status;
-            switch (tool) {
-                case MAP:
-                    intent = new Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=" + Uri.encode(arg)));
-                    status = "Opened the map.";
-                    break;
-                case WEB:
-                    intent = new Intent(Intent.ACTION_WEB_SEARCH).putExtra(SearchManager.QUERY, arg);
-                    status = "Opened web search.";
-                    break;
-                case EMAIL:
-                    if (!android.util.Patterns.EMAIL_ADDRESS.matcher(arg).matches()) {
-                        input.setError("Enter one email address."); input.requestFocus(); return;
-                    }
-                    String title = mailSubject.getText().toString();
-                    String message = mailBody.getText().toString();
-                    Uri mail = Uri.parse("mailto:" + Uri.encode(arg, "@") + "?subject=" + Uri.encode(title)
-                        + "&body=" + Uri.encode(message));
-                    intent = new Intent(Intent.ACTION_SENDTO, mail)
-                        .putExtra(Intent.EXTRA_SUBJECT, title).putExtra(Intent.EXTRA_TEXT, message);
-                    status = "Opened the email draft.";
-                    break;
-                case EVENT:
-                    intent = new Intent(Intent.ACTION_INSERT, CalendarContract.Events.CONTENT_URI)
-                        .putExtra(CalendarContract.Events.TITLE, arg);
-                    status = "Opened the calendar draft.";
-                    break;
-                case SHARE:
-                    intent = shareIntent(arg);
-                    status = "Opened sharing options.";
-                    break;
-                default: throw new AssertionError(tool);
+            try {
+                ToolRequest request = new ToolRequest(tool.id, arg,
+                    mailSubject == null ? "" : mailSubject.getText().toString(),
+                    mailBody == null ? "" : mailBody.getText().toString());
+                launch(request.handoff(), tool.title + " · Handed off to Android.", command, go);
+            } catch (IllegalArgumentException invalid) {
+                input.setError(invalid.getMessage());
+                input.requestFocus();
             }
-            launch(intent, status, command, go);
         });
         open(tool.title, body);
     }
 
     void shareReply(String reply, View source) {
-        launch(shareIntent(reply), "Opened sharing options.", "", source);
-    }
-
-    private static Intent shareIntent(String text) {
-        return Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
-            .putExtra(Intent.EXTRA_TEXT, text), null);
+        launch(new ToolRequest("share_text", reply, "", "").handoff(), "Opened sharing options.", "", source);
     }
 
     private void launch(Intent intent, String status, String command, View source) {
@@ -250,7 +197,13 @@ final class PhoneActions {
             entries.sort((a,b) -> order.compare(a.name,b.name));
             activity.postIfActive(() -> {
                 if (!list.isAttachedToWindow()) return;
-                ArrayAdapter<AppEntry> adapter = new ArrayAdapter<>(activity, android.R.layout.simple_list_item_1, entries);
+                ArrayAdapter<AppEntry> adapter = new ArrayAdapter<AppEntry>(activity, android.R.layout.simple_list_item_1, entries) {
+                    @Override public View getView(int position, View recycled, android.view.ViewGroup parent) {
+                        TextView item = (TextView) super.getView(position, recycled, parent);
+                        item.setTextColor(MainActivity.TEXT);
+                        return item;
+                    }
+                };
                 empty.setText("No matching apps.");
                 list.setAdapter(adapter);
                 adapter.getFilter().filter(query.getText());
@@ -262,7 +215,7 @@ final class PhoneActions {
                 list.setOnItemClickListener((parent, view, index, id) -> {
                     AppEntry app = adapter.getItem(index);
                     if (app == null) return;
-                    Intent open = Intent.makeMainActivity(app.component);
+                    Intent open = ToolRequest.launchApp(app.component);
                     launch(open, "Opened " + app.name + ".", command, view);
                 });
             });
@@ -289,15 +242,19 @@ final class PhoneActions {
         return column;
     }
 
+    private void group(LinearLayout body, String name) {
+        body.addView(com.pocketnpu.app.ui.UiKit.sectionHeader(activity, activity.tokens(), name));
+    }
+
     private void row(LinearLayout body, String title, int icon, boolean primary, Runnable action) {
-        TextView row = activity.label(title, 16, primary ? MainActivity.ACCENT : MainActivity.TEXT, true);
+        TextView row = activity.label(title, 16, primary ? activity.tokens().accentSecondary : MainActivity.TEXT, true);
         row.setMinHeight(activity.dp(52));
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(activity.dp(12), activity.dp(7), activity.dp(12), activity.dp(7));
-        row.setCompoundDrawablesRelative(activity.tinted(icon, 21, primary ? MainActivity.ACCENT : MainActivity.MUTED),
+        row.setCompoundDrawablesRelative(activity.tinted(icon, 21, activity.tokens().accentSecondary),
             null, activity.tinted(R.drawable.chat_next, 16, MainActivity.MUTED), null);
         row.setCompoundDrawablePadding(activity.dp(12));
-        row.setBackground(activity.touchSurface(MainActivity.SURFACE, 14, MainActivity.LINE));
+        row.setBackground(activity.touchSurface(activity.tokens().bgSecondary, 14, MainActivity.LINE));
         row.setOnClickListener(v -> { close(); action.run(); });
         row.setFocusable(true);
         LinearLayout.LayoutParams bounds = new LinearLayout.LayoutParams(-1, -2);
@@ -318,7 +275,16 @@ final class PhoneActions {
         field.setInputType(InputType.TYPE_CLASS_TEXT | (email ? InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS :
             multiline ? InputType.TYPE_TEXT_FLAG_MULTI_LINE : InputType.TYPE_TEXT_FLAG_CAP_SENTENCES));
         field.setFilters(new InputFilter[]{new InputFilter.LengthFilter(multiline ? 8192 : 512)});
+        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        field.setBackground(activity.surface(activity.tokens().bgSecondary, 12, MainActivity.LINE));
+        int inset = activity.dp(12);
+        field.setPadding(inset, inset, inset, inset);
         field.setText(value);
+        TextView caption = activity.label(label, 12, MainActivity.MUTED, true);
+        caption.setPadding(0, inset, 0, activity.dp(5));
+        field.setId(View.generateViewId());
+        caption.setLabelFor(field.getId());
+        parent.addView(caption);
         parent.addView(field, -1, -2);
         return field;
     }
@@ -327,7 +293,8 @@ final class PhoneActions {
         Button button = new Button(activity);
         button.setText(label);
         button.setAllCaps(false);
-        button.setTextColor(0xff101716);
+        button.setTextColor(activity.tokens().onAccent);
+        button.setMinHeight(activity.dp(48));
         button.setBackground(activity.touchSurface(MainActivity.ACCENT, 16, MainActivity.ACCENT));
         LinearLayout.LayoutParams bounds = new LinearLayout.LayoutParams(-1, -2);
         bounds.topMargin = activity.dp(10);

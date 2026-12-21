@@ -10,7 +10,7 @@ import java.io.File;
 public final class DeviceHistorySmoke extends ContextWrapper {
     private final File folder;
 
-    private DeviceHistorySmoke(File folder) {
+    DeviceHistorySmoke(File folder) {
         super(null);
         this.folder = folder;
     }

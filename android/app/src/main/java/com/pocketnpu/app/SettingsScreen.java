@@ -3,7 +3,6 @@ package com.pocketnpu.app;
 import android.app.AlertDialog;
 import android.view.View;
 import android.widget.Button;
-import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
@@ -22,7 +21,7 @@ import java.util.Locale;
 final class SettingsScreen {
     private final MainActivity activity;
     private DesignTokens t;
-    private TextView cacheText, privacyStatsText;
+    private TextView cacheText, privacyStatsText, memoryState, docsState, mcpState;
 
     SettingsScreen(MainActivity activity, DesignTokens t) {
         this.activity = activity;
@@ -93,13 +92,21 @@ final class SettingsScreen {
         LinearLayout genCard = UiKit.card(activity, t);
         genCard.addView(UiKit.label(activity, "Chat preferences", 15, t.textPrimary, true));
         Button legacyGen = UiKit.secondaryButton(activity, t, "Context, reply length and instructions");
-        legacyGen.setOnClickListener(v -> showGenerationDialog());
-        Button convBtn = UiKit.secondaryButton(activity, t, "Memory and documents");
-        convBtn.setOnClickListener(v -> activity.legacySettings().show());
+        legacyGen.setOnClickListener(v -> {
+            if (activity.chatScreen().isBusy()) {
+                activity.showFeedback("Finish this turn before changing generation settings.", false);
+                return;
+            }
+            activity.legacySettings().generationSettings();
+        });
         LinearLayout.LayoutParams lpTop = new LinearLayout.LayoutParams(-1, -2);
         lpTop.topMargin = DesignTokens.dp(activity, 8);
         genCard.addView(legacyGen, lpTop);
-        genCard.addView(convBtn, lpTop);
+        memoryState = settingsRow(genCard, "Memory", R.drawable.chat_history,
+            activity.legacySettings()::conversationSettings);
+        docsState = settingsRow(genCard, "Document search · RAG", R.drawable.tool_search,
+            activity.legacySettings()::documentSettings);
+        mcpState = settingsRow(genCard, "MCP tools", R.drawable.chat_tools, activity::openMcpTools);
         page.addView(genCard);
 
         // Storage Manager Card
@@ -220,58 +227,41 @@ final class SettingsScreen {
         return s;
     }
 
-    private void showGenerationDialog() {
-        LinearLayout box = new LinearLayout(activity);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setBackgroundColor(t.bgPrimary);
-        int p = DesignTokens.dp(activity, 18);
-        box.setPadding(p, p, p, p);
-        Spinner ctxSpin = new Spinner(activity);
-        String[] ctxOpts = {"1,024 tokens", "2,048 tokens", "4,096 tokens", "8,192 tokens"};
-        UiKit.styleSpinner(ctxSpin, t, ctxOpts,
-            Math.max(0, Math.min(3, Integer.numberOfTrailingZeros(activity.preferences().getInt("context_length", 2048)) - 10)));
-        box.addView(UiKit.label(activity, "Context window", 13, t.textSecondary, true));
-        box.addView(ctxSpin);
-
-        Spinner repSpin = new Spinner(activity);
-        String[] repOpts = {"64 tokens", "128 tokens", "256 tokens", "512 tokens", "1,024 tokens"};
-        UiKit.styleSpinner(repSpin, t, repOpts,
-            Math.max(0, Math.min(4, Integer.numberOfTrailingZeros(activity.preferences().getInt("reply_limit", 256)) - 6)));
-        box.addView(UiKit.label(activity, "Max reply tokens", 13, t.textSecondary, true));
-        box.addView(repSpin);
-
-        EditText sys = new EditText(activity);
-        sys.setHint("Optional custom system prompt");
-        sys.setText(activity.preferences().getString("instructions", ""));
-        sys.setTextColor(t.textPrimary);
-        sys.setHintTextColor(t.textSecondary);
-        sys.setTextSize(14);
-        sys.setMinLines(3);
-        box.addView(UiKit.label(activity, "System instructions", 13, t.textSecondary, true));
-        box.addView(sys);
-
-        new AlertDialog.Builder(activity)
-            .setTitle("Chat preferences")
-            .setView(box)
-            .setNegativeButton("Cancel", null)
-            .setPositiveButton("Save", (d, w) -> {
-                int prevCtx = activity.preferences().getInt("context_length", 2048);
-                int nextCtx = 1024 << ctxSpin.getSelectedItemPosition();
-                activity.preferences().edit()
-                    .putInt("context_length", nextCtx)
-                    .putInt("reply_limit", 64 << repSpin.getSelectedItemPosition())
-                    .putString("instructions", sys.getText().toString().trim())
-                    .apply();
-                if (nextCtx != prevCtx && activity.engine().activeSpec() != null) {
-                    activity.showFeedback("Saved generation defaults. Reloading model context…", false);
-                    activity.reloadSavedModel();
-                } else {
-                    activity.showFeedback("Saved generation defaults.", false);
-                }
-            }).show();
+    private TextView settingsRow(LinearLayout card, String name, int icon, Runnable open) {
+        LinearLayout row = new LinearLayout(activity);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        row.setFocusable(true);
+        row.setOnClickListener(v -> open.run());
+        row.setBackground(UiKit.touchSurface(activity, t, t.surface, 12, 0));
+        int d = DesignTokens.dp(activity, 12);
+        row.setPaddingRelative(0, d, 0, d);
+        android.widget.ImageView image = new android.widget.ImageView(activity);
+        image.setImageDrawable(UiKit.tintedIcon(activity, icon, 20, t.accentSecondary));
+        row.addView(image, DesignTokens.dp(activity, 22), DesignTokens.dp(activity, 22));
+        LinearLayout labels = new LinearLayout(activity);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.setPaddingRelative(d, 0, d, 0);
+        labels.addView(UiKit.label(activity, name, 14, t.textPrimary, true));
+        TextView detail = UiKit.label(activity, "", 12, t.textSecondary, false);
+        labels.addView(detail);
+        row.addView(labels, new LinearLayout.LayoutParams(0, -2, 1f));
+        android.widget.ImageView arrow = new android.widget.ImageView(activity);
+        arrow.setImageDrawable(UiKit.tintedIcon(activity, R.drawable.chat_next, 16, t.textSecondary));
+        row.addView(arrow, DesignTokens.dp(activity, 16), DesignTokens.dp(activity, 16));
+        card.addView(row);
+        return detail;
     }
 
     void refresh() {
+        if (memoryState != null) {
+            memoryState.setText(activity.preferences().getBoolean("memory_on", false)
+                ? "On · Saved notes added to chats" : "Off · Manage saved notes");
+            int count = activity.storage().documentCount();
+            docsState.setText((activity.preferences().getBoolean("rag_on", false) ? "On" : "Off")
+                + " · " + count + (count == 1 ? " local file" : " local files"));
+            mcpState.setText(activity.preferences().getString("mcp_endpoint", "").isEmpty()
+                ? "Connect a server" : "Server saved · Discover tools");
+        }
         if (cacheText != null) {
             cacheText.setText("Block cache: " + StorageInspector.formatBytes(StorageInspector.cacheUsedBytes(activity)));
         }

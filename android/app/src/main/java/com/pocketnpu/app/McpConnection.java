@@ -33,6 +33,7 @@ final class McpConnection implements AutoCloseable {
         URI uri = new URI(text.trim());
         String host = uri.getHost();
         String scheme = uri.getScheme();
+        if (uri.getPort() == 0 || uri.getPort() > 65535) throw new IOException("Invalid server port.");
         if (host == null || uri.getUserInfo() != null || uri.getFragment() != null || uri.getQuery() != null) {
             throw new IOException("Enter a server URL without credentials, a query, or a fragment.");
         }
@@ -45,7 +46,7 @@ final class McpConnection implements AutoCloseable {
     }
 
     McpConnection(URL endpoint, String bearer) throws Exception {
-        this.endpoint = endpoint;
+        this.endpoint = endpoint(endpoint.toExternalForm());
         this.bearer = bearer.trim();
         if (!this.bearer.isEmpty() && !"https".equalsIgnoreCase(endpoint.getProtocol())) {
             throw new IOException("Bearer tokens require HTTPS.");
@@ -115,7 +116,9 @@ final class McpConnection implements AutoCloseable {
         if (output.length() == 0 && result.optJSONObject("structuredContent") != null) {
             output.append(ChatStorage.shorten(result.getJSONObject("structuredContent").toString(2), 6000));
         }
-        return output.toString().trim();
+        String text = output.toString().trim();
+        if (text.isEmpty()) throw new IOException("The tool returned no text or structured result.");
+        return text;
     }
 
     private JSONObject call(String method, JSONObject params) throws Exception {
@@ -177,7 +180,8 @@ final class McpConnection implements AutoCloseable {
     private static boolean matches(JSONObject reply, long id) {
         Object responseId = reply.opt("id");
         return "2.0".equals(reply.optString("jsonrpc"))
-            && responseId instanceof Number && ((Number) responseId).longValue() == id;
+            && (responseId instanceof Integer || responseId instanceof Long)
+            && ((Number) responseId).longValue() == id;
     }
 
     private static JSONObject readEvents(InputStream input, long id) throws Exception {
@@ -190,10 +194,14 @@ final class McpConnection implements AutoCloseable {
                 JSONObject reply = new JSONObject(data.toString());
                 if (matches(reply, id)) return reply;
                 data.setLength(0);
-            } else if (line.startsWith("data:")) {
+            } else if (line.startsWith("data:") || line.equals("data")) {
                 if (data.length() > 0) data.append('\n');
-                data.append(line.substring(line.startsWith("data: ") ? 6 : 5));
+                if (line.length() >= 5) data.append(line.substring(line.startsWith("data: ") ? 6 : 5));
             }
+        }
+        if (data.length() > 0) {
+            JSONObject reply = new JSONObject(data.toString());
+            if (matches(reply, id)) return reply;
         }
         throw new IOException("The MCP event stream closed before the reply.");
     }

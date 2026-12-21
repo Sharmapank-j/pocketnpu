@@ -207,6 +207,10 @@ final class ChatStorage extends SQLiteOpenHelper {
     }
 
     void addDocument(String name, String text) {
+        if (text == null || text.trim().isEmpty() || text.length() > MAX_DOCUMENT_BYTES
+                || text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > MAX_DOCUMENT_BYTES) {
+            throw new IllegalArgumentException("Choose nonempty UTF-8 text up to 128 KiB.");
+        }
         SQLiteDatabase db = getWritableDatabase();
         db.beginTransaction();
         try {
@@ -300,9 +304,10 @@ final class ChatStorage extends SQLiteOpenHelper {
     }
 
     static String shorten(String text, int max) {
+        if (max <= 0) return "";
         if (text.length() <= max) return text;
-        int end = max;
-        if (Character.isHighSurrogate(text.charAt(end - 1))) end--;
+        int end = max - 1;
+        if (end > 0 && Character.isHighSurrogate(text.charAt(end - 1))) end--;
         return text.substring(0, end) + "…";
     }
 

@@ -90,4 +90,13 @@ jobs:
           java -ea -cp "target/java-tests;$jar;$json;$sdk" com.pocketnpu.tests.PocketNpuAndroidTests
           if ($LASTEXITCODE) { exit 1 }
           # Compile device checks on CI. Execution needs a signed installation and real hardware.
-          javac -encoding UTF-8 --release 11 -cp "$jar;$sdk" -d target/device-tests android/tests/DeviceChatSmoke.java android/tests/DeviceHistorySmoke.java android/app/src/main/java/com/pocketnpu/app/ChatStorage.java
+          $app = 'android/app/src/main/java/com/pocketnpu/app'
+          $sources = @(
+            'android/tests/DeviceChatSmoke.java', 'android/tests/DeviceHistorySmoke.java',
+            'android/tests/DeviceMcpSmoke.java', 'android/tests/DeviceFeatureSmoke.java',
+            "$app/ChatStorage.java", "$app/McpConnection.java", "$app/ToolRequest.java", "$app/TurnContext.java"
+          )
+          javac -encoding UTF-8 --release 11 -cp "$jar;$sdk" -d target/device-tests @sources
+          if ($LASTEXITCODE) { exit 1 }
+          # The MCP fixture uses a local socket and runs on both the desktop JVM and Android.
+          java -ea -cp "target/device-tests;$json;$sdk" com.pocketnpu.app.DeviceMcpSmoke

@@ -2137,6 +2137,48 @@ mod tests {
         assert!(cfg.use_gelu);
     }
 
+    #[test]
+    #[ignore = "requires POCKETNPU_TEST_MMPROJ pointing to a real Qwen projector"]
+    fn real_qwen_projector_encodes_two_distinct_inputs() {
+        use crate::bundle::{BundleComponent, BundleComponentRole};
+        use crate::storage_provider::LocalFileStorageProvider;
+        let path = std::env::var("POCKETNPU_TEST_MMPROJ").expect("provide the projector GGUF");
+        let component = BundleComponent {
+            role: BundleComponentRole::MultimodalProjector,
+            source_id: path.clone(),
+            provider: Arc::new(LocalFileStorageProvider::open(Path::new(&path)).unwrap()),
+            meta: crate::gguf::read_gguf_meta(&path).unwrap(),
+            is_lazy_optional: true,
+            discovery_note: "projector test".into(),
+        };
+        let view = ModelBundle::from_single_component(component).unwrap();
+        let opts = VisionEncodeOptions {
+            min_pixels: 4096,
+            max_pixels: 4096,
+            staging_arena_bytes: 32 << 20,
+            resident_weights: false,
+        };
+        let encoder =
+            Qwen3VlVisionEncoder::open_component_bundle(view, 2048, opts.staging_arena_bytes)
+                .unwrap();
+        let encode = |offset: u8| {
+            let pixels = (0..64 * 64 * 3)
+                .map(|i| (i as u8).wrapping_add(offset))
+                .collect();
+            let image = RgbImageInput::new(64, 64, pixels).unwrap();
+            let encoded = encoder.encode_image(&image, opts, None, None).unwrap();
+            assert_eq!((encoded.n_tokens, encoded.embed_dim), (4, 2048));
+            assert_eq!(encoded.embeddings.len(), 4 * 2048);
+            assert!(encoded.embeddings.iter().all(|v| v.is_finite()));
+            encoded.embeddings
+        };
+        let first = encode(0);
+        let second = encode(127);
+        let delta: f32 = first.iter().zip(second).map(|(a, b)| (a - b).abs()).sum();
+        assert!(delta > 0.01, "projector ignored input changes");
+        eprintln!("Two RGB inputs produced four 2048-wide tokens each, L1 distance {delta}");
+    }
+
     fn scalar_reference_vit(
         bundle: &ModelBundle,
         cfg: &MmprojConfig,

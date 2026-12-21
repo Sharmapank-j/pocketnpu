@@ -87,6 +87,8 @@ public final class MainActivity extends Activity implements EngineCallbacks {
     private SettingsScreen settingsScreen;
 
     private FrameLayout contentHost;
+    private LinearLayout shell;
+    private boolean rail;
     private View navBarView;
     private View navDividerView;
     private final View[] tabViews = new View[Tab.values().length];
@@ -158,9 +160,8 @@ public final class MainActivity extends Activity implements EngineCallbacks {
         getWindow().setStatusBarColor(tokens.bgSecondary);
         getWindow().setNavigationBarColor(tokens.bgSecondary);
 
-        boolean rail = DesignTokens.useNavigationRail(this);
         LinearLayout root = new LinearLayout(this);
-        root.setOrientation(rail ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        shell = root;
         root.setBackgroundColor(tokens.bgPrimary);
 
         if (Build.VERSION.SDK_INT >= 30) {
@@ -170,13 +171,11 @@ public final class MainActivity extends Activity implements EngineCallbacks {
                     | WindowInsets.Type.displayCutout());
                 android.graphics.Insets ime = insets.getInsets(WindowInsets.Type.ime());
                 root.setPadding(bars.left, bars.top, bars.right, Math.max(bars.bottom, ime.bottom));
-                if (!rail && navBarView != null) {
-                    boolean imeOpen = ime.bottom > bars.bottom + dp(80) && activeTab == Tab.CHAT;
-                    navBarView.setVisibility(imeOpen ? View.GONE : View.VISIBLE);
-                    if (navDividerView != null) {
-                        navDividerView.setVisibility(imeOpen ? View.GONE : View.VISIBLE);
-                    }
-                }
+                boolean typing = ime.bottom > bars.bottom + dp(80);
+                boolean hideNav = typing && (rail || activeTab == Tab.CHAT);
+                navBarView.setVisibility(hideNav ? View.GONE : View.VISIBLE);
+                navDividerView.setVisibility(hideNav ? View.GONE : View.VISIBLE);
+                chatScreen.adaptLayout(typing);
                 return WindowInsets.CONSUMED;
             });
         }
@@ -196,35 +195,8 @@ public final class MainActivity extends Activity implements EngineCallbacks {
             contentHost.addView(v, new FrameLayout.LayoutParams(-1, -1));
         }
 
-        LinearLayout nav = new LinearLayout(this);
-        nav.setOrientation(rail ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
-        nav.setBackgroundColor(tokens.bgSecondary);
-        int p = dp(4);
-        nav.setPadding(p, p, p, p);
-        for (Tab tab : Tab.values()) {
-            LinearLayout item = buildNavItem(tab, rail);
-            navItems[tab.ordinal()] = item;
-            nav.addView(item, rail
-                ? new LinearLayout.LayoutParams(dp(84), dp(64))
-                : new LinearLayout.LayoutParams(0, dp(56), 1f));
-        }
-
-        if (rail) {
-            navBarView = nav;
-            navDividerView = null;
-            root.addView(nav, new LinearLayout.LayoutParams(-2, -1));
-            View div = new View(this);
-            div.setBackgroundColor(tokens.border);
-            root.addView(div, new LinearLayout.LayoutParams(Math.max(1, dp(1)), -1));
-            root.addView(contentHost, new LinearLayout.LayoutParams(0, -1, 1f));
-        } else {
-            navBarView = nav;
-            navDividerView = UiKit.divider(this, tokens);
-            root.addView(contentHost, new LinearLayout.LayoutParams(-1, 0, 1f));
-            root.addView(navDividerView);
-            root.addView(nav, new LinearLayout.LayoutParams(-1, -2));
-        }
-
+        arrangeNavigation();
+        chatScreen.adaptLayout(false);
         setContentView(root);
         if (Build.VERSION.SDK_INT >= 30) {
             android.view.WindowInsetsController wic = getWindow().getInsetsController();
@@ -237,7 +209,59 @@ public final class MainActivity extends Activity implements EngineCallbacks {
         updateNavHighlight();
     }
 
-    private LinearLayout buildNavItem(Tab tab, boolean rail) {
+    @Override
+    public void onConfigurationChanged(android.content.res.Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        if (shell == null) return;
+        // Keep the live chat, pending stream, model and inputs when the window rotates.
+        if (rail != DesignTokens.useNavigationRail(this)) {
+            arrangeNavigation();
+            updateNavHighlight();
+        }
+        chatScreen.adaptLayout(false);
+        shell.requestApplyInsets();
+    }
+
+    private void arrangeNavigation() {
+        LinearLayout root = shell;
+        rail = DesignTokens.useNavigationRail(this);
+        root.removeAllViews();
+        root.setOrientation(rail ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        LinearLayout nav = new LinearLayout(this);
+        nav.setOrientation(rail ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        nav.setBackgroundColor(tokens.bgSecondary);
+        int p = dp(4);
+        nav.setPadding(p, p, p, p);
+        for (Tab tab : Tab.values()) {
+            LinearLayout item = buildNavItem(tab);
+            navItems[tab.ordinal()] = item;
+            nav.addView(item, rail
+                ? new LinearLayout.LayoutParams(dp(84), dp(64))
+                : new LinearLayout.LayoutParams(0, dp(56), 1f));
+        }
+
+        if (rail) {
+            navDividerView = new View(this);
+            android.widget.ScrollView railScroll = new android.widget.ScrollView(this);
+            railScroll.setVerticalScrollBarEnabled(false);
+            railScroll.setBackgroundColor(tokens.bgSecondary);
+            railScroll.addView(nav, new FrameLayout.LayoutParams(-2, -2));
+            navBarView = railScroll;
+            root.addView(railScroll, new LinearLayout.LayoutParams(-2, -1));
+            View div = navDividerView;
+            div.setBackgroundColor(tokens.border);
+            root.addView(div, new LinearLayout.LayoutParams(Math.max(1, dp(1)), -1));
+            root.addView(contentHost, new LinearLayout.LayoutParams(0, -1, 1f));
+        } else {
+            navBarView = nav;
+            navDividerView = UiKit.divider(this, tokens);
+            root.addView(contentHost, new LinearLayout.LayoutParams(-1, 0, 1f));
+            root.addView(navDividerView);
+            root.addView(nav, new LinearLayout.LayoutParams(-1, -2));
+        }
+    }
+
+    private LinearLayout buildNavItem(Tab tab) {
         LinearLayout item = new LinearLayout(this);
         item.setOrientation(LinearLayout.VERTICAL);
         item.setGravity(Gravity.CENTER);
@@ -551,8 +575,11 @@ public final class MainActivity extends Activity implements EngineCallbacks {
     String modelDescription() { return engine.activeModelLabel(); }
     boolean modelReadyForActions() { return chatScreen.modelReadyForActions(); }
     void pickModel() { navigateTo(Tab.MODELS); }
-    void showHistory() { chatScreen.showHistory(); }
+    void showHistory() { navigateTo(Tab.CHAT); chatScreen.showHistory(); }
     void enterActionMode() { navigateTo(Tab.CHAT); chatScreen.enterActionMode(); }
+    void refreshSettings() {
+        if (activeTab == Tab.SETTINGS) settingsScreen.refresh();
+    }
     void openMcpTools() { legacySettings.mcpSettings(); }
     void attachToolResult(String name, String output) { navigateTo(Tab.CHAT); chatScreen.attachToolResult(name, output); }
     void actionLaunched(String request, String statusText) { chatScreen.handleActionLaunched(request, statusText); }

@@ -58,23 +58,7 @@ public final class VisionPreprocessor {
             decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB));
         });
         try {
-            int[] pixels = new int[224 * 224];
-            bitmap.getPixels(pixels, 0, 224, 0, 0, 224, 224);
-            byte[] rgb = new byte[pixels.length * 3];
-            for (int i = 0; i < pixels.length; i++) {
-                rgb[3 * i] = (byte) (pixels[i] >>> 16);
-                rgb[3 * i + 1] = (byte) (pixels[i] >>> 8);
-                rgb[3 * i + 2] = (byte) pixels[i];
-            }
-            String result = "";
-            try {
-                result = PocketNpuNative.describeImage(rgb);
-            } catch (Throwable ignored) {
-                result = "";
-            }
-            if (result == null || result.isEmpty()) {
-                result = "Attached image (" + dims[0] + "x" + dims[1] + ")";
-            }
+            String result = classifyCrop(bitmap);
             return new PreparedPhoto(
                 result,
                 Bitmap.createScaledBitmap(bitmap, 88, 88, true),
@@ -84,6 +68,27 @@ public final class VisionPreprocessor {
             );
         } finally {
             bitmap.recycle();
+        }
+    }
+
+    /** Classify a 224 x 224 center crop. An empty result means the classifier was unavailable. */
+    public static String classifyCrop(Bitmap bitmap) {
+        if (bitmap.getWidth() != 224 || bitmap.getHeight() != 224) {
+            throw new IllegalArgumentException("Expected a 224 x 224 photo crop.");
+        }
+        int[] pixels = new int[224 * 224];
+        bitmap.getPixels(pixels, 0, 224, 0, 0, 224, 224);
+        byte[] rgb = new byte[pixels.length * 3];
+        for (int i = 0; i < pixels.length; i++) {
+            rgb[3 * i] = (byte) (pixels[i] >>> 16);
+            rgb[3 * i + 1] = (byte) (pixels[i] >>> 8);
+            rgb[3 * i + 2] = (byte) pixels[i];
+        }
+        try {
+            String result = PocketNpuNative.describeImage(rgb);
+            return result == null ? "" : result.trim();
+        } catch (RuntimeException | LinkageError unavailable) {
+            return "";
         }
     }
 
