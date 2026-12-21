@@ -22,3 +22,11 @@ Both builds generated the same 220 token IDs, text and EOS stop on the R13 MediM
 - Java assertions passed in host mode and in the additional parsing suite with a desktop JSON implementation. The signed APK, packaged AAR and native library passed the pre-install checks.
 
 Use the [project workflow](../../AGENTS.md) for later updates. See the [gap analysis](GAP_ANALYSIS.md) for validation still needed before release.
+
+## POCO update verification · 21 December 2026
+
+The signed ARM64 development APK from [the R13 source update](https://github.com/Sharmapank-j/pocketnpu/commit/55069ea961a1a7fa9258a70d471afa2b8f6e1e5c) replaced the previous app in place on the POCO X4 Pro. The original install timestamp remained intact. Android reported version 0.1.1, code 9. The installed APK matched the local SHA-256 digest `5812c34d40854b1582df6210ad8add2cf862611cd3de744b7233815d044af9a4`. The public release assets were unchanged.
+
+Android reported a successful cold activity start in 1,239 ms. This measures app launch only. The isolated `scripts/test_android_chat.ps1` check loaded the installed Java code and matching native library with MediMind v2 Q5_K_M. The engine returned 32 tokens and 32 streamed pieces. A second update check found the same APK and skipped installation. The application remained in the foreground.
+
+The check used an isolated session to avoid changing saved chats. It did not verify the contents of existing conversations, dashboard rendering, accessibility or sustained in-app performance. The [source commit checks](https://github.com/Sharmapank-j/pocketnpu/actions/runs/50801365711) passed for Linux, Windows and the Android SDK and app.
