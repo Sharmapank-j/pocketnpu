@@ -34,6 +34,8 @@ final class EngineScreen {
     private SparklineView cpuSpark, tpsSpark;
     private MemBarView memBar;
     private TextView infDecode, infPrefill, infTtft, infCtx, infBackend, infCache, moeFlowText;
+    private TextView layoutDetails;
+    private java.lang.ref.WeakReference<EngineTurnResult> plottedTurn = new java.lang.ref.WeakReference<>(null);
     private TextView benchOutput;
     private android.widget.Spinner profSpinner, mtpSpinner, kvSpinner;
     private Switch thinkSw, remoteSw;
@@ -56,6 +58,8 @@ final class EngineScreen {
     }
 
     View buildView(DesignTokens tokens) {
+        if (cpuVal != null) cpuVal.removeCallbacks(pollTask);
+        plottedTurn.clear();
         this.t = tokens;
         ScrollView sv = new ScrollView(activity);
         sv.setBackgroundColor(t.bgPrimary);
@@ -77,7 +81,7 @@ final class EngineScreen {
         LinearLayout row1 = twoColRow();
         LinearLayout cTile = UiKit.metricTile(activity, t, "CPU Load", "--%", "NEON/DotProd");
         cpuVal = (TextView) cTile.getChildAt(1);
-        LinearLayout rTile = UiKit.metricTile(activity, t, "RAM / Process PSS", "-- MiB", "LPDDR + zRAM");
+        LinearLayout rTile = UiKit.metricTile(activity, t, "RAM / Process PSS", "-- MiB", "Available / app");
         ramVal = (TextView) rTile.getChildAt(1);
         addPair(row1, cTile, rTile);
         hwCard.addView(row1);
@@ -86,7 +90,7 @@ final class EngineScreen {
         LinearLayout bTile = UiKit.metricTile(activity, t, "Battery & Voltage", "--%", "Power");
         batVal = (TextView) bTile.getChildAt(1);
         batSub = (TextView) bTile.getChildAt(2);
-        LinearLayout tTile = UiKit.metricTile(activity, t, "Thermals", "-- °C", "Regime");
+        LinearLayout tTile = UiKit.metricTile(activity, t, "Battery temperature", "Unavailable", "Live reading");
         thermalVal = (TextView) tTile.getChildAt(1);
         addPair(row2, bTile, tTile);
         hwCard.addView(row2);
@@ -111,19 +115,19 @@ final class EngineScreen {
 
         // Inference Telemetry Card
         LinearLayout infCard = UiKit.card(activity, t);
-        infCard.addView(UiKit.label(activity, "Live Inference Telemetry", 15, t.textPrimary, true));
+        infCard.addView(UiKit.label(activity, "Last inference", 15, t.textPrimary, true));
         LinearLayout r3 = twoColRow();
-        LinearLayout dTile = UiKit.metricTile(activity, t, "Decode Speed", "0.0 t/s", "Recent turn");
+        LinearLayout dTile = UiKit.metricTile(activity, t, "Decode", "—", "Tokens per second");
         infDecode = (TextView) dTile.getChildAt(1);
-        LinearLayout pTile = UiKit.metricTile(activity, t, "Prefill Speed", "0.0 t/s", "TTFT");
+        LinearLayout pTile = UiKit.metricTile(activity, t, "Prefill", "—", "Tokens per second");
         infPrefill = (TextView) pTile.getChildAt(1);
         addPair(r3, dTile, pTile);
         infCard.addView(r3);
 
         LinearLayout r4 = twoColRow();
-        LinearLayout ttTile = UiKit.metricTile(activity, t, "TTFT / Ctx", "-- ms", "KV Cache");
+        LinearLayout ttTile = UiKit.metricTile(activity, t, "First token", "—", "Includes setup");
         infTtft = (TextView) ttTile.getChildAt(1);
-        LinearLayout cxTile = UiKit.metricTile(activity, t, "Cache Hit / Flash IO", "--%", "-- MiB");
+        LinearLayout cxTile = UiKit.metricTile(activity, t, "Expert cache", "—", "Hit rate / reads");
         infCache = (TextView) cxTile.getChildAt(1);
         addPair(r4, ttTile, cxTile);
         infCard.addView(r4);
@@ -137,6 +141,9 @@ final class EngineScreen {
         infCtx.setPadding(0, DesignTokens.dp(activity, 3), 0, 0);
         infCard.addView(infBackend);
         infCard.addView(infCtx);
+        layoutDetails = UiKit.label(activity, "", 13, t.textSecondary, false);
+        layoutDetails.setPadding(0, DesignTokens.dp(activity, 6), 0, 0);
+        infCard.addView(layoutDetails);
         page.addView(infCard);
 
         // MoE & Out-of-Core Data Flow Card
@@ -375,13 +382,12 @@ final class EngineScreen {
         if (ramVal != null && s.ramTotalMiB > 0) {
             long used = Math.max(0L, s.ramTotalMiB - s.ramAvailMiB);
             long otherUsed = Math.max(0L, used - s.processPssMiB);
-            ramVal.setText(s.ramAvailMiB + " free / " + s.processPssMiB + " MB PSS");
-            BundleInspectResult ins = activity.engine().activeInspect();
-            long cacheB = ins != null ? ins.expertCacheBudgetBytes / (1024L * 1024L) : 0L;
+            ramVal.setText(s.ramAvailMiB + " free / " + s.processPssMiB + " MiB PSS");
+            // A configured cache limit is not measured memory usage.
             memBar.setFractions(
                 otherUsed / (float) s.ramTotalMiB,
                 s.processPssMiB / (float) s.ramTotalMiB,
-                cacheB / (float) s.ramTotalMiB
+                0f
             );
         }
         if (batVal != null) {
@@ -389,11 +395,8 @@ final class EngineScreen {
             if (batSub != null) batSub.setText(s.charging ? "USB/AC Charging" : "On Battery");
         }
         if (thermalVal != null) {
-            EngineTurnResult tr = activity.engine().lastTurnResult();
-            String reg = tr != null ? tr.thermalRegime : "normal";
-            double temp = !Double.isNaN(s.batteryTempC) ? s.batteryTempC : (hw != null ? hw.maxZoneTempC : Double.NaN);
-            thermalVal.setText((!Double.isNaN(temp) ? String.format(Locale.US, "%.1f°C", temp) : "--")
-                + " · " + reg);
+            thermalVal.setText(Double.isNaN(s.batteryTempC) ? "Unavailable"
+                : String.format(Locale.US, "%.1f°C", s.batteryTempC));
         }
         if (clockText != null) {
             boolean anyClk = false;
@@ -415,24 +418,36 @@ final class EngineScreen {
         if (ins != null && !ins.hasError()) {
             infBackend.setText("Model: " + ins.modelName + " (" + ins.primaryArch + ") · Mode: " + ins.memoryMode
                 + " · CPU: " + ins.prefillThreads + "P/" + ins.decodeThreads + "D/" + ins.ioThreads + " IO"
-                + (ins.allowGpu ? " + Vulkan" : " (GPU off)"));
+                + (ins.allowGpu ? " · GPU allowed" : " (GPU off)"));
         } else {
             infBackend.setText("Backend: Idle · Load a bundle in Models");
+        }
+        if (ins == null || ins.hasError() || res == null || res.hasError()) {
+            layoutDetails.setText("");
             infCtx.setText("");
-            infDecode.setText("0.0 t/s");
-            infPrefill.setText("0.0 t/s");
+            infDecode.setText("—");
+            infPrefill.setText("—");
             infTtft.setText("-- ms");
             infCache.setText("--%");
             moeFlowText.setText("Storage -> Staging/ExpertCache -> Compute -> Evict & Recycle\nNo active out-of-core turn yet.");
+            return;
         }
-        if (res == null || res.hasError()) return;
+        String heat = "Engine thermal state · " + res.thermalRegime + " · " + res.thermalThrottleEvents + " pacing events";
+        String layout = res.stripeBytes > 0
+            ? String.format(Locale.US, "ARM64 decode layout · %.1f MiB · %.0f ms setup\n",
+                res.stripeBytes / 1048576.0, res.stripeSetupMs) : "";
+        layoutDetails.setText(layout + heat);
         infDecode.setText(String.format(Locale.US, "%.1f t/s", res.decodeTps));
         infPrefill.setText(String.format(Locale.US, "%.1f t/s", res.prefillTps));
         infTtft.setText(String.format(Locale.US, "%.0f ms", res.ttftMs));
         infCache.setText(res.expertRequests > 0
             ? String.format(Locale.US, "%.0f%% / %.1f MiB", res.expertHitPercent(), res.storageBytesRead / (1024.0 * 1024.0))
-            : "Dense in RAM");
-        if (res.decodeTps > 0) tpsSpark.push((float) res.decodeTps);
+            : "No requests");
+        // Polling the live hardware panel must not duplicate a completed turn.
+        if (res.decodeTps > 0 && plottedTurn.get() != res) {
+            tpsSpark.push((float) res.decodeTps);
+            plottedTurn = new java.lang.ref.WeakReference<>(res);
+        }
         infCtx.setText(String.format(Locale.US, "Context: %d / %d tok (reused=%d) | Vision tok=%d | MTP=%d/%d %s",
             res.promptTokens + res.generatedTokens, res.contextCapacity, res.reusedPromptTokens,
             res.multimodalTokensUsed, res.mtpAccepted, res.mtpDrafted,

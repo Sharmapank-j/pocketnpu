@@ -18,3 +18,9 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
+
+# Optional size-oriented build. Keep unwinding and all runtime safety checks.
+[profile.compact]
+inherits = "release"
+opt-level = "s"
+lto = "fat"

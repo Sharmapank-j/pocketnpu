@@ -102,6 +102,49 @@ fn greedy_finite(logits: &mut [f32]) -> usize {
     best_id
 }
 
+// Keep one extra score to detect ties at the cutoff. Equal top scores
+// require the original partition order to preserve seeded sampling.
+fn top_candidates(logits: &[f32], k: usize, inv_temp: f32) -> Vec<(usize, f32)> {
+    if (2..=128).contains(&k) && logits.len() >= 4096 && inv_temp.is_finite() && inv_temp > 0.0 {
+        let keep = k + 1;
+        let mut buf = Vec::with_capacity(2 * keep);
+        let mut floor = f32::NEG_INFINITY;
+        for (id, &logit) in logits.iter().enumerate() {
+            let score = logit * inv_temp;
+            if score >= floor {
+                buf.push((id, score));
+                if buf.len() == 2 * keep {
+                    let (_, cutoff, _) = buf.select_nth_unstable_by(k, |a, b| b.1.total_cmp(&a.1));
+                    floor = cutoff.1;
+                    buf.truncate(keep);
+                }
+            }
+        }
+        buf.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        if buf[..keep].windows(2).all(|w| w[0].1 != w[1].1) {
+            buf.truncate(k);
+            return buf;
+        }
+    }
+    full_candidates(logits, k, inv_temp)
+}
+
+fn full_candidates(logits: &[f32], k: usize, inv_temp: f32) -> Vec<(usize, f32)> {
+    let mut candidates: Vec<(usize, f32)> = logits
+        .iter()
+        .enumerate()
+        .map(|(id, &val)| (id, val * inv_temp))
+        .collect();
+
+    if k > 0 && candidates.len() > k {
+        candidates.select_nth_unstable_by(k - 1, |a, b| b.1.total_cmp(&a.1));
+        candidates.truncate(k);
+    }
+    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    candidates
+}
+
 /// Select the next token ID from mutable `logits` given recent tokens and sampling settings.
 pub fn sample_next_token(
     logits: &mut [f32],
@@ -111,20 +154,6 @@ pub fn sample_next_token(
 ) -> usize {
     if logits.is_empty() {
         return 0;
-    }
-
-    // No probability buffer is needed for greedy sampling. Keep a small
-    // bank of independent maxima to break the serial comparison chain.
-    if (params.temperature <= 0.0 || params.top_k == 1)
-        && (params.repeat_penalty <= 1.0 || params.repeat_last_n == 0 || recent_tokens.is_empty())
-    {
-        return greedy_finite(logits);
-    }
-    // Sanitize NaNs/Infs first so ordering and softmax remain finite.
-    for v in logits.iter_mut() {
-        if !v.is_finite() {
-            *v = f32::NEG_INFINITY;
-        }
     }
 
     if params.repeat_penalty > 1.0 && params.repeat_last_n > 0 && !recent_tokens.is_empty() {
@@ -138,39 +167,26 @@ pub fn sample_next_token(
             if recent_tokens[start..start + i].contains(&tok) {
                 continue;
             }
-            if logits[tok] > 0.0 {
+            if !logits[tok].is_finite() {
+                logits[tok] = f32::NEG_INFINITY;
+            } else if logits[tok] > 0.0 {
                 logits[tok] /= penalty;
-            } else if logits[tok].is_finite() {
+            } else {
                 logits[tok] *= penalty;
             }
         }
     }
 
     if params.temperature <= 0.0 || params.top_k == 1 {
-        let mut best_id = 0usize;
-        let mut best_val = f32::NEG_INFINITY;
-        for (id, &val) in logits.iter().enumerate() {
-            if val > best_val {
-                best_val = val;
-                best_id = id;
-            }
+        return greedy_finite(logits);
+    }
+    for value in logits.iter_mut() {
+        if !value.is_finite() {
+            *value = f32::NEG_INFINITY;
         }
-        return best_id;
     }
-
     let inv_temp = 1.0f32 / params.temperature;
-    let mut candidates: Vec<(usize, f32)> = logits
-        .iter()
-        .enumerate()
-        .map(|(id, &val)| (id, val * inv_temp))
-        .collect();
-
-    if params.top_k > 0 && candidates.len() > params.top_k {
-        candidates.select_nth_unstable_by(params.top_k - 1, |a, b| b.1.total_cmp(&a.1));
-        candidates.truncate(params.top_k);
-    }
-    candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
-
+    let candidates = top_candidates(logits, params.top_k, inv_temp);
     let max_logit = candidates[0].1;
     let mut probs: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
     let mut sum = 0.0f32;
@@ -221,6 +237,53 @@ pub fn sample_next_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_top_k_preserves_full_partition_order() {
+        let mut rng = SimpleRng::new(123);
+        let mut scores: Vec<_> = (0..8193).map(|_| rng.next_f32()).collect();
+        for k in [0, 2, 3, 40, 128, 129] {
+            for temp in [1.0, 0.75, 1.6] {
+                assert_eq!(
+                    top_candidates(&scores, k, temp),
+                    full_candidates(&scores, k, temp)
+                );
+            }
+        }
+        scores[..50].fill(5.0);
+        assert_eq!(
+            top_candidates(&scores, 40, 1.0),
+            full_candidates(&scores, 40, 1.0)
+        );
+        scores.fill(f32::NEG_INFINITY);
+        assert_eq!(
+            top_candidates(&scores, 2, 1.0),
+            full_candidates(&scores, 2, 1.0)
+        );
+    }
+
+    #[test]
+    fn greedy_penalty_sanitizes_and_deduplicates() {
+        let params = SamplingParams {
+            repeat_penalty: 2.0,
+            repeat_last_n: 8,
+            ..SamplingParams::greedy()
+        };
+        let mut scores = [f32::INFINITY, 8.0, 4.0, -2.0, f32::NAN];
+        assert_eq!(
+            sample_next_token(
+                &mut scores,
+                &[0, 1, 1, 3, 4, 9],
+                &params,
+                &mut SimpleRng::new(1)
+            ),
+            1
+        );
+        assert_eq!(
+            scores,
+            [f32::NEG_INFINITY, 4.0, 4.0, -4.0, f32::NEG_INFINITY]
+        );
+    }
 
     #[test]
     fn greedy_matches_first_finite_maximum_for_tails_ties_and_invalid_scores() {

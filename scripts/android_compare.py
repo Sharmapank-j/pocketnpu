@@ -109,6 +109,8 @@ def trial(opt, engine, prompt, count):
                 "--cache-type-k", "f16", "--cache-type-v", "f16", "--flash-attn", "auto",
                 "--temp", "0", "--repeat-penalty", "1", "--no-conversation",
                 "--no-display-prompt", "--no-warmup"]
+    if engine == "PocketNPU" and getattr(opt, "lookup_width", None) is not None:
+        args = ["env", f"POCKETNPU_LOOKAHEAD={opt.lookup_width}", *args]
     before = telemetry(opt.serial)
     start = time.perf_counter()
     stdout, stderr = shell(opt.serial, args)
@@ -116,8 +118,10 @@ def trial(opt, engine, prompt, count):
     if engine == "PocketNPU":
         payload = json.loads(stdout)
         data = payload.get("generation", payload)
-        result = dict(prompt_tokens=data["prompt_tokens"], generated_tokens=data["generated_tokens"],
+        result = dict(lookup_drafted=data.get("lookup_drafted"), lookup_accepted=data.get("lookup_accepted"),
+                      prompt_tokens=data["prompt_tokens"], generated_tokens=data["generated_tokens"],
                       stop=data["stop_reason"], ids=data["generated_token_ids"], text=data["text"].strip(),
+                      stripe_bytes=data.get("stripe_bytes", 0), stripe_setup_ms=data.get("stripe_setup_ms", 0.0),
                       thermal_regime=data.get("thermal_regime"),
                       thermal_throttle_events=data.get("thermal_throttle_events"),
                       ttft_ms=data["ttft_ms"], prefill_ms=data["prefill_ms"], prefill_tps=data["prefill_tok_per_sec"],

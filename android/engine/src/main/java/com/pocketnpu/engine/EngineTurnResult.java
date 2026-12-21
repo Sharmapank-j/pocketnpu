@@ -35,6 +35,10 @@ public final class EngineTurnResult {
     public final long mtpDrafted;
     public final long mtpAccepted;
     public final long reclaimedBytes;
+    /** Allocated ARM64 weight tiles, separate from the expert cache. */
+    public final long stripeBytes;
+    public final double stripeSetupMs;
+    public final int thermalThrottleEvents;
     public final String rawPayload;
 
     private EngineTurnResult(
@@ -46,7 +50,8 @@ public final class EngineTurnResult {
         long storageBytesRead, long storageReadOps, long prefetchIssued, long prefetchHits,
         long cacheCapacityBytes, long cacheResidentBytes, int multimodalTokensUsed,
         String mmprojFallbackNote, String mtpDisabledReason,
-        long mtpDrafted, long mtpAccepted, long reclaimedBytes, String rawPayload
+        long mtpDrafted, long mtpAccepted, long reclaimedBytes, long stripeBytes, double stripeSetupMs,
+        int thermalThrottleEvents, String rawPayload
     ) {
         this.error = error;
         this.text = text;
@@ -79,6 +84,9 @@ public final class EngineTurnResult {
         this.mtpDrafted = mtpDrafted;
         this.mtpAccepted = mtpAccepted;
         this.reclaimedBytes = reclaimedBytes;
+        this.stripeBytes = stripeBytes;
+        this.stripeSetupMs = stripeSetupMs;
+        this.thermalThrottleEvents = thermalThrottleEvents;
         this.rawPayload = rawPayload;
     }
 
@@ -90,7 +98,7 @@ public final class EngineTurnResult {
                     value.optString("error", "Unknown engine error"),
                     "", "error", "", 0, 0, 0, 0, 0, 0, 0, 0,
                     "", "", "normal", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    "", "", 0, 0, 0, payload
+                    "", "", 0, 0, 0, 0, 0, 0, payload
                 );
             }
             JSONObject rep = value.optJSONObject("report");
@@ -132,6 +140,9 @@ public final class EngineTurnResult {
                 tele.optLong("mtp_drafted", 0),
                 tele.optLong("mtp_accepted", 0),
                 tele.optLong("low_memory_reclaimed_bytes", 0),
+                rep.optLong("stripe_bytes", 0),
+                rep.optDouble("stripe_setup_ms", 0),
+                rep.optInt("thermal_throttle_events", 0),
                 payload
             );
         } catch (Exception e) {
@@ -139,7 +150,7 @@ public final class EngineTurnResult {
                 "Malformed engine response: " + e.getMessage(),
                 "", "error", "", 0, 0, 0, 0, 0, 0, 0, 0,
                 "", "", "normal", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                "", "", 0, 0, 0, payload
+                "", "", 0, 0, 0, 0, 0, 0, payload
             );
         }
     }

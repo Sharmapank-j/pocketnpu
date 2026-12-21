@@ -38,7 +38,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --locked --workspace
-      - run: python scripts/test_compare.py
+      - run: python -m unittest discover -s scripts -p "test*.py"
       - run: cargo run --locked -p pocketnpu-cli -- run --self-test --max-tokens 8
 
   android:
@@ -79,4 +79,12 @@ jobs:
           $sdk = "$env:ANDROID_HOME/platforms/android-35/android.jar"
           javac -encoding UTF-8 -cp "$jar;$sdk" -d target/java-tests android/tests/PocketNpuAndroidTests.java
           if ($LASTEXITCODE) { exit 1 }
-          java -cp "target/java-tests;$jar;$sdk" com.pocketnpu.tests.PocketNpuAndroidTests --host
+          java -ea -cp "target/java-tests;$jar;$sdk" com.pocketnpu.tests.PocketNpuAndroidTests --host
+          if ($LASTEXITCODE) { exit 1 }
+          # Desktop android.jar contains stubs. Supply a checksum-pinned JSON implementation for SDK tests only.
+          $json = Join-Path $env:RUNNER_TEMP 'json-20240303.jar'
+          Invoke-WebRequest -Uri 'https://repo.maven.apache.org/maven2/org/json/json/20240303/json-20240303.jar' -OutFile $json
+          if ((Get-FileHash -Algorithm SHA256 $json).Hash -ne '3CF6CD6892E32E2B4C1C39E0F52F5248A2F5B37646FDFBB79A66B46B618414ED') {
+            throw 'Unexpected test library digest'
+          }
+          java -ea -cp "target/java-tests;$jar;$json;$sdk" com.pocketnpu.tests.PocketNpuAndroidTests

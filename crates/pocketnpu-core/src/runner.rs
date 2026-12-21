@@ -1,6 +1,8 @@
 //! Phase 6 end-to-end streaming inference runner binding GGUF weights, `.pnpu-pack` sidecar,
 //! tokenizer, KV cache, asymmetric prefill / big-core-pinned decode `ClusterPool`s, and sampling.
 
+mod lookup;
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -133,6 +135,14 @@ pub struct GenerationResult {
     pub decode_tok_per_sec: f64,
     pub thermal_regime: String,
     pub thermal_throttle_events: usize,
+    /// Additional target-model input rows evaluated by prompt lookup.
+    pub lookup_drafted: usize,
+    /// Decode forwards avoided after matching target-model selections.
+    pub lookup_accepted: usize,
+    /// Extra resident bytes used by the optional ARM64 decode layout.
+    pub stripe_bytes: usize,
+    /// One-time layout construction, included in TTFT.
+    pub stripe_setup_ms: f64,
 }
 
 /// Persistent prompt + KV cache session reused across consecutive multi-turn requests.
@@ -349,6 +359,11 @@ pub struct InferenceRuntime<'a> {
     decode_pool: Option<ClusterPool>,
     session: Option<PrefixKvState>,
     trim_chat: bool,
+    lookahead: usize,
+    #[cfg(target_arch = "aarch64")]
+    stripe_bytes: std::sync::OnceLock<usize>,
+    #[cfg(target_arch = "aarch64")]
+    mapped_bytes: usize,
 }
 
 impl<'a> InferenceRuntime<'a> {
@@ -391,8 +406,8 @@ impl<'a> InferenceRuntime<'a> {
             .filter(|s| s.weight_permille > 0)
             .map(|s| s.weight_permille)
             .collect();
-        // Single-row decode avoids register spills on the Snapdragon 695. Prompt
-        // batches still share weight loads across four activation rows.
+        // On DOTPROD devices prompt batches can share each weight load
+        // across four activation rows. Decode selects its own row grouping.
         let use_k_prefill_tiles =
             hw.cpu.isa.dotprod && plan.decode_cores.len() >= 2 && !hw.cpu.clusters.is_empty();
         // Use dynamic work sharing on the Snapdragon 695 for longer
@@ -425,6 +440,14 @@ impl<'a> InferenceRuntime<'a> {
             decode_pool,
             session: None,
             trim_chat: false,
+            #[cfg(target_arch = "aarch64")]
+            stripe_bytes: Default::default(),
+            #[cfg(target_arch = "aarch64")]
+            mapped_bytes: mapped.file_len(),
+            lookahead: std::env::var("POCKETNPU_LOOKAHEAD")
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or_default(),
         })
     }
 
@@ -444,6 +467,12 @@ impl<'a> InferenceRuntime<'a> {
         if let Some(state) = &mut self.session {
             state.reset();
         }
+    }
+
+    /// Opt into greedy prompt lookup with up to three draft tokens. Zero disables it.
+    pub fn with_lookahead(mut self, tokens: usize) -> Self {
+        self.lookahead = tokens;
+        self
     }
 
     pub fn uses_pack(&self) -> bool {
@@ -702,7 +731,10 @@ impl<'a> InferenceRuntime<'a> {
         let decode_pool = &self.decode_pool;
         let mut thermal_ctrl =
             ThermalThrottleController::new(&hw.thermal, Duration::from_millis(500));
-        let mut reader = crate::scheduler::ThermalReader::start(&thermal_ctrl);
+        let mut reader = crate::scheduler::ThermalReader::for_core(
+            &thermal_ctrl,
+            plan.decode_cores.first().copied(),
+        );
         let mut cooldown_decode_pool: Option<ClusterPool> = None;
 
         // On desktop x86-64 CPUs, waking SMT siblings / extra guest vCPUs only pays off
@@ -738,6 +770,52 @@ impl<'a> InferenceRuntime<'a> {
             (decode_pool.as_ref(), None, plan.decode_cores.first())
         };
         let prefill_affinity = DecodeAffinity::bind(primary_core);
+        #[cfg(target_arch = "aarch64")]
+        let (stripe_bytes, stripe_setup_ms, setup_cancelled) =
+            if let Some(&bytes) = self.stripe_bytes.get() {
+                (bytes, 0.0, false)
+            } else if config
+                .max_tokens
+                .min(seq_cap.saturating_sub(prompt_ids.len()))
+                >= 128
+                && mm_embeddings.is_none()
+                && decode_pool
+                    .as_ref()
+                    .is_some_and(|p| p.narrow_k_quant_decode)
+                && hw.cpu.isa.dotprod
+                && std::arch::is_aarch64_feature_detected!("dotprod")
+                && thermal_ctrl.last_decision().pause_ms == 0
+                && std::env::var("POCKETNPU_ARM_STRIPES").as_deref() != Ok("0")
+            {
+                let start = Instant::now();
+                let available = pocketnpu_hw::memory::probe_memory().safe_model_budget_kib;
+                // Preserve the hardware memory reserve, existing model, KV and
+                // scratch allocations and another 128 MiB for application use.
+                let bytes = (available as usize)
+                    .saturating_mul(1024)
+                    .saturating_sub(self.mapped_bytes)
+                    .saturating_sub(state.kv.allocated_bytes())
+                    .saturating_sub(state.scratch.allocated_bytes())
+                    .saturating_sub(128 * 1024 * 1024)
+                    .min(1024 * 1024 * 1024);
+                let mut interrupted = false;
+                let built = *self.stripe_bytes.get_or_init(|| {
+                    model.prepare_stripes(
+                        bytes,
+                        decode_pool.as_ref().expect("checked decode pool"),
+                        || {
+                            interrupted |= cancelled();
+                            interrupted
+                        },
+                    )
+                });
+
+                (built, start.elapsed().as_secs_f64() * 1000., interrupted)
+            } else {
+                (0, 0.0, false)
+            };
+        #[cfg(not(target_arch = "aarch64"))]
+        let (stripe_bytes, stripe_setup_ms, setup_cancelled) = (0, 0.0, false);
         let t_start = Instant::now();
         let active_prefill_backend =
             if suffix_len > 1 && !thermal_ctrl.last_decision().disable_gpu_prefill {
@@ -745,7 +823,9 @@ impl<'a> InferenceRuntime<'a> {
             } else {
                 None
             };
-        let prefill_complete = if let Some(ref embs) = mm_embeddings {
+        let prefill_complete = if setup_cancelled {
+            false
+        } else if let Some(ref embs) = mm_embeddings {
             model.forward_embeddings_cancellable(
                 embs,
                 prompt_ids.len(),
@@ -800,6 +880,13 @@ impl<'a> InferenceRuntime<'a> {
         crate::stage_profile::set_decode_phase(true);
         let t_decode_start = Instant::now();
         let mut decode_forward_steps = 0usize;
+        let greedy = config.sampling.temperature <= 0.0 || config.sampling.top_k == 1;
+        let width = if greedy && mm_embeddings.is_none() && hw.memory.available_kib >= 512_000 {
+            self.lookahead
+        } else {
+            0
+        };
+        let mut lookup = lookup::Lookup::new(width, state.scratch.max_batch(), cfg.vocab_size);
         for step in 0..config.max_tokens {
             if !prefill_complete || cancelled() {
                 stop_reason = "cancelled".to_string();
@@ -809,7 +896,13 @@ impl<'a> InferenceRuntime<'a> {
                 stop_reason = "context_full".to_string();
                 break;
             }
-            let next_tok = sample_next_token(&mut logits, &all_tokens, &config.sampling, &mut rng);
+            let offset = lookup.row * cfg.vocab_size;
+            let next_tok = sample_next_token(
+                &mut logits[offset..offset + cfg.vocab_size],
+                &all_tokens,
+                &config.sampling,
+                &mut rng,
+            );
             if tokenizer.is_stop_token(next_tok) {
                 stop_reason = "eos".to_string();
                 break;
@@ -863,15 +956,60 @@ impl<'a> InferenceRuntime<'a> {
                 decode_pool.as_ref()
             };
 
-            model.forward_tokens_logits(
-                &[next_tok],
-                next_pos,
-                &mut state.kv,
-                &mut state.scratch,
-                &mut logits,
-                active_decode_pool,
-                None,
-            )?;
+            let conserve = reader.conserve_idle_cycles();
+            if let Some(pool) = active_decode_pool {
+                pool.conserve_idle_cycles(conserve || thermal_decision.pause_ms > 0);
+            }
+
+            // Keep seq_len at the committed boundary even while later KV rows
+            // exist. Cancellation, EOS and context limits can then exit normally.
+            if lookup.accept(next_tok) {
+                state.kv.set_seq_len(next_pos + 1)?;
+                decode_forward_steps += 1;
+                continue;
+            }
+            let remaining = (config.max_tokens - generated_ids.len())
+                .min(seq_cap - all_tokens.len())
+                .saturating_sub(1);
+            let extra = if !evicted && thermal_decision.pause_ms == 0 {
+                lookup.propose(&all_tokens, remaining, conserve, |id| {
+                    tokenizer.is_stop_token(id)
+                })
+            } else {
+                0
+            };
+            if extra > 0 {
+                let count = (1 + extra) * cfg.vocab_size;
+                if logits.len() < count {
+                    logits.resize(count, 0.0);
+                }
+                let verified = model.forward_verify_logits(
+                    &lookup.tokens[..=extra],
+                    next_pos,
+                    &mut state.kv,
+                    &mut state.scratch,
+                    &mut logits[..count],
+                    active_decode_pool,
+                    &mut cancelled,
+                );
+                // Uncommitted rows are overwritten in place on a mismatch.
+                state.kv.set_seq_len(next_pos)?;
+                if !verified? {
+                    stop_reason = "cancelled".to_string();
+                    break;
+                }
+                state.kv.set_seq_len(next_pos + 1)?;
+            } else {
+                model.forward_tokens_logits(
+                    &[next_tok],
+                    next_pos,
+                    &mut state.kv,
+                    &mut state.scratch,
+                    &mut logits[..cfg.vocab_size],
+                    active_decode_pool,
+                    None,
+                )?;
+            }
             decode_forward_steps += 1;
         }
 
@@ -925,6 +1063,10 @@ impl<'a> InferenceRuntime<'a> {
             decode_tok_per_sec,
             thermal_regime: thermal_ctrl.last_decision().regime.as_str().to_string(),
             thermal_throttle_events: thermal_ctrl.throttle_events(),
+            lookup_drafted: lookup.drafted,
+            lookup_accepted: lookup.accepted,
+            stripe_bytes,
+            stripe_setup_ms,
         })
     }
 }
@@ -1215,5 +1357,79 @@ mod tests {
                 .generated_token_ids,
             r1.generated_token_ids
         );
+    }
+
+    #[test]
+    fn verified_suffix_is_private_until_commit_and_cancel_safe() {
+        let mut hw = HardwareProfile::collect();
+        hw.memory.available_kib = hw.memory.available_kib.max(512_000);
+        let mut synth =
+            build_synthetic_transformer_gguf("qwen2", true, SynthPreset::FastQ4KQ80, 123);
+        // Zero final norm makes all logits equal. First-id greedy selection
+        // then gives us a deterministic repeat without a second model.
+        let meta = crate::gguf::parse_gguf_reader(&mut synth.gguf_bytes.as_slice()).unwrap();
+        let norm = meta.tensor("output_norm.weight").unwrap();
+        let start = (meta.data_offset + norm.relative_offset) as usize;
+        synth.gguf_bytes[start..start + norm.byte_size.unwrap() as usize].fill(0);
+        let guard = TempFileGuard::write_temp(None, "lookup.gguf", &synth.gguf_bytes).unwrap();
+        let mapped = MappedGgufFile::open(
+            &guard.path.to_string_lossy(),
+            &hw.memory,
+            MemoryGatePolicy::Safe,
+        )
+        .unwrap();
+        let plan = ClusterExecutionPlan::from_hardware(&hw);
+        let mut runtime = InferenceRuntime::from_mapped(&mapped, None, &plan, &hw)
+            .unwrap()
+            .with_lookahead(3);
+        let config = GenerationConfig {
+            prompt: "hello pocket".to_string(),
+            raw_prompt: true,
+            show_special: true,
+            max_tokens: 19,
+            context_len: 64,
+            kv_dtype: KvCacheDtype::F16,
+            sampling: SamplingParams::greedy(),
+            ..GenerationConfig::default()
+        };
+        // Cancel inside a tile under both the 4-token and the reduced-clock
+        // 12-token match thresholds. Both begin a new tile at token 13.
+        let count = std::cell::Cell::new(0);
+        let partial = runtime
+            .generate_cancellable(
+                &config,
+                None,
+                |_| count.set(count.get() + 1),
+                || count.get() >= 14,
+            )
+            .unwrap();
+        assert_eq!(partial.stop_reason, "cancelled");
+        assert!(partial.lookup_drafted > partial.lookup_accepted);
+        assert_eq!(
+            runtime.cached_tokens().len(),
+            partial.prompt_tokens + partial.generated_tokens - 1
+        );
+        assert_eq!(
+            runtime.session.as_ref().unwrap().kv.seq_len(),
+            runtime.cached_tokens().len()
+        );
+        let mut output = String::new();
+        let warm = runtime
+            .generate(&config, None, |s| output.push_str(s))
+            .unwrap();
+        assert_eq!(warm.generated_tokens, config.max_tokens);
+        assert!(warm.lookup_accepted > 0);
+        assert_eq!(warm.lookup_accepted, warm.lookup_drafted);
+        assert_eq!(output, warm.text);
+        assert_eq!(
+            runtime.cached_tokens().len(),
+            warm.prompt_tokens + config.max_tokens - 1
+        );
+        runtime.reset();
+        let mut standard = runtime.with_lookahead(0);
+        let cold = standard.generate(&config, None, |_| {}).unwrap();
+        assert_eq!(warm.generated_token_ids, cold.generated_token_ids);
+        assert_eq!(warm.text, cold.text);
+        assert_eq!(cold.lookup_drafted, 0);
     }
 }

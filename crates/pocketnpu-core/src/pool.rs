@@ -31,6 +31,8 @@ struct JobSlot {
 }
 
 struct SharedState {
+    // Advisory only. Job publication and completion still use epoch and pending_workers.
+    conserve: AtomicBool,
     epoch: AtomicU64,
     shutdown: AtomicBool,
     pending_workers: AtomicUsize,
@@ -59,7 +61,23 @@ pub struct ClusterPool {
     handles: Vec<JoinHandle<()>>,
 }
 
+impl SharedState {
+    #[inline]
+    fn spin_limit(&self) -> u32 {
+        if self.conserve.load(Ordering::Relaxed) {
+            SPIN_PAUSE_ITERS / 4
+        } else {
+            SPIN_PAUSE_ITERS
+        }
+    }
+}
+
 impl ClusterPool {
+    /// Park idle workers sooner under pressure without slowing active kernels.
+    pub(crate) fn conserve_idle_cycles(&self, enabled: bool) {
+        self.shared.conserve.store(enabled, Ordering::Relaxed);
+    }
+
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn is_inference(&self) -> bool {
         self.caller_participates
@@ -98,6 +116,7 @@ impl ClusterPool {
         };
         let worker_count = cores.len();
         let shared = Arc::new(SharedState {
+            conserve: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             pending_workers: AtomicUsize::new(0),
@@ -144,6 +163,7 @@ impl ClusterPool {
                     let mut seen_epoch = 0u64;
                     loop {
                         // Lock-free atomic spin wait before falling back to Condvar sleep.
+                        let limit = shared_w.spin_limit();
                         let mut spin = 0u32;
                         loop {
                             if shared_w.shutdown.load(Ordering::Acquire) {
@@ -154,7 +174,7 @@ impl ClusterPool {
                                 seen_epoch = cur;
                                 break;
                             }
-                            if spin >= SPIN_PAUSE_ITERS {
+                            if spin >= limit {
                                 shared_w.parked_workers.fetch_add(1, Ordering::SeqCst);
                                 {
                                     let mut guard = shared_w.work_mu.lock().unwrap();
@@ -284,9 +304,10 @@ impl ClusterPool {
             Ok(())
         };
 
+        let limit = self.shared.spin_limit();
         let mut spin = 0u32;
         while self.shared.pending_workers.load(Ordering::Acquire) > 0 {
-            if spin < SPIN_PAUSE_ITERS {
+            if spin < limit {
                 spin += 1;
                 std::hint::spin_loop();
                 continue;
@@ -715,6 +736,27 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn idle_policy_switch_preserves_partitions() {
+        let pool = ClusterPool::build(&[0, 1], true);
+        let sum = AtomicUsize::new(0);
+        for i in 0..128 {
+            pool.conserve_idle_cycles(i % 2 == 0);
+            assert_eq!(
+                pool.shared.spin_limit(),
+                if i % 2 == 0 {
+                    SPIN_PAUSE_ITERS / 4
+                } else {
+                    SPIN_PAUSE_ITERS
+                }
+            );
+            pool.execute_weighted(127, &[1, 1], |_, r| {
+                sum.fetch_add(r.len(), Ordering::Relaxed);
+            });
+        }
+        assert_eq!(sum.load(Ordering::Relaxed), 128 * 127);
+    }
 
     #[test]
     fn caller_and_workers_complete_each_partition_even_after_an_unwind() {

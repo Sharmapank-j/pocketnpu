@@ -1,0 +1,996 @@
+{
+  "poco13": {
+    "started": "2026-12-20T16:41:53.569850+00:00",
+    "platform": "android",
+    "sha256": {
+      "model": "c9d54f3d91224aa2390cc9cb1ac4a9a76c63b7717841128fed689fe33248a84e",
+      "baseline": "1ea27047888060fa5641d6ee5221cfea90400485b1ec84b330138cf05fd38637",
+      "candidate": "141c03bf708f89decc840464d31f4d213f9b9f4968d307f83252da9377b6a839",
+      "reference": "dadf6f1e0bff4b72621878cd1a966addb843cb7952cd9a4fc83f0ed4341ad296"
+    },
+    "case": "sustained_224",
+    "candidate_lookahead": 0,
+    "rounds_requested": 3,
+    "reference_threads": 2,
+    "cpu_mask": "c0",
+    "batch_mask": null,
+    "reference_warmup": false,
+    "groups": [
+      {
+        "order": [
+          "baseline",
+          "candidate",
+          "llama.cpp"
+        ],
+        "runs": {
+          "baseline": {
+            "engine": "PocketNPU",
+            "wall_s": 22.748087499989197,
+            "before": {
+              "cpu6_cap_khz": 2208000,
+              "battery_deci_c": 351
+            },
+            "after": {
+              "cpu6_cap_khz": 1651200,
+              "battery_deci_c": 352
+            },
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 201,
+            "stop": "eos",
+            "stripe_bytes": 0,
+            "stripe_setup_ms": 0.0,
+            "thermal_regime": "normal",
+            "thermal_throttle_events": 0,
+            "ttft_ms": 225.185937,
+            "prefill_ms": 224.504896,
+            "prefill_tps": 22.271229220764965,
+            "decode_ms": 21849.284002,
+            "decode_tps": 9.199386120918252,
+            "pair": 1,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+          },
+          "candidate": {
+            "engine": "PocketNPU",
+            "wall_s": 20.20100410003215,
+            "before": {
+              "cpu6_cap_khz": 1651200,
+              "battery_deci_c": 352
+            },
+            "after": {
+              "cpu6_cap_khz": 1516800,
+              "battery_deci_c": 354
+            },
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 201,
+            "stop": "eos",
+            "stripe_bytes": 1030198272,
+            "stripe_setup_ms": 951.593333,
+            "thermal_regime": "normal",
+            "thermal_throttle_events": 0,
+            "ttft_ms": 1200.3977080000002,
+            "prefill_ms": 248.409323,
+            "prefill_tps": 20.12806902581511,
+            "decode_ms": 18155.282181,
+            "decode_tps": 11.071158134372155,
+            "pair": 1,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+          },
+          "llama.cpp": {
+            "engine": "llama.cpp",
+            "wall_s": 28.434501699986868,
+            "before": {
+              "cpu6_cap_khz": 1516800,
+              "battery_deci_c": 354
+            },
+            "after": {
+              "cpu6_cap_khz": 1516800,
+              "battery_deci_c": 357
+            },
+            "prompt_tokens": 5,
+            "decode_steps": 201,
+            "prefill_ms": 306.08,
+            "decode_ms": 24742.78,
+            "prefill_tps": 16.34,
+            "decode_tps": 8.12,
+            "pair": 1,
+            "requested_output": 224
+          }
+        },
+        "same_pocketnpu_ids": true,
+        "same_text": true,
+        "same_decode_work": true,
+        "accepted": true
+      },
+      {
+        "order": [
+          "candidate",
+          "llama.cpp",
+          "baseline"
+        ],
+        "runs": {
+          "candidate": {
+            "engine": "PocketNPU",
+            "wall_s": 21.106211200007237,
+            "before": {
+              "cpu6_cap_khz": 1516800,
+              "battery_deci_c": 357
+            },
+            "after": {
+              "cpu6_cap_khz": 1401600,
+              "battery_deci_c": 359
+            },
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 201,
+            "stop": "eos",
+            "stripe_bytes": 1030198272,
+            "stripe_setup_ms": 1027.273541,
+            "thermal_regime": "normal",
+            "thermal_throttle_events": 0,
+            "ttft_ms": 1302.5146869999999,
+            "prefill_ms": 274.84916599999997,
+            "prefill_tps": 18.19179615047477,
+            "decode_ms": 18893.186347,
+            "decode_tps": 10.63875602073423,
+            "pair": 2,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+          },
+          "llama.cpp": {
+            "engine": "llama.cpp",
+            "wall_s": 29.874058999936096,
+            "before": {
+              "cpu6_cap_khz": 1401600,
+              "battery_deci_c": 359
+            },
+            "after": {
+              "cpu6_cap_khz": 1401600,
+              "battery_deci_c": 362
+            },
+            "prompt_tokens": 5,
+            "decode_steps": 201,
+            "prefill_ms": 304.53,
+            "decode_ms": 26092.63,
+            "prefill_tps": 16.42,
+            "decode_tps": 7.7,
+            "pair": 2,
+            "requested_output": 224
+          },
+          "baseline": {
+            "engine": "PocketNPU",
+            "wall_s": 27.58487890008837,
+            "before": {
+              "cpu6_cap_khz": 1401600,
+              "battery_deci_c": 362
+            },
+            "after": {
+              "cpu6_cap_khz": 1401600,
+              "battery_deci_c": 364
+            },
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 201,
+            "stop": "eos",
+            "stripe_bytes": 0,
+            "stripe_setup_ms": 0.0,
+            "thermal_regime": "normal",
+            "thermal_throttle_events": 0,
+            "ttft_ms": 317.16468799999996,
+            "prefill_ms": 316.771979,
+            "prefill_tps": 15.784224399469375,
+            "decode_ms": 26437.456135,
+            "decode_tps": 7.602849494051746,
+            "pair": 2,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+          }
+        },
+        "same_pocketnpu_ids": true,
+        "same_text": true,
+        "same_decode_work": true,
+        "accepted": true
+      },
+      {
+        "order": [
+          "llama.cpp",
+          "baseline",
+          "candidate"
+        ],
+        "runs": {
+          "llama.cpp": {
+            "engine": "llama.cpp",
+            "wall_s": 30.350545699940994,
+            "before": {
+              "cpu6_cap_khz": 1401600,
+              "battery_deci_c": 364
+            },
+            "after": {
+              "cpu6_cap_khz": 1401600,
+              "battery_deci_c": 366
+            },
+            "prompt_tokens": 5,
+            "decode_steps": 201,
+            "prefill_ms": 305.36,
+            "decode_ms": 26542.27,
+            "prefill_tps": 16.37,
+            "decode_tps": 7.57,
+            "pair": 3,
+            "requested_output": 224
+          },
+          "baseline": {
+            "engine": "PocketNPU",
+            "wall_s": 27.982495000003837,
+            "before": {
+              "cpu6_cap_khz": 1401600,
+              "battery_deci_c": 366
+            },
+            "after": {
+              "cpu6_cap_khz": 1401600,
+              "battery_deci_c": 367
+            },
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 201,
+            "stop": "eos",
+            "stripe_bytes": 0,
+            "stripe_setup_ms": 0.0,
+            "thermal_regime": "normal",
+            "thermal_throttle_events": 0,
+            "ttft_ms": 342.85296900000003,
+            "prefill_ms": 342.353385,
+            "prefill_tps": 14.604792063031596,
+            "decode_ms": 26768.678115,
+            "decode_tps": 7.508775709300653,
+            "pair": 3,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+          },
+          "candidate": {
+            "engine": "PocketNPU",
+            "wall_s": 22.6645911000669,
+            "before": {
+              "cpu6_cap_khz": 1401600,
+              "battery_deci_c": 367
+            },
+            "after": {
+              "cpu6_cap_khz": 1228800,
+              "battery_deci_c": 369
+            },
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 201,
+            "stop": "eos",
+            "stripe_bytes": 1030198272,
+            "stripe_setup_ms": 1099.117969,
+            "thermal_regime": "normal",
+            "thermal_throttle_events": 0,
+            "ttft_ms": 1390.241405,
+            "prefill_ms": 290.69255100000004,
+            "prefill_tps": 17.200303147774846,
+            "decode_ms": 20309.955097,
+            "decode_tps": 9.89662453905129,
+            "pair": 3,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+          }
+        },
+        "same_pocketnpu_ids": true,
+        "same_text": true,
+        "same_decode_work": true,
+        "accepted": true
+      }
+    ],
+    "summary": {
+      "prefill_tps": {
+        "medians": {
+          "baseline": 15.784224399469375,
+          "candidate": 18.19179615047477,
+          "llama.cpp": 16.37
+        },
+        "differences_pct": {
+          "baseline": 15.253025363009476,
+          "llama.cpp": 11.128870803144576
+        }
+      },
+      "decode_tps": {
+        "medians": {
+          "baseline": 7.602849494051746,
+          "candidate": 10.63875602073423,
+          "llama.cpp": 7.7
+        },
+        "differences_pct": {
+          "baseline": 39.93116697966585,
+          "llama.cpp": 38.165662606938035
+        }
+      }
+    },
+    "comparison": {
+      "prefill_tps": {
+        "baseline": 15.784224399469375,
+        "candidate": 18.19179615047477,
+        "llama.cpp": 16.37,
+        "vs_ref": 11.128870803144576,
+        "vs_prev": 15.253025363009476
+      },
+      "decode_tps": {
+        "baseline": 7.602849494051746,
+        "candidate": 10.63875602073423,
+        "llama.cpp": 7.7,
+        "vs_ref": 38.165662606938035,
+        "vs_prev": 39.93116697966585
+      },
+      "wall_s": {
+        "baseline": 27.58487890008837,
+        "candidate": 21.106211200007237,
+        "llama.cpp": 29.874058999936096,
+        "vs_ref": -29.349368962375067,
+        "vs_prev": -23.486301040315162
+      },
+      "dec_wins": 3
+    }
+  },
+  "windows13": {
+    "started": "2026-12-20T16:43:35.114016+00:00",
+    "platform": "windows",
+    "sha256": {
+      "model": "c9d54f3d91224aa2390cc9cb1ac4a9a76c63b7717841128fed689fe33248a84e",
+      "baseline": "207f20f06daa04990ee056139c75d234e342f281305c1e2ba0a59c960d59595d",
+      "candidate": "877e01fcea6d1611bb599c06e0f1477dabaaaa11b8fe2d1c07012a1916b539f9",
+      "reference": "1bf799cdb8be627b95f495ba955d5f7af555ca573bd0c04611c03a72b791af2b"
+    },
+    "case": "sustained_224",
+    "candidate_lookahead": 0,
+    "rounds_requested": 3,
+    "reference_threads": 6,
+    "cpu_mask": "555",
+    "batch_mask": null,
+    "reference_warmup": true,
+    "groups": [
+      {
+        "order": [
+          "baseline",
+          "candidate",
+          "llama.cpp"
+        ],
+        "runs": {
+          "baseline": {
+            "engine": "PocketNPU",
+            "wall_s": 9.825130700017326,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 220,
+            "stop": "eos",
+            "prefill_tps": 117.94956476610602,
+            "decode_tps": 24.468444181984545,
+            "pair": 1,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+          },
+          "candidate": {
+            "engine": "PocketNPU",
+            "wall_s": 9.083532300079241,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 220,
+            "stop": "eos",
+            "prefill_tps": 112.82123024782311,
+            "decode_tps": 26.73720882207331,
+            "pair": 1,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+          },
+          "llama.cpp": {
+            "engine": "llama.cpp",
+            "wall_s": 9.915553400060162,
+            "prompt_tokens": 5,
+            "decode_steps": 220,
+            "prefill_ms": 60.11,
+            "decode_ms": 8895.0,
+            "prefill_tps": 83.18,
+            "decode_tps": 24.73,
+            "pair": 1,
+            "requested_output": 224
+          }
+        },
+        "same_pocketnpu_ids": true,
+        "same_text": true,
+        "same_decode_work": true,
+        "accepted": true
+      },
+      {
+        "order": [
+          "candidate",
+          "llama.cpp",
+          "baseline"
+        ],
+        "runs": {
+          "candidate": {
+            "engine": "PocketNPU",
+            "wall_s": 9.12322559999302,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 220,
+            "stop": "eos",
+            "prefill_tps": 49.30621228691088,
+            "decode_tps": 26.71097807479144,
+            "pair": 2,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+          },
+          "llama.cpp": {
+            "engine": "llama.cpp",
+            "wall_s": 9.578718499979004,
+            "prompt_tokens": 5,
+            "decode_steps": 220,
+            "prefill_ms": 64.85,
+            "decode_ms": 8559.42,
+            "prefill_tps": 77.11,
+            "decode_tps": 25.7,
+            "pair": 2,
+            "requested_output": 224
+          },
+          "baseline": {
+            "engine": "PocketNPU",
+            "wall_s": 9.221845300053246,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 220,
+            "stop": "eos",
+            "prefill_tps": 122.7915931963634,
+            "decode_tps": 26.147063660386628,
+            "pair": 2,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+          }
+        },
+        "same_pocketnpu_ids": true,
+        "same_text": true,
+        "same_decode_work": true,
+        "accepted": true
+      },
+      {
+        "order": [
+          "llama.cpp",
+          "baseline",
+          "candidate"
+        ],
+        "runs": {
+          "llama.cpp": {
+            "engine": "llama.cpp",
+            "wall_s": 9.830548999947496,
+            "prompt_tokens": 5,
+            "decode_steps": 220,
+            "prefill_ms": 58.05,
+            "decode_ms": 8830.79,
+            "prefill_tps": 86.14,
+            "decode_tps": 24.91,
+            "pair": 3,
+            "requested_output": 224
+          },
+          "baseline": {
+            "engine": "PocketNPU",
+            "wall_s": 9.543122100061737,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 220,
+            "stop": "eos",
+            "prefill_tps": 97.22954144603663,
+            "decode_tps": 25.144280452812378,
+            "pair": 3,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+          },
+          "candidate": {
+            "engine": "PocketNPU",
+            "wall_s": 9.328513200045563,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 5,
+            "generated_tokens": 220,
+            "stop": "eos",
+            "prefill_tps": 119.16195778330159,
+            "decode_tps": 25.924177789661,
+            "pair": 3,
+            "requested_output": 224,
+            "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+          }
+        },
+        "same_pocketnpu_ids": true,
+        "same_text": true,
+        "same_decode_work": true,
+        "accepted": true
+      }
+    ],
+    "summary": {
+      "prefill_tps": {
+        "medians": {
+          "baseline": 117.94956476610602,
+          "candidate": 112.82123024782311,
+          "llama.cpp": 83.18
+        },
+        "differences_pct": {
+          "baseline": -4.347904571290617,
+          "llama.cpp": 35.63504477978252
+        }
+      },
+      "decode_tps": {
+        "medians": {
+          "baseline": 25.144280452812378,
+          "candidate": 26.71097807479144,
+          "llama.cpp": 24.91
+        },
+        "differences_pct": {
+          "baseline": 6.23083100317483,
+          "llama.cpp": 7.229940083466246
+        }
+      }
+    },
+    "comparison": {
+      "prefill_tps": {
+        "baseline": 117.94956476610602,
+        "candidate": 112.82123024782311,
+        "llama.cpp": 83.18,
+        "vs_ref": 35.63504477978252,
+        "vs_prev": -4.347904571290617
+      },
+      "decode_tps": {
+        "baseline": 25.144280452812378,
+        "candidate": 26.71097807479144,
+        "llama.cpp": 24.91,
+        "vs_ref": 7.229940083466246,
+        "vs_prev": 6.23083100317483
+      },
+      "wall_s": {
+        "baseline": 9.543122100061737,
+        "candidate": 9.12322559999302,
+        "llama.cpp": 9.830548999947496,
+        "vs_ref": -7.195156648507151,
+        "vs_prev": -4.399990859029246
+      },
+      "dec_wins": 3
+    }
+  },
+  "inventory13": {
+    "started": "2026-12-20T16:45:06.969162+00:00",
+    "platform": "windows",
+    "sha256": {
+      "model": "c9d54f3d91224aa2390cc9cb1ac4a9a76c63b7717841128fed689fe33248a84e",
+      "baseline": "207f20f06daa04990ee056139c75d234e342f281305c1e2ba0a59c960d59595d",
+      "candidate": "877e01fcea6d1611bb599c06e0f1477dabaaaa11b8fe2d1c07012a1916b539f9",
+      "reference": "1bf799cdb8be627b95f495ba955d5f7af555ca573bd0c04611c03a72b791af2b"
+    },
+    "case": "inventory_16",
+    "candidate_lookahead": 0,
+    "rounds_requested": 3,
+    "reference_threads": 6,
+    "cpu_mask": "555",
+    "batch_mask": "fff",
+    "reference_warmup": true,
+    "groups": [
+      {
+        "order": [
+          "baseline",
+          "candidate",
+          "llama.cpp"
+        ],
+        "runs": {
+          "baseline": {
+            "engine": "PocketNPU",
+            "wall_s": 1.6713178000645712,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 97,
+            "generated_tokens": 16,
+            "stop": "max_tokens",
+            "prefill_tps": 258.9926520847573,
+            "decode_tps": 27.293917277595515,
+            "pair": 1,
+            "requested_output": 16,
+            "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+          },
+          "candidate": {
+            "engine": "PocketNPU",
+            "wall_s": 1.6442536000395194,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 97,
+            "generated_tokens": 16,
+            "stop": "max_tokens",
+            "prefill_tps": 285.40744118988425,
+            "decode_tps": 27.81901173517191,
+            "pair": 1,
+            "requested_output": 16,
+            "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+          },
+          "llama.cpp": {
+            "engine": "llama.cpp",
+            "wall_s": 1.826954000047408,
+            "prompt_tokens": 97,
+            "decode_steps": 15,
+            "prefill_ms": 324.6,
+            "decode_ms": 568.85,
+            "prefill_tps": 298.83,
+            "decode_tps": 26.37,
+            "pair": 1,
+            "requested_output": 16
+          }
+        },
+        "same_pocketnpu_ids": true,
+        "same_text": true,
+        "same_decode_work": true,
+        "accepted": true
+      },
+      {
+        "order": [
+          "candidate",
+          "llama.cpp",
+          "baseline"
+        ],
+        "runs": {
+          "candidate": {
+            "engine": "PocketNPU",
+            "wall_s": 1.639974100049585,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 97,
+            "generated_tokens": 16,
+            "stop": "max_tokens",
+            "prefill_tps": 283.4770298854928,
+            "decode_tps": 26.69102311495984,
+            "pair": 2,
+            "requested_output": 16,
+            "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+          },
+          "llama.cpp": {
+            "engine": "llama.cpp",
+            "wall_s": 1.8039212999865413,
+            "prompt_tokens": 97,
+            "decode_steps": 15,
+            "prefill_ms": 323.1,
+            "decode_ms": 559.43,
+            "prefill_tps": 300.22,
+            "decode_tps": 26.81,
+            "pair": 2,
+            "requested_output": 16
+          },
+          "baseline": {
+            "engine": "PocketNPU",
+            "wall_s": 1.6499225000152364,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 97,
+            "generated_tokens": 16,
+            "stop": "max_tokens",
+            "prefill_tps": 273.91411408833477,
+            "decode_tps": 26.617383103107755,
+            "pair": 2,
+            "requested_output": 16,
+            "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+          }
+        },
+        "same_pocketnpu_ids": true,
+        "same_text": true,
+        "same_decode_work": true,
+        "accepted": true
+      },
+      {
+        "order": [
+          "llama.cpp",
+          "baseline",
+          "candidate"
+        ],
+        "runs": {
+          "llama.cpp": {
+            "engine": "llama.cpp",
+            "wall_s": 1.8098259000107646,
+            "prompt_tokens": 97,
+            "decode_steps": 15,
+            "prefill_ms": 326.39,
+            "decode_ms": 570.19,
+            "prefill_tps": 297.19,
+            "decode_tps": 26.31,
+            "pair": 3,
+            "requested_output": 16
+          },
+          "baseline": {
+            "engine": "PocketNPU",
+            "wall_s": 1.640222999965772,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 97,
+            "generated_tokens": 16,
+            "stop": "max_tokens",
+            "prefill_tps": 284.72508618804477,
+            "decode_tps": 26.93108443218143,
+            "pair": 3,
+            "requested_output": 16,
+            "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+          },
+          "candidate": {
+            "engine": "PocketNPU",
+            "wall_s": 1.6660621999762952,
+            "lookup_drafted": 0,
+            "lookup_accepted": 0,
+            "prompt_tokens": 97,
+            "generated_tokens": 16,
+            "stop": "max_tokens",
+            "prefill_tps": 281.8736636427725,
+            "decode_tps": 26.88581112072428,
+            "pair": 3,
+            "requested_output": 16,
+            "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+          }
+        },
+        "same_pocketnpu_ids": true,
+        "same_text": true,
+        "same_decode_work": true,
+        "accepted": true
+      }
+    ],
+    "summary": {
+      "prefill_tps": {
+        "medians": {
+          "baseline": 273.91411408833477,
+          "candidate": 283.4770298854928,
+          "llama.cpp": 298.83
+        },
+        "differences_pct": {
+          "baseline": 3.4912095818742994,
+          "llama.cpp": -5.137693710305912
+        }
+      },
+      "decode_tps": {
+        "medians": {
+          "baseline": 26.93108443218143,
+          "candidate": 26.88581112072428,
+          "llama.cpp": 26.37
+        },
+        "differences_pct": {
+          "baseline": -0.16810801500086736,
+          "llama.cpp": 1.9560527900048585
+        }
+      }
+    },
+    "comparison": {
+      "prefill_tps": {
+        "baseline": 273.91411408833477,
+        "candidate": 283.4770298854928,
+        "llama.cpp": 298.83,
+        "vs_ref": -5.137693710305912,
+        "vs_prev": 3.4912095818742994
+      },
+      "decode_tps": {
+        "baseline": 26.93108443218143,
+        "candidate": 26.88581112072428,
+        "llama.cpp": 26.37,
+        "vs_ref": 1.9560527900048585,
+        "vs_prev": -0.16810801500086736
+      },
+      "wall_s": {
+        "baseline": 1.6499225000152364,
+        "candidate": 1.6442536000395194,
+        "llama.cpp": 1.8098259000107646,
+        "vs_ref": -9.148520858843955,
+        "vs_prev": -0.3435858336173214
+      },
+      "dec_wins": 2
+    }
+  },
+  "extra_poco_profile": {
+    "arch": "qwen2",
+    "tokenizer_kind": "gpt2_bpe",
+    "used_pack": false,
+    "prompt_tokens": 5,
+    "reused_prompt_tokens": 0,
+    "context_capacity": 256,
+    "omitted_turns": 0,
+    "generated_tokens": 201,
+    "stop_reason": "eos",
+    "ttft_ms": 1186.328646,
+    "prefill_ms": 248.231302,
+    "decode_ms": 19236.58093,
+    "prefill_tok_per_sec": 20.14250402634556,
+    "decode_tok_per_sec": 10.448842272512925,
+    "thermal_regime": "normal",
+    "thermal_throttle_events": 0,
+    "lookup_drafted": 0,
+    "lookup_accepted": 0,
+    "stripe_bytes": 1030198272,
+    "stripe_setup_ms": 937.7192180000001,
+    "ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20",
+    "samples": [
+      {
+        "cpu6_cap_khz": 1651200,
+        "cpu6_current_khz": 691200,
+        "battery_deci_c": 369
+      },
+      {
+        "cpu6_cap_khz": 1651200,
+        "cpu6_current_khz": 1651200,
+        "battery_deci_c": 369
+      },
+      {
+        "cpu6_cap_khz": 1651200,
+        "cpu6_current_khz": 1651200,
+        "battery_deci_c": 369
+      },
+      {
+        "cpu6_cap_khz": 1651200,
+        "cpu6_current_khz": 1651200,
+        "battery_deci_c": 369
+      },
+      {
+        "cpu6_cap_khz": 1516800,
+        "cpu6_current_khz": 1516800,
+        "battery_deci_c": 369
+      },
+      {
+        "cpu6_cap_khz": 1516800,
+        "cpu6_current_khz": 1516800,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1516800,
+        "cpu6_current_khz": 1516800,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1228800,
+        "cpu6_current_khz": 1228800,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1228800,
+        "cpu6_current_khz": 1228800,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1228800,
+        "cpu6_current_khz": 1228800,
+        "battery_deci_c": 370
+      },
+      {
+        "cpu6_cap_khz": 1401600,
+        "cpu6_current_khz": 1401600,
+        "battery_deci_c": 370
+      }
+    ]
+  },
+  "poco-seed": [
+    {
+      "seed": 42,
+      "top_k": 40,
+      "baseline": {
+        "tokens": 128,
+        "stop": "max_tokens",
+        "ids_sha256": "855919360c8557b2622beb1b94e75577483e162f3c7cb235e6c8da0574fa8df6",
+        "text_sha256": "a7f4be51bc0f1610416fcfc75196aca8ca55ef435cb87863ca8dbc7bc71415cb"
+      },
+      "candidate": {
+        "tokens": 128,
+        "stop": "max_tokens",
+        "ids_sha256": "855919360c8557b2622beb1b94e75577483e162f3c7cb235e6c8da0574fa8df6",
+        "text_sha256": "a7f4be51bc0f1610416fcfc75196aca8ca55ef435cb87863ca8dbc7bc71415cb"
+      },
+      "matched": true
+    }
+  ],
+  "win-seed": [
+    {
+      "seed": 42,
+      "top_k": 40,
+      "baseline": {
+        "tokens": 128,
+        "stop": "max_tokens",
+        "ids_sha256": "2036b0d7c3164ab31e69f8e55aa0827565aa482c57fb9fbdea617c1da4e26f11",
+        "text_sha256": "a8d7177e81121f4949e3016e0b28f5755f459caa3c13dce4db5457462e09a76d"
+      },
+      "candidate": {
+        "tokens": 128,
+        "stop": "max_tokens",
+        "ids_sha256": "2036b0d7c3164ab31e69f8e55aa0827565aa482c57fb9fbdea617c1da4e26f11",
+        "text_sha256": "a8d7177e81121f4949e3016e0b28f5755f459caa3c13dce4db5457462e09a76d"
+      },
+      "matched": true
+    },
+    {
+      "seed": 123,
+      "top_k": 8,
+      "baseline": {
+        "tokens": 128,
+        "stop": "max_tokens",
+        "ids_sha256": "5e1fa9fc88e6158679a3a80f527aa6a9feeca6c9e6922eaa3158fb10dfb2c7f8",
+        "text_sha256": "b4137fc392b2cd3cabe25ee7408e0489a8738a2da4e31a424facd27df3f42d18"
+      },
+      "candidate": {
+        "tokens": 128,
+        "stop": "max_tokens",
+        "ids_sha256": "5e1fa9fc88e6158679a3a80f527aa6a9feeca6c9e6922eaa3158fb10dfb2c7f8",
+        "text_sha256": "b4137fc392b2cd3cabe25ee7408e0489a8738a2da4e31a424facd27df3f42d18"
+      },
+      "matched": true
+    },
+    {
+      "seed": 17,
+      "top_k": 1,
+      "baseline": {
+        "tokens": 128,
+        "stop": "max_tokens",
+        "ids_sha256": "fa2468ba3b5ea4b3b82bfaafc2ecbc4319dc5a63f794a74277b6c2363645177c",
+        "text_sha256": "f4ac66cd79ffc5017e0d0c638fab6528dc6d9e65a334663459f30474fae5668f"
+      },
+      "candidate": {
+        "tokens": 128,
+        "stop": "max_tokens",
+        "ids_sha256": "fa2468ba3b5ea4b3b82bfaafc2ecbc4319dc5a63f794a74277b6c2363645177c",
+        "text_sha256": "f4ac66cd79ffc5017e0d0c638fab6528dc6d9e65a334663459f30474fae5668f"
+      },
+      "matched": true
+    }
+  ]
+}

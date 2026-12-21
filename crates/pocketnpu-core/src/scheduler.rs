@@ -127,41 +127,83 @@ impl ThermalPacingDecision {
 
 type ThermalSlot = std::sync::Mutex<Option<(Instant, ThermalProfile)>>;
 
+// A policy ceiling is a load signal, not proof of thermal throttling.
+// Compare only frequencies on the same core. Missing sysfs files are common.
+#[cfg(target_os = "android")]
+fn reduced_ceiling(core: usize) -> bool {
+    let read = |field: &str| {
+        std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{core}/cpufreq/{field}"))
+            .ok()?
+            .trim()
+            .parse::<u32>()
+            .ok()
+    };
+    matches!((read("scaling_max_freq"),read("cpuinfo_max_freq")),
+        (Some(cap),Some(max)) if cap>0 && cap<max)
+}
+
+fn prefer_parking(p: &ThermalProfile, limited: bool) -> bool {
+    limited
+        || matches!(p.ndk_thermal_status, Some(AndroidThermalStatus::Light))
+        || ThermalRegime::from_profile(p) != ThermalRegime::Normal
+}
+
 /// Per-request reader for Android devices where scanning thermal zones can take
 /// hundreds of milliseconds. Dropping the sender wakes the idle worker immediately.
 pub(crate) struct ThermalReader {
     samples: Option<std::sync::Arc<ThermalSlot>>,
+    conserve: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _stop: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl ThermalReader {
     pub(crate) fn start(ctrl: &ThermalThrottleController) -> Self {
+        Self::for_core(ctrl, None)
+    }
+
+    pub(crate) fn for_core(ctrl: &ThermalThrottleController, core: Option<usize>) -> Self {
         if cfg!(target_os = "android") {
-            if let Some(reader) = Self::spawn(ctrl.poll_interval, probe_thermal) {
+            if let Some(reader) = Self::spawn(ctrl.poll_interval, core, probe_thermal) {
                 return reader;
             }
         }
         Self {
             samples: None,
+            conserve: Default::default(),
             _stop: None,
         }
     }
 
     fn spawn(
         interval: Duration,
+        _core: Option<usize>,
         probe: impl Fn() -> ThermalProfile + Send + 'static,
     ) -> Option<Self> {
         use std::sync::mpsc::{channel, RecvTimeoutError};
         let (stop, shutdown) = channel();
         let samples = std::sync::Arc::new(std::sync::Mutex::new(None));
         let pending = samples.clone();
+        let conserve = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hint = conserve.clone();
         std::thread::Builder::new()
             .name("pnpu-thermal".into())
             .spawn(move || {
                 let mut wait = Duration::ZERO;
+                let mut remaining = 0u8;
                 while let Err(RecvTimeoutError::Timeout) = shutdown.recv_timeout(wait) {
                     let start = Instant::now();
                     let profile = probe();
+                    #[cfg(target_os = "android")]
+                    let limited = _core.is_some_and(reduced_ceiling);
+                    #[cfg(not(target_os = "android"))]
+                    let limited = false;
+                    // Require two clear samples before resuming the longer spin.
+                    remaining = if prefer_parking(&profile, limited) {
+                        2
+                    } else {
+                        remaining.saturating_sub(1)
+                    };
+                    hint.store(remaining != 0, std::sync::atomic::Ordering::Relaxed);
                     Self::record(&pending, profile);
                     wait = interval.saturating_sub(start.elapsed());
                 }
@@ -169,8 +211,13 @@ impl ThermalReader {
             .ok()?;
         Some(Self {
             samples: Some(samples),
+            conserve,
             _stop: Some(stop),
         })
+    }
+
+    pub(crate) fn conserve_idle_cycles(&self) -> bool {
+        self.conserve.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn record(samples: &ThermalSlot, profile: ThermalProfile) {
@@ -437,12 +484,15 @@ impl ClusterExecutionPlan {
             }
         }
 
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        // Exclude efficiency cores from the uncalibrated hybrid desktop pool.
+        // Keep both SMT siblings for prompt tiles, one worker per core for decode.
+        #[cfg(all(
+            any(target_os = "linux", target_os = "windows"),
+            target_arch = "x86_64"
+        ))]
         if let Some(threads) = performance_threads {
             prefill_raw.retain(|(id, _, _)| threads.contains(id));
         }
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        let _ = performance_threads;
         let prefill_shares = normalize_prefill_shares(prefill_raw);
 
         let weight_layout = if hw.cpu.isa.dotprod {
@@ -1149,12 +1199,29 @@ mod tests {
     }
 
     #[test]
+    fn reduced_clock_or_light_warning_only_changes_idle_policy() {
+        let mut p = sample_sm6375_hw().thermal;
+        assert!(!prefer_parking(&p, false));
+        assert!(prefer_parking(&p, true));
+        p.ndk_thermal_status = Some(AndroidThermalStatus::Light);
+        assert!(prefer_parking(&p, false));
+        assert_eq!(ThermalRegime::from_profile(&p), ThermalRegime::Normal);
+        p.ndk_thermal_status = Some(AndroidThermalStatus::Severe);
+        assert!(prefer_parking(&p, false));
+        assert_eq!(
+            ThermalRegime::from_profile(&p),
+            ThermalRegime::BigCoreEvicted
+        );
+    }
+
+    #[test]
     fn thermal_reader_applies_hottest_pending_sample_and_stops() {
         let mut profile = sample_sm6375_hw().thermal;
         let mut ctrl = ThermalThrottleController::new(&profile, Duration::from_secs(5));
         let samples = std::sync::Arc::new(ThermalSlot::new(None));
         let mut reader = ThermalReader {
             samples: Some(samples.clone()),
+            conserve: Default::default(),
             _stop: None,
         };
         profile.ndk_thermal_status = Some(AndroidThermalStatus::Critical);
@@ -1171,7 +1238,7 @@ mod tests {
         assert_eq!(reader.poll(&mut ctrl).regime, ThermalRegime::Normal);
 
         let (alive, closed) = std::sync::mpsc::channel();
-        let reader = ThermalReader::spawn(Duration::from_secs(60), move || {
+        let reader = ThermalReader::spawn(Duration::from_secs(60), None, move || {
             alive.send(()).unwrap();
             profile.clone()
         })

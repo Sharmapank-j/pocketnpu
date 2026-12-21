@@ -122,6 +122,8 @@ struct PackedWeightView<'a> {
 }
 
 struct LinearWeight<'a> {
+    #[cfg(target_arch = "aarch64")]
+    stripes: std::sync::OnceLock<crate::kernels::stripes::Stripes>,
     quant: QuantType,
     raw_bytes: &'a [u8],
     rows: usize,
@@ -172,6 +174,8 @@ impl<'a> LinearWeight<'a> {
             None
         };
         Ok(Self {
+            #[cfg(target_arch = "aarch64")]
+            stripes: Default::default(),
             quant: view.quant_type,
             raw_bytes: view.bytes,
             rows: expected_rows,
@@ -250,6 +254,20 @@ impl<'a> LinearWeight<'a> {
                 }
             }
         }
+        #[cfg(target_arch = "aarch64")]
+        if m_rows == 1 {
+            if let Some(matrix) = self.stripes.get() {
+                if crate::kernels::stripes::project(
+                    [matrix],
+                    act_m,
+                    &mut [out_m],
+                    act_scratch,
+                    pool,
+                ) {
+                    return Ok(());
+                }
+            }
+        }
         let mut fused = [self.as_fused(out_m)];
         quantized_gemm_batch_shared(
             act_m,
@@ -266,13 +284,14 @@ impl<'a> LinearWeight<'a> {
 
 enum ForwardInputs<'a> {
     Tokens(&'a [usize]),
+    Verify(&'a [usize]),
     Embeddings { data: &'a [f32], n_tokens: usize },
 }
 
 impl ForwardInputs<'_> {
     fn len(&self) -> usize {
         match self {
-            Self::Tokens(ids) => ids.len(),
+            Self::Tokens(ids) | Self::Verify(ids) => ids.len(),
             Self::Embeddings { n_tokens, .. } => *n_tokens,
         }
     }
@@ -341,6 +360,16 @@ fn forward_pair_or_triple<B: PrefillGemmBackend + ?Sized>(
                 }
             }
             return Ok(());
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    if m_rows == 1 {
+        if let [gate, up] = weights {
+            if let (Some(g), Some(u)) = (gate.stripes.get(), up.stripes.get()) {
+                if crate::kernels::stripes::project([g, u], act_m, outs, act_scratch, pool) {
+                    return Ok(());
+                }
+            }
         }
     }
     match (weights, outs) {
@@ -667,6 +696,63 @@ impl<'a> TransformerModel<'a> {
         })
     }
 
+    /// Build optional read-only decode tiles once, leaving the GGUF mapping
+    /// intact for prompt prefill. Install a gate/up pair only if both fit.
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn prepare_stripes(
+        &self,
+        budget: usize,
+        pool: &ClusterPool,
+        mut cancel: impl FnMut() -> bool,
+    ) -> usize {
+        use crate::kernels::stripes::Stripes;
+        let build = |w: &LinearWeight<'_>, limit| {
+            if w.packed.is_some() {
+                return None;
+            }
+            Stripes::prepare(w.quant, w.raw_bytes, w.rows, w.cols, limit)
+        };
+        let mut remaining = budget;
+        if budget == 0 || pool.worker_count() != 2 {
+            return 0;
+        }
+        for layer in &self.layers {
+            if cancel() || remaining == 0 {
+                break;
+            }
+            let gate = &layer.w_gate;
+            let up = &layer.w_up;
+            if gate.quant != up.quant {
+                continue;
+            }
+            // Both tensors have identical geometry. Split the available
+            // budget before dispatch so a failed allocation leaves no half pair.
+            let pair = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+            pool.execute(|id, _| {
+                let weight = if id == 0 { gate } else { up };
+                let _ = pair[id].set(build(weight, remaining / 2));
+            });
+            let [gate_data, up_data] = pair;
+            let (Some(Some(g)), Some(Some(u))) = (gate_data.into_inner(), up_data.into_inner())
+            else {
+                continue;
+            };
+            remaining -= g.bytes() + u.bytes();
+            let _ = gate.stripes.set(g);
+            let _ = up.stripes.set(u);
+        }
+        for w in self.layers.iter().map(|l| &l.w_down).chain([&self.lm_head]) {
+            if cancel() || remaining == 0 {
+                break;
+            }
+            if let Some(m) = build(w, remaining) {
+                remaining -= m.bytes();
+                let _ = w.stripes.set(m);
+            }
+        }
+        budget - remaining
+    }
+
     pub fn config(&self) -> &TransformerConfig {
         &self.config
     }
@@ -985,6 +1071,55 @@ impl<'a> TransformerModel<'a> {
         )
     }
 
+    /// Verify one causal tile and return the complete [tokens, vocab] logits.
+    /// The caller owns the commit boundary for any speculative KV rows.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_verify_logits(
+        &self,
+        ids: &[usize],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        logits_out: &mut [f32],
+        pool: Option<&ClusterPool>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, TransformerError> {
+        if ids.is_empty()
+            || ids.len() > scratch.max_batch()
+            || ids.len().checked_mul(self.config.vocab_size) != Some(logits_out.len())
+        {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "verification".into(),
+                expected: format!(
+                    "1..={} rows of {} logits",
+                    scratch.max_batch(),
+                    self.config.vocab_size
+                ),
+                actual: format!("{} tokens, {} logits", ids.len(), logits_out.len()),
+            });
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            scratch.act_scratch.verify_decode = true;
+        }
+        let result = self.forward_inputs_cancellable::<dyn PrefillGemmBackend>(
+            ForwardInputs::Verify(ids),
+            start_pos,
+            kv,
+            scratch,
+            logits_out,
+            pool,
+            None,
+            None,
+            cancelled,
+        );
+        #[cfg(target_arch = "aarch64")]
+        {
+            scratch.act_scratch.verify_decode = false;
+        }
+        result
+    }
+
     /// Prefill an explicit `[n_tokens * embed_dim]` embedding matrix (for multimodal inputs)
     /// and project the final position's hidden state into `logits_out`.
     #[allow(clippy::too_many_arguments)]
@@ -1058,7 +1193,7 @@ impl<'a> TransformerModel<'a> {
             let chunk_start = start_pos + processed;
 
             match inputs {
-                ForwardInputs::Tokens(ids) => {
+                ForwardInputs::Tokens(ids) | ForwardInputs::Verify(ids) => {
                     for (m, &tok) in ids[processed..end].iter().enumerate() {
                         self.lookup_token(tok, &mut scratch.x[m * d..(m + 1) * d])?;
                     }
@@ -1105,18 +1240,23 @@ impl<'a> TransformerModel<'a> {
             return Ok(false);
         }
 
-        let last_off = (last_chunk_m - 1) * d;
-        rmsnorm_into(
-            &scratch.x[last_off..last_off + d],
-            &self.output_norm,
-            self.config.rms_norm_eps,
-            &mut scratch.x_norm[..d],
-        )?;
+        let rows = if matches!(inputs, ForwardInputs::Verify(_)) {
+            total_tokens
+        } else {
+            1
+        };
+        let offset = (last_chunk_m - rows) * d;
+        for (x, norm) in scratch.x[offset..last_chunk_m * d]
+            .chunks_exact(d)
+            .zip(scratch.x_norm[..rows * d].chunks_exact_mut(d))
+        {
+            rmsnorm_into(x, &self.output_norm, self.config.rms_norm_eps, norm)?;
+        }
         self.lm_head
             .forward_with_scratch::<dyn PrefillGemmBackend>(
-                &scratch.x_norm[..d],
-                1,
-                &mut logits_out[..self.config.vocab_size],
+                &scratch.x_norm[..rows * d],
+                rows,
+                &mut logits_out[..rows * self.config.vocab_size],
                 &mut scratch.act_scratch,
                 pool,
                 core_weights,
@@ -2629,6 +2769,41 @@ mod tests {
         .unwrap();
         let mut scratch_seq = TransformerScratch::new(&cfg, 1);
         let mut logits_seq = vec![0.0f32; cfg.vocab_size];
+        let mut verified = vec![0.0; tokens.len() * cfg.vocab_size];
+        assert!(model
+            .forward_verify_logits(
+                &tokens,
+                0,
+                &mut kv_seq,
+                &mut scratch_seq,
+                &mut verified,
+                None,
+                || false
+            )
+            .is_err());
+        assert!(model
+            .forward_verify_logits(
+                &tokens,
+                0,
+                &mut kv_seq,
+                &mut scratch_full,
+                &mut logits_seq,
+                None,
+                || false
+            )
+            .is_err());
+        assert_eq!(kv_seq.seq_len(), 0);
+        assert!(model
+            .forward_verify_logits(
+                &tokens,
+                0,
+                &mut kv_full,
+                &mut scratch_full,
+                &mut verified,
+                None,
+                || false
+            )
+            .unwrap());
         for (pos, &tok) in tokens.iter().enumerate() {
             model
                 .forward_tokens_logits(
@@ -2641,6 +2816,12 @@ mod tests {
                     None,
                 )
                 .unwrap();
+            let row = &verified[pos * cfg.vocab_size..(pos + 1) * cfg.vocab_size];
+            let parity = compute_parity_stats(row, &logits_seq);
+            assert!(
+                parity.max_abs_err < 2e-3,
+                "verification row {pos}: {parity:?}"
+            );
         }
         let seq_stats = compute_parity_stats(&logits_full, &logits_seq);
         assert!(

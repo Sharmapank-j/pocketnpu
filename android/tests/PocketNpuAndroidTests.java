@@ -129,6 +129,12 @@ public final class PocketNpuAndroidTests {
         assert turn.expertHitPercent() > 78.0;
         assert turn.mmprojFallbackNote.isEmpty();
         assert turn.mtpDisabledReason.isEmpty();
+        assert turn.stripeBytes == 0 && turn.stripeSetupMs == 0 && turn.thermalThrottleEvents == 0;
+        EngineTurnResult grouped = EngineTurnResult.fromNativePayload(
+            "{\"report\":{\"stripe_bytes\":1030198272,\"stripe_setup_ms\":951.5,\"thermal_throttle_events\":2}}");
+        assert !grouped.hasError();
+        assert grouped.stripeBytes == 1030198272L && grouped.stripeSetupMs == 951.5;
+        assert grouped.thermalThrottleEvents == 2;
 
         BundleInspectResult nullSched = BundleInspectResult.fromJson(
             "{\"bundle\":{\"primary_arch\":\"qwen2\",\"model_name\":null,\"total_tensors_indexed\":10,"

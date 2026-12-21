@@ -24,5 +24,7 @@ __pycache__/
 *.safetensors
 *.onnx
 /docs/*.json
+!/docs/medimind-20261220-r12.json
+!/docs/medimind-20261220-r13.json
 /docs/*.png
 /docs/MEDIMIND-ALPHA5-PERFORMANCE.md

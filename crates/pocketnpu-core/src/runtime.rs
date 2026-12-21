@@ -1296,6 +1296,10 @@ fn finish_hybrid_report(
         decode_tok_per_sec,
         thermal_regime: thermal.last_decision().regime.as_str().to_string(),
         thermal_throttle_events: thermal.throttle_events(),
+        lookup_drafted: 0,
+        lookup_accepted: 0,
+        stripe_bytes: 0,
+        stripe_setup_ms: 0.0,
     };
     let ts_metrics = model.cache_metrics();
     let (mtp_drafted, mtp_accepted, mtp_acceptance_rate, mtp_disabled_reason) = match mtp_ctl {

@@ -4,9 +4,9 @@
 
 **Run GGUF language models locally on ARM64 Android, Windows and Linux.**
 
-PocketNPU is an ARM-first inference engine written in Rust. Try the Android chat app, run the CLI, or integrate the engine through the [Android SDK](android/engine), [C API](include/pocketnpu.h) or [Python bindings](python/pocketnpu.py).
+PocketNPU is an independent Rust inference engine with portable CPU paths and specialized ARM64 and x86-64 kernels. Try the Android chat app, run the CLI, or integrate the engine through the [Android SDK](android/engine), [C API](include/pocketnpu.h) or [Python bindings](python/pocketnpu.py).
 
-[Release v0.1.1](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.1) Â· [Benchmarks](docs/MEDIMIND-20261218-r9.md) Â· [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) Â· [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
+[Release v0.1.1](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.1) Â· [Development benchmarks](docs/MEDIMIND-20261220-r13.md) Â· [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) Â· [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
 
 ## Android app
 
@@ -54,16 +54,17 @@ Dense chat uses classifier labels for photos. The experimental hybrid pipeline s
 
 ## Engine measurements
 
-The [18 December development benchmarks](docs/MEDIMIND-20261218-r9.md) compare MediMind v2 Q5_K_M with llama.cpp on the same device. Each figure is the median of two alternating CPU runs in tokens per second. The 97-token Windows prompt used 12 prefill threads for each engine.
+The [R13 development comparison](docs/MEDIMIND-20261220-r13.md) used MediMind v2 Q5_K_M on CPU. Median tokens per second across three rotating runs are shown below. These results apply to the tested development binaries. The downloads above remain at v0.1.1.
 
-| Test | PocketNPU | llama.cpp |
-| --- | ---: | ---: |
-| Windows long prompt | 206.61 | 300.84 |
-| Windows sustained generation | 27.10 | 25.59 |
-| POCO X4 Pro long prompt | 25.93 | 23.72 |
-| POCO X4 Pro sustained generation | 7.25 | 7.70 |
+| Workload | PocketNPU R13 | llama.cpp | Relative speed |
+| --- | ---: | ---: | ---: |
+| POCO X4 Pro sustained decode | 10.64 | 7.70 | +38.2% |
+| Windows x64 sustained decode | 26.71 | 24.91 | +7.2% |
+| Windows x64 prefill, 97 tokens | 283.48 | 298.83 | -5.1% |
 
-All 18 paired comparisons matched the displayed text and decode count on their own platform. These development measurements predate the final v0.1.1 binaries. See the [per-run data](docs/benchmarks/MEDIMIND-20261218-r9.json) and [Windows output investigation](docs/MEDIMIND-20261218.md) for token checks, thread settings and thermal limits.
+On the POCO, preparing weights used an additional 982.5 MiB and raised median time to first token from 317 ms to 1,303 ms versus R12. CPU frequency limits fell during the runs. The tested outputs matched llama.cpp text and length on each platform. Windows and Android still produced different continuations.
+
+See the [development status](docs/audit/CURRENT_STATUS.md), [implementation and test report](docs/audit/IMPLEMENTATION_REPORT.md) and [update workflow](AGENTS.md).
 
 ## Engine features
 

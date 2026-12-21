@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -33,13 +34,17 @@ def trial(opt, engine, prompt, count):
         if batch_mask:
             args.extend(["-Cb", batch_mask, "--cpu-strict-batch", "1"])
     start = time.perf_counter()
-    run = subprocess.run(args, capture_output=True, encoding="utf-8", errors="replace", timeout=240)
+    env = None
+    if engine == "PocketNPU" and getattr(opt, "lookup_width", None) is not None:
+        env = dict(os.environ, POCKETNPU_LOOKAHEAD=str(opt.lookup_width))
+    run = subprocess.run(args, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=240)
     wall = time.perf_counter() - start
     if run.returncode:
         raise RuntimeError(run.stderr[-1500:])
     if engine == "PocketNPU":
         d = json.loads(run.stdout)
-        result = dict(prompt_tokens=d["prompt_tokens"], generated_tokens=d["generated_tokens"],
+        result = dict(lookup_drafted=d.get("lookup_drafted"), lookup_accepted=d.get("lookup_accepted"),
+                      prompt_tokens=d["prompt_tokens"], generated_tokens=d["generated_tokens"],
                       stop=d["stop_reason"], ids=d["generated_token_ids"], text=d["text"].strip(),
                       prefill_tps=d["prefill_tok_per_sec"], decode_tps=d["decode_tok_per_sec"])
     else:
