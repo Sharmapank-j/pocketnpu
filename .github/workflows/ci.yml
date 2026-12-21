@@ -73,6 +73,11 @@ jobs:
               if (!$apk.GetEntry("assets/pocketnpu/$name")) { throw "Missing APK metadata $name" }
             }
           } finally { $apk.Dispose() }
+      - name: Cache JSON library for desktop tests
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/json-20240303.jar
+          key: android-test-json-20240303-3cf6cd68
       - name: Check SDK and app separation
         run: |
           $jar = 'android/build/app/pocketnpu-engine.jar'
@@ -83,7 +88,10 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           # Desktop android.jar contains stubs. Supply a checksum-pinned JSON implementation for SDK tests only.
           $json = Join-Path $env:RUNNER_TEMP 'json-20240303.jar'
-          Invoke-WebRequest -Uri 'https://repo.maven.apache.org/maven2/org/json/json/20240303/json-20240303.jar' -OutFile $json
+          if (!(Test-Path -LiteralPath $json -PathType Leaf)) {
+            Invoke-WebRequest -Uri 'https://maven-central.storage-download.googleapis.com/maven2/org/json/json/20240303/json-20240303.jar' -TimeoutSec 45 -OutFile $json
+          }
+          # Verify both fresh downloads and cache hits before putting the JAR on the classpath.
           if ((Get-FileHash -Algorithm SHA256 $json).Hash -ne '3CF6CD6892E32E2B4C1C39E0F52F5248A2F5B37646FDFBB79A66B46B618414ED') {
             throw 'Unexpected test library digest'
           }
