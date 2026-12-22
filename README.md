@@ -65,6 +65,8 @@ The [R16 development comparison](docs/MEDIMIND-20261222-r16.md) tested MediMind 
 
 R16 led llama.cpp by 7.8% on Windows and 5.6% on the POCO for sustained CPU decoding. Both fell short of the 20–30% target. Windows reported no performance limits in the samples. The POCO lowered its CPU ceiling during both the main comparison and a repeat with longer breaks. Text and decode steps matched llama.cpp within each platform. Long continuations differed across platforms.
 
+In a separate two-pair POCO check after cooling, all 76 samples showed the full CPU ceiling. R16 led by 4.5% at 11.77 versus 11.26 tokens/s.
+
 See the [development status](docs/audit/CURRENT_STATUS.md), [implementation and test report](docs/audit/IMPLEMENTATION_REPORT.md) and [update workflow](AGENTS.md).
 
 ## Engine features

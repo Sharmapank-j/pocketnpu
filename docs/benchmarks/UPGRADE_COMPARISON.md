@@ -4,6 +4,8 @@
 
 R16 led llama.cpp by 7.8% on Windows and 5.6% on the POCO for sustained CPU decoding. Both fell short of the 20–30% target. Windows reported no performance limits in the samples. The POCO lowered its CPU ceiling during both the main comparison and a repeat with longer breaks. Compared with R15, Windows prefill improved by 8.9% on a 97-token prompt. Long-request weight preparation on the POCO fell from 619 to 486 ms.
 
+Two further POCO pairs reversed the engine order after cooling. PocketNPU reached 11.77 tokens/s against 11.26 for llama.cpp (+4.5%). The CPU 6 ceiling held at 2.208 GHz across all 76 samples.
+
 See the [comparison, stage profiles and HTTP checks](../MEDIMIND-20261222-r16.md) and [per-run measurements](../medimind-20261222-r16.json).
 
 ## R15 · 22 December 2026
