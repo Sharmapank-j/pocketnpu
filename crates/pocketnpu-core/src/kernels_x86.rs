@@ -867,6 +867,41 @@ mod tests {
     }
 
     #[test]
+    fn pair_lookahead_follows_the_next_two_rows() {
+        for nb in [4, 5, 6, 35] {
+            let order: Vec<_> = (0..8)
+                .step_by(2)
+                .flat_map(|r| (0..nb).map(move |b| r * nb + b))
+                .collect();
+            for (k, &idx) in order.iter().enumerate().take(order.len() - 4) {
+                assert_eq!(next_pair_block(idx / nb, idx % nb, nb), order[k + 4]);
+            }
+        }
+    }
+
+    #[test]
+    fn q6_signed_factors_match_each_group() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        use std::arch::x86_64::*;
+        for seed in 0..=255u8 {
+            let b = std::array::from_fn::<_, 16, _>(|i| seed.wrapping_add(i as u8 * 13));
+            // SAFETY: the complete scale group is present and AVX2 was checked.
+            unsafe {
+                let q6 = q6_decode_scales(_mm_loadu_si128(b.as_ptr().cast()));
+                for i in 0..8 {
+                    let mut got = [0i16; 16];
+                    _mm256_storeu_si256(got.as_mut_ptr().cast(), decode_factor(q6, i));
+                    for (j, v) in got.iter().enumerate() {
+                        assert_eq!(*v, b[2 * i + j / 8] as i8 as i16);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn vnni_matches_avx2_for_q5_q6_and_remainders() {
         if !has_avx2_fma()
             || !std::arch::is_x86_feature_detected!("f16c")
@@ -1782,7 +1817,36 @@ unsafe fn prefill_k_single_pass<const Q: u8, const VNNI: bool>(
     }
 }
 
-/// Spill-free two-row decode strip with lookahead prefetching into L1 across row boundaries.
+// The two rows run concurrently. When the lookahead crosses a boundary,
+// advance both streams to the next pair, skipping the already consumed row.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn next_pair_block(row: usize, block: usize, nb: usize) -> usize {
+    let ahead = block + 4;
+    row * nb + ahead + if ahead >= nb { nb } else { 0 }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn q6_decode_scales(ps: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    // Place the two signed scales for each 32-byte group in opposite
+    // 128-bit halves, so a single lane-local shuffle expands each pair.
+    let order = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15);
+    _mm256_cvtepi8_epi16(_mm_shuffle_epi8(ps, order))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn decode_factor(
+    sc: std::arch::x86_64::__m256i,
+    index: usize,
+) -> std::arch::x86_64::__m256i {
+    use std::arch::x86_64::*;
+    _mm256_shuffle_epi8(sc, _mm256_set1_epi16(0x0100 + index as i16 * 0x0202))
+}
+
+/// Two-row decode strip with lookahead prefetching into L1 across row boundaries.
 /// Shares quantized activation loads across adjacent weight rows while preserving exact
 /// per-block floating-point reduction order.
 #[cfg(target_arch = "x86_64")]
@@ -1811,10 +1875,11 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
         let mut corrections = _mm_setzero_ps();
 
         for b in 0..nb {
-            // Fetch two blocks ahead in each row stream. Keep the lookahead
-            // within this worker's contiguous strip, even across row boundaries.
-            prefetch_block::<Q>(weights, j * nb + b + 2);
-            prefetch_block::<Q>(weights, (j + 1) * nb + b + 2);
+            if nb >= 4 {
+                let next = next_pair_block(j, b, nb);
+                prefetch_block::<Q>(weights, next);
+                prefetch_block::<Q>(weights, next + nb);
+            }
             let a = input.get_unchecked(b);
             let ap = a.qs.as_ptr();
             let d = a.d;
@@ -1832,7 +1897,8 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                 let ps1 = _mm_loadu_si128(b1[192..208].as_ptr().cast());
                 let mut acc0 = _mm256_setzero_si256();
                 let mut acc1 = _mm256_setzero_si256();
-                let spread = 0x0101_0101_0101_0101i64;
+                let scales0 = q6_decode_scales(ps0);
+                let scales1 = q6_decode_scales(ps1);
                 for half in 0..2 {
                     let ql0_lo = _mm256_loadu_si256(b0.as_ptr().add(half * 64).cast());
                     let ql0_hi = _mm256_loadu_si256(b0.as_ptr().add(half * 64 + 32).cast());
@@ -1879,10 +1945,8 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                     for k in 0..4 {
                         let x = _mm256_loadu_si256(ap.add(half * 128 + k * 32).cast());
                         let index = 4 * half + k;
-                        let byte = (index * 2) as i64;
-                        let select = _mm_set_epi64x((byte + 1) * spread, byte * spread);
-                        let f0 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(ps0, select));
-                        let f1 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(ps1, select));
+                        let f0 = decode_factor(scales0, index);
+                        let f1 = decode_factor(scales1, index);
                         let p0 = _mm256_maddubs_epi16(q0s[k], x);
                         let p1 = _mm256_maddubs_epi16(q1s[k], x);
                         if VNNI {

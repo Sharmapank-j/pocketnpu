@@ -65,8 +65,9 @@ fn pack<const N: usize>(
     Some(result)
 }
 
-// Only raw two-core K-quant decode uses this reduction order. Do not route
-// general GEMM, packed sidecars, or cooldown worker pools through it.
+// Only raw single-token K-quant projections use this reduction order,
+// including the final prompt position. Keep general GEMM and cooldown
+// worker pools on the original path.
 pub(crate) fn project<const N: usize>(
     mats: [&Stripes; N],
     input: &[f32],
@@ -108,7 +109,7 @@ pub(crate) fn project<const N: usize>(
     crate::stage_profile::record_workers_meta(pool.worker_count());
     let act5 = &scratch.q5_decode;
     let act6 = &scratch.q8_k;
-    pool.execute_weighted(rows / 4, &[], |_, range| {
+    let worker = |_: usize, range: std::ops::Range<usize>| {
         let _worker = crate::stage_profile::guard(crate::stage_profile::Stage::GemmWorkerCpu);
         // The synchronous pool assigns disjoint whole four-row tiles. Every
         // pointer comes from an exclusive output with at least rows entries.
@@ -119,18 +120,29 @@ pub(crate) fn project<const N: usize>(
             let src = range.start * blocks..range.end * blocks;
             match &mat.data {
                 Payload::Q5(v) => {
-                    for (w, out) in v[src].chunks_exact(blocks).zip(dst) {
-                        *out = unsafe { stripe_dot_q5(w, act5) };
+                    let strip = &v[src];
+                    for (tile, out) in dst.iter_mut().enumerate() {
+                        // The activation slice limits arithmetic to one tile.
+                        // Remaining blocks allow a bounded next-tile prefetch.
+                        *out = unsafe { stripe_dot_q5(&strip[tile * blocks..], &act5[..blocks]) };
                     }
                 }
                 Payload::Q6(v) => {
-                    for (w, out) in v[src].chunks_exact(blocks).zip(dst) {
-                        *out = unsafe { stripe_dot_q6(w, act6) };
+                    let strip = &v[src];
+                    for (tile, out) in dst.iter_mut().enumerate() {
+                        *out = unsafe { stripe_dot_q6(&strip[tile * blocks..], &act6[..blocks]) };
                     }
                 }
             }
         }
-    });
+    };
+    // Final-position vocabulary projection may use the mixed-core prompt
+    // pool. Keep the two big decode cores on contiguous, equal ranges.
+    if pool.worker_count() > 2 {
+        pool.execute_dynamic_aligned(rows / 4, 4, worker);
+    } else {
+        pool.execute_weighted(rows / 4, &[], worker);
+    }
     true
 }
 
@@ -283,34 +295,57 @@ unsafe fn stripe_dot_q5(weights: &[[u8; Q5_STRIPE]], act: &[Q5DecodeBlock]) -> [
 
 const Q6_STRIPE: usize = 848;
 
-// Two low-six-bit words leave two bits each for the remaining
-// words, whose upper four bits share the last byte.
+// Center the six-bit codes once in the packed copy. Each of the first
+// two vectors carries one signed code in bits 7:2 and the sign and next
+// highest bit of a second code in bits 1:0. The third vector holds the
+// remaining low nibbles. SDOT can consume the sign-extended codes directly.
 fn stripe_q6(rows: [&[u8]; 4], dst: &mut [u8; Q6_STRIPE]) {
+    use core::arch::aarch64::*;
+    assert!(rows.iter().all(|r| r.len() == 210));
     for (lane, row) in rows.iter().enumerate() {
         let d = f16_to_f32(read_u16(&row[208..]));
         dst[lane * 4..lane * 4 + 4].copy_from_slice(&d.to_le_bytes());
-        let read = |pos: usize| u32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
+    }
+    // SAFETY: Each row has 128 low bytes, 64 high bytes and 16 scales,
+    // followed by the two-byte scale above. Each group writes 48 bytes.
+    unsafe {
+        let nib = vdupq_n_u8(15);
+        let high_mask = vdupq_n_u8(3);
+        let sign = vdupq_n_u8(0x82);
         for g in 0..16 {
-            dst[16 + 4 * g + lane] = row[192 + g];
-            let half = g / 8;
-            let index = g % 8 / 2;
-            let val = |k: usize| {
-                let off = 16 * (g % 2) + 4 * k;
-                let lo = read(half * 64 + (index % 2) * 32 + off);
-                let hi = read(128 + half * 32 + off);
-                ((lo >> (4 * (index / 2))) & 0x0f0f0f0f) | (((hi >> (index * 2)) & 0x03030303) << 4)
-            };
-            let v2 = val(2);
-            let v3 = val(3);
-            let words = [
-                val(0) | ((v2 & 0x03030303) << 6),
-                val(1) | ((v3 & 0x03030303) << 6),
-                ((v2 >> 2) & 0x0f0f0f0f) | ((v3 & 0x3c3c3c3c) << 2),
-            ];
-            for (k, v) in words.into_iter().enumerate() {
-                let pos = 80 + g * 48 + k * 16 + 4 * lane;
-                dst[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+            let part = (g % 8) / 2;
+            let offset = 16 * (g % 2);
+            let low = (g / 8) * 64 + (part % 2) * 32 + offset;
+            let high = 128 + (g / 8) * 32 + offset;
+            let shift = vdupq_n_s8(-((part * 2) as i8));
+            let mut x = [vdupq_n_u32(0); 4];
+            for (lane, row) in rows.iter().enumerate() {
+                dst[16 + 4 * g + lane] = row[192 + g];
+                let q = vld1q_u8(row.as_ptr().add(low));
+                let h = vld1q_u8(row.as_ptr().add(high));
+                let lo = if part < 2 {
+                    vandq_u8(q, nib)
+                } else {
+                    vshrq_n_u8::<4>(q)
+                };
+                let hi = vandq_u8(vshlq_u8(h, shift), high_mask);
+                x[lane] = vreinterpretq_u32_u8(vorrq_u8(lo, vshlq_n_u8::<4>(hi)));
             }
+            // Transpose 4x4 words so each SDOT lane addresses one output row.
+            let a = vreinterpretq_u64_u32(vzip1q_u32(x[0], x[1]));
+            let b = vreinterpretq_u64_u32(vzip1q_u32(x[2], x[3]));
+            let c = vreinterpretq_u64_u32(vzip2q_u32(x[0], x[1]));
+            let d = vreinterpretq_u64_u32(vzip2q_u32(x[2], x[3]));
+            let v0 = vreinterpretq_u8_u64(vzip1q_u64(a, b));
+            let v1 = vreinterpretq_u8_u64(vzip2q_u64(a, b));
+            let v2 = vreinterpretq_u8_u64(vzip1q_u64(c, d));
+            let v3 = vreinterpretq_u8_u64(vzip2q_u64(c, d));
+            let encode =
+                |lo, hi| veorq_u8(vorrq_u8(vshlq_n_u8::<2>(lo), vshrq_n_u8::<4>(hi)), sign);
+            let out = dst.as_mut_ptr().add(80 + g * 48);
+            vst1q_u8(out, encode(v0, v2));
+            vst1q_u8(out.add(16), encode(v1, v3));
+            vst1q_u8(out.add(32), vsliq_n_u8::<4>(v3, v2));
         }
     }
 }
@@ -320,14 +355,20 @@ unsafe fn stripe_dot_q6(weights: &[[u8; Q6_STRIPE]], act: &[Q8_KActivationBlock]
     use core::arch::aarch64::*;
     let mut y = vdupq_n_f32(0.);
     let z = vdupq_n_s32(0);
-    let mask = vdupq_n_u8(63);
+    let signed = |q| vshrq_n_s8::<2>(vreinterpretq_s8_u8(q));
     for (i, (w, a)) in weights.iter().zip(act).enumerate() {
         let p = w.as_ptr();
         let d = vmulq_n_f32(vld1q_f32(p.cast()), a.d);
-        let mut total = z;
+        let mut even = z;
+        let mut odd = z;
         for pair in 0..8 {
             if let Some(next) = weights.get(i + 1) {
-                prefetch_l1(next.as_ptr().add(pair * 96));
+                // 848 bytes span fourteen 64-byte intervals.
+                let offset = pair * 128;
+                if offset < Q6_STRIPE {
+                    prefetch_l1(next.as_ptr().add(offset));
+                    prefetch_l1(next.as_ptr().add(offset + 64));
+                }
             }
             let dot = |g: usize| {
                 let base = p.add(80 + 48 * g);
@@ -335,17 +376,19 @@ unsafe fn stripe_dot_q6(weights: &[[u8; Q6_STRIPE]], act: &[Q8_KActivationBlock]
                 let q0 = vld1q_u8(base);
                 let q1 = vld1q_u8(base.add(16));
                 let h = vld1q_u8(base.add(32));
-                let lo = |q| vreinterpretq_s8_u8(vandq_u8(q, mask));
-                let mut s0 = vdotq_laneq_s32::<0>(z, lo(q0), x);
-                let mut s1 = vdotq_laneq_s32::<1>(z, lo(q1), x);
-                s0 = vdotq_laneq_s32::<2>(s0, lo(vsriq_n_u8::<6>(vshlq_n_u8::<2>(h), q0)), x);
-                s1 = vdotq_laneq_s32::<3>(s1, lo(vsriq_n_u8::<6>(vshrq_n_u8::<2>(h), q1)), x);
-                vsubq_s32(vaddq_s32(s0, s1), vdupq_n_s32(a.bsums[g] << 5))
+                let q2 = vsliq_n_u8::<6>(vshrq_n_u8::<2>(h), q0);
+                let q3 = vsliq_n_u8::<6>(vshlq_n_u8::<2>(h), q1);
+                let s0 = vdotq_laneq_s32::<0>(z, signed(q0), x);
+                let s1 = vdotq_laneq_s32::<1>(z, signed(q1), x);
+                let s0 = vdotq_laneq_s32::<2>(s0, signed(q2), x);
+                let s1 = vdotq_laneq_s32::<3>(s1, signed(q3), x);
+                vaddq_s32(s0, s1)
             };
             let sc = vmovl_s8(vld1_s8(p.add(16 + pair * 8).cast()));
-            total = vmlaq_s32(total, dot(pair * 2), vmovl_s16(vget_low_s16(sc)));
-            total = vmlaq_s32(total, dot(pair * 2 + 1), vmovl_high_s16(sc));
+            even = vmlaq_s32(even, dot(pair * 2), vmovl_s16(vget_low_s16(sc)));
+            odd = vmlaq_s32(odd, dot(pair * 2 + 1), vmovl_high_s16(sc));
         }
+        let total = vaddq_s32(even, odd);
         // Keep block rounding identical to single-row decode.
         y = vaddq_f32(y, vmulq_f32(d, vcvtq_f32_s32(total)));
     }
@@ -381,6 +424,49 @@ mod tests {
     }
 
     #[test]
+    fn q6_centered_tiles_cover_every_code_and_lane() {
+        // Build independent GGUF codes for each group, row and column.
+        for seed in 0..64usize {
+            let code =
+                |lane: usize, g: usize, k: usize| ((seed + lane * 7 + g * 11 + k * 17) % 64) as u8;
+            let mut rows = [[0u8; 210]; 4];
+            for (lane, row) in rows.iter_mut().enumerate() {
+                for g in 0..16 {
+                    let part = (g % 8) / 2;
+                    row[192 + g] = (lane * 16 + g) as u8;
+                    for k in 0..16 {
+                        let offset = 16 * (g % 2) + k;
+                        let v = code(lane, g, k);
+                        row[64 * (g / 8) + 32 * (part % 2) + offset] |=
+                            (v & 15) << (4 * (part / 2));
+                        row[128 + 32 * (g / 8) + offset] |= (v >> 4) << (2 * part);
+                    }
+                }
+            }
+            let mut dst = [0; Q6_STRIPE];
+            stripe_q6(rows.each_ref().map(|r| r.as_slice()), &mut dst);
+            for lane in 0..4 {
+                for g in 0..16 {
+                    assert_eq!(dst[16 + 4 * g + lane], (lane * 16 + g) as u8);
+                    for k in 0..16 {
+                        let p = 80 + g * 48 + lane * 4 + k % 4;
+                        let a = dst[p + 16 * ((k / 4) % 2)];
+                        let h = dst[p + 32];
+                        // Read each six-bit field independently. The low
+                        // nibble of h must not include its neighbour's bits.
+                        let field = match k / 4 {
+                            0 | 1 => a >> 2,
+                            2 => ((a & 3) << 4) | (h >> 4),
+                            _ => ((a & 3) << 4) | (h & 15),
+                        };
+                        assert_eq!(field ^ 32, code(lane, g, k));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn stripe_geometry_respects_budget_and_truncation() {
         for (quant, bs, n) in [
             (QuantType::Q5_K, 176, Q5_STRIPE),
@@ -403,6 +489,8 @@ mod tests {
         }
         let mut pool = ClusterPool::new(&[0, 1]);
         pool.narrow_k_quant_decode = true;
+        let mut mixed = ClusterPool::new(&[0, 1, 2, 3]);
+        mixed.narrow_k_quant_decode = true;
         let mut scratch = ActivationScratch::default();
         let mut seed = 12345u32;
         let mut value = || {
@@ -410,7 +498,7 @@ mod tests {
             ((seed >> 16) as f32 - 32768.) / 8192.
         };
         for cols in [256, 1536, 8960] {
-            let rows = 12;
+            let rows = if cols == 1536 { 68 } else { 12 };
             let sample: Vec<_> = (0..cols).map(|_| value()).collect();
             for quant in [QuantType::Q5_K, QuantType::Q6_K] {
                 let encode = if quant == QuantType::Q5_K {
@@ -445,6 +533,15 @@ mod tests {
                         Some(&pool)
                     ));
                     assert_eq!(expected, gate);
+                    assert_eq!(expected, up);
+                    up.fill(f32::NAN);
+                    assert!(project(
+                        [&packed],
+                        input,
+                        &mut [&mut up],
+                        &mut scratch,
+                        Some(&mixed)
+                    ));
                     assert_eq!(expected, up);
                     assert!(!project(
                         [&packed],

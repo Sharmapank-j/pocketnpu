@@ -484,6 +484,23 @@ impl ClusterPool {
     where
         F: Fn(usize, Range<usize>) + Sync,
     {
+        self.dispatch_chunks(total_items, chunk_align, false, job);
+    }
+
+    // Longer contiguous runs keep the two prefetch streams useful through
+    // more output rows without enlarging prompt or non-projection batches.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    pub(crate) fn execute_k_decode<F>(&self, total_items: usize, job: F)
+    where
+        F: Fn(usize, Range<usize>) + Sync,
+    {
+        self.dispatch_chunks(total_items, 16, true, job);
+    }
+
+    fn dispatch_chunks<F>(&self, total_items: usize, chunk_align: usize, k_decode: bool, job: F)
+    where
+        F: Fn(usize, Range<usize>) + Sync,
+    {
         if total_items == 0 {
             return;
         }
@@ -503,7 +520,11 @@ impl ClusterPool {
         let raw_chunk = if cfg!(all(target_os = "windows", target_arch = "x86_64"))
             && self.caller_participates
         {
-            (total_items / (workers * 14)).clamp(16, 128)
+            if k_decode {
+                (total_items / (workers * 6)).clamp(32, 256)
+            } else {
+                (total_items / (workers * 14)).clamp(16, 128)
+            }
         } else {
             raw_chunk
         };
@@ -872,6 +893,23 @@ mod tests {
         w.offer.store(5, Ordering::Release);
         assert!(!w.claim(3));
         assert!(w.claim(5));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    fn k_decode_strips_cover_large_projections_and_tails() {
+        let pool = ClusterPool::build(&[0, 1, 2, 3], true, false);
+        for n in [0, 1, 513, 1536, 8960, 151936] {
+            let rows: Vec<_> = (0..n).map(|_| AtomicUsize::new(0)).collect();
+            pool.execute_k_decode(n, |_, range| {
+                assert_eq!(range.start % 16, 0);
+                assert!(range.len() <= 256);
+                for i in range {
+                    rows[i].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            assert!(rows.iter().all(|v| v.load(Ordering::Relaxed) == 1));
+        }
     }
 
     #[test]

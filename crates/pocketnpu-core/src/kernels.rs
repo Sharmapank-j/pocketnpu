@@ -5764,6 +5764,15 @@ pub fn quantized_gemm_batch_shared(
                     )
             })
         {
+            #[cfg(target_os = "windows")]
+            if m_rows == 1
+                && projections
+                    .iter()
+                    .all(|p| matches!(p.quant, QuantType::Q5_K | QuantType::Q6_K))
+            {
+                p.execute_k_decode(total_rows, |_, r| worker_fn(r));
+                return Ok(());
+            }
             let align = if m_rows == 1 { 16 } else { 32 };
             p.execute_dynamic_aligned(total_rows, align, |_, r| worker_fn(r));
             return Ok(());

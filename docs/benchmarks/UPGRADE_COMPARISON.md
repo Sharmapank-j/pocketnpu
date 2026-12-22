@@ -1,5 +1,11 @@
 # MediMind upgrade comparison
 
+## R15 · 22 December 2026
+
+R15 led llama.cpp by 4.8% on Windows and 5.5% on the POCO for sustained CPU decoding. Both sustained medians fell short of the 20–30% target. The POCO CPU ceiling fell during the first sustained round. After an interruption, the remaining rounds ran from a cooler starting temperature. This comparison cannot establish a throttle-free lead.
+
+See the [platform comparison and protocol](../MEDIMIND-20261222-r15.md) and [per-run measurements](../medimind-20261222-r15.json).
+
 ## R14 · 22 December 2026
 
 See the [protocol and results](../MEDIMIND-20261222-r14.md) and [per-run measurements](../medimind-20261222-r14.json). Each value is the median of three runs on the same machine. The R13 column is a fresh measurement.
