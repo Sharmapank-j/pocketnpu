@@ -30,12 +30,38 @@ struct JobSlot {
     env_ptr: usize,
 }
 
+// In a shared queue the caller can finish every remaining row before a
+// preempted worker even wakes up. An odd epoch offers one claim per worker.
+// Clearing a claim wins exclusive responsibility for its pending count.
+#[repr(align(64))]
+struct WorkerState {
+    observed_cpu: AtomicUsize,
+    offer: AtomicU64,
+}
+
+impl WorkerState {
+    fn new() -> Self {
+        Self {
+            observed_cpu: AtomicUsize::new(usize::MAX),
+            offer: AtomicU64::new(0),
+        }
+    }
+
+    fn claim(&self, epoch: u64) -> bool {
+        debug_assert_eq!(epoch & 1, 1);
+        self.offer
+            .compare_exchange(epoch, 0, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+    }
+}
+
 struct SharedState {
     // Advisory only. Job publication and completion still use epoch and pending_workers.
     conserve: AtomicBool,
     epoch: AtomicU64,
     shutdown: AtomicBool,
     pending_workers: AtomicUsize,
+    worker_failed: AtomicBool,
     parked_workers: AtomicUsize,
     caller_parked: AtomicBool,
     job: UnsafeCell<JobSlot>,
@@ -56,7 +82,7 @@ pub struct ClusterPool {
     pub(crate) k_prefill_tiles: bool,
     shared: Arc<SharedState>,
     pinned_count: Arc<AtomicUsize>,
-    observed_cpus: Vec<Arc<AtomicUsize>>,
+    workers: Vec<Arc<WorkerState>>,
     exec_lock: Mutex<()>,
     handles: Vec<JoinHandle<()>>,
 }
@@ -85,7 +111,7 @@ impl ClusterPool {
 
     /// Spawn one persistent worker thread per requested logical CPU ID and pin affinity.
     pub fn new(target_cores: &[usize]) -> Self {
-        Self::build(target_cores, false)
+        Self::build(target_cores, false, false)
     }
 
     pub(crate) fn for_inference(
@@ -102,24 +128,48 @@ impl ClusterPool {
                 ),
                 target_arch = "x86_64"
             )),
+            false,
         );
         pool.narrow_k_quant_decode = narrow_k_quant_decode;
         pool.k_prefill_tiles = k_prefill_tiles;
         pool
     }
 
-    fn build(target_cores: &[usize], caller_participates: bool) -> Self {
+    pub(crate) fn for_decode(
+        target_cores: &[usize],
+        narrow_k_quant_decode: bool,
+        k_prefill_tiles: bool,
+    ) -> Self {
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        {
+            let mut pool = Self::build(target_cores, true, true);
+            pool.narrow_k_quant_decode = narrow_k_quant_decode;
+            pool.k_prefill_tiles = k_prefill_tiles;
+            pool
+        }
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+        Self::for_inference(target_cores, narrow_k_quant_decode, k_prefill_tiles)
+    }
+
+    fn build(target_cores: &[usize], caller_participates: bool, _shared_affinity: bool) -> Self {
         let cores = if target_cores.is_empty() {
             vec![0]
         } else {
             target_cores.to_vec()
         };
         let worker_count = cores.len();
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let placement = if _shared_affinity && worker_count > 2 && cores.iter().all(|&c| c < 64) {
+            Some(cores.iter().fold(0usize, |m, &i| m | (1usize << i)))
+        } else {
+            None
+        };
         let shared = Arc::new(SharedState {
             conserve: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             pending_workers: AtomicUsize::new(0),
+            worker_failed: AtomicBool::new(false),
             parked_workers: AtomicUsize::new(0),
             caller_parked: AtomicBool::new(false),
             job: UnsafeCell::new(JobSlot {
@@ -134,29 +184,46 @@ impl ClusterPool {
 
         let pinned_count = Arc::new(AtomicUsize::new(0));
         let ready_count = Arc::new(AtomicUsize::new(0));
-        let mut observed_cpus = Vec::with_capacity(worker_count);
+        let mut workers = Vec::with_capacity(worker_count);
         let mut handles = Vec::with_capacity(worker_count);
 
         for (worker_idx, &core_id) in cores.iter().enumerate() {
             if caller_participates && worker_idx == 0 {
-                observed_cpus.push(Arc::new(AtomicUsize::new(usize::MAX)));
+                workers.push(Arc::new(WorkerState::new()));
                 continue;
             }
             let shared_w = Arc::clone(&shared);
             let pinned_w = Arc::clone(&pinned_count);
             let ready_w = Arc::clone(&ready_count);
-            let cpu_slot = Arc::new(AtomicUsize::new(usize::MAX));
+            let cpu_slot = Arc::new(WorkerState::new());
             let cpu_slot_w = Arc::clone(&cpu_slot);
-            observed_cpus.push(cpu_slot);
+            workers.push(cpu_slot);
 
             let handle = thread::Builder::new()
                 .name(format!("pnpu-cpu{core_id}"))
                 .spawn(move || {
-                    if pin_current_thread_to_core(core_id) {
+                    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+                    // Let Windows move a delayed decoder to another selected
+                    // core, while still preferring one worker per physical core.
+                    let pinned = if let Some(mask) = placement {
+                        unsafe {
+                            if SetThreadAffinityMask(GetCurrentThread(), mask) == 0 {
+                                pin_current_thread_to_core(core_id)
+                            } else {
+                                SetThreadIdealProcessor(GetCurrentThread(), core_id as u32);
+                                false // A group mask isn't a single-core pin.
+                            }
+                        }
+                    } else {
+                        pin_current_thread_to_core(core_id)
+                    };
+                    #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+                    let pinned = pin_current_thread_to_core(core_id);
+                    if pinned {
                         pinned_w.fetch_add(1, Ordering::Relaxed);
                     }
                     if let Some(cpu) = current_cpu_id() {
-                        cpu_slot_w.store(cpu, Ordering::Relaxed);
+                        cpu_slot_w.observed_cpu.store(cpu, Ordering::Relaxed);
                     }
                     ready_w.fetch_add(1, Ordering::Release);
 
@@ -195,18 +262,26 @@ impl ClusterPool {
                             std::hint::spin_loop();
                         }
 
+                        // A late worker must never read the stack frame of a finished
+                        // queue or claim a different generation with a stale epoch.
+                        if seen_epoch & 1 != 0 && !cpu_slot_w.claim(seen_epoch) {
+                            continue;
+                        }
                         let (frame_fn, frame_env) = unsafe {
                             let slot = &*shared_w.job.get();
                             (slot.fn_call, slot.env_ptr)
                         };
 
                         if let Some(f) = frame_fn {
-                            let _ =
+                            let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                                     f(frame_env as *const (), worker_idx, worker_count);
                                 }));
+                            if result.is_err() {
+                                shared_w.worker_failed.store(true, Ordering::Release);
+                            }
                             if let Some(cpu) = current_cpu_id() {
-                                cpu_slot_w.store(cpu, Ordering::Relaxed);
+                                cpu_slot_w.observed_cpu.store(cpu, Ordering::Relaxed);
                             }
                         }
 
@@ -233,7 +308,7 @@ impl ClusterPool {
             k_prefill_tiles: false,
             shared,
             pinned_count,
-            observed_cpus,
+            workers,
             exec_lock: Mutex::new(()),
             handles,
         }
@@ -249,10 +324,10 @@ impl ClusterPool {
             target_cores: self.target_cores.clone(),
             pinned_workers: self.pinned_count.load(Ordering::Relaxed),
             observed_cpus: self
-                .observed_cpus
+                .workers
                 .iter()
                 .map(|slot| {
-                    let v = slot.load(Ordering::Relaxed);
+                    let v = slot.observed_cpu.load(Ordering::Relaxed);
                     if v == usize::MAX {
                         None
                     } else {
@@ -265,6 +340,15 @@ impl ClusterPool {
 
     /// Execute `job(worker_idx, num_workers)` synchronously across all workers in the pool.
     pub fn execute<F>(&self, job: F)
+    where
+        F: Fn(usize, usize) + Sync,
+    {
+        self.dispatch(false, job);
+    }
+
+    // Fixed partitions require all workers. Only a queue which the caller
+    // drains to exhaustion may retire unclaimed offers.
+    fn dispatch<F>(&self, shared_queue: bool, job: F)
     where
         F: Fn(usize, usize) + Sync,
     {
@@ -290,7 +374,15 @@ impl ClusterPool {
         self.shared
             .pending_workers
             .store(self.handles.len(), Ordering::SeqCst);
-        self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+        let previous = self.shared.epoch.load(Ordering::Relaxed);
+        let epoch = (previous & !1).wrapping_add(2) | u64::from(shared_queue);
+        if shared_queue {
+            debug_assert!(self.caller_participates);
+            for w in &self.workers[1..] {
+                w.offer.store(epoch, Ordering::Release);
+            }
+        }
+        self.shared.epoch.store(epoch, Ordering::SeqCst);
         if self.shared.parked_workers.load(Ordering::SeqCst) > 0 {
             let _guard = self.shared.work_mu.lock().unwrap();
             self.shared.cv_work.notify_all();
@@ -303,6 +395,20 @@ impl ClusterPool {
         } else {
             Ok(())
         };
+
+        if shared_queue && self.shared.pending_workers.load(Ordering::Acquire) != 0 {
+            // Workers that won the CAS still own their completion and must
+            // return before we can release the borrowed job, even on unwind.
+            let skipped = self.workers[1..]
+                .iter()
+                .filter(|w| w.offer.load(Ordering::Relaxed) == epoch && w.claim(epoch))
+                .count();
+            if skipped > 0 {
+                self.shared
+                    .pending_workers
+                    .fetch_sub(skipped, Ordering::AcqRel);
+            }
+        }
 
         let limit = self.shared.spin_limit();
         let mut spin = 0u32;
@@ -327,10 +433,15 @@ impl ClusterPool {
             slot.fn_call = None;
             slot.env_ptr = 0;
         }
+        let worker_failed = self.shared.worker_failed.swap(false, Ordering::AcqRel);
         drop(dispatch_guard);
         if let Err(payload) = caller_result {
             std::panic::resume_unwind(payload);
         }
+        assert!(
+            !worker_failed,
+            "cluster worker failed while computing a partition"
+        );
     }
 
     /// Execute `job(worker_idx, range)` across `workers`, automatically switching heterogeneous
@@ -387,9 +498,22 @@ impl ClusterPool {
         } else {
             (total_items / (workers * 6)).max(16)
         };
+        // A stalled worker holds its current chunk until completion. Bound
+        // each strip on desktop CPUs, especially for wide FFN and vocabulary.
+        let raw_chunk = if cfg!(all(target_os = "windows", target_arch = "x86_64"))
+            && self.caller_participates
+        {
+            (total_items / (workers * 14)).clamp(16, 128)
+        } else {
+            raw_chunk
+        };
         let chunk = raw_chunk.div_ceil(align) * align;
         let next = AtomicUsize::new(0);
-        self.execute(|idx, _| loop {
+        let shared_queue = cfg!(any(
+            test,
+            all(target_os = "windows", target_arch = "x86_64")
+        )) && self.caller_participates;
+        self.dispatch(shared_queue, |idx, _| loop {
             let start = next.fetch_add(chunk, Ordering::Relaxed);
             if start >= total_items {
                 break;
@@ -403,7 +527,8 @@ impl ClusterPool {
 impl Drop for ClusterPool {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::SeqCst);
-        self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+        // Shutdown itself is the wait predicate. Publishing an extra epoch
+        // here would look like a real fixed job to a late queue participant.
         {
             let _guard = self.shared.work_mu.lock().unwrap();
             self.shared.cv_work.notify_all();
@@ -474,6 +599,7 @@ fn pin_current_thread_to_core(core_id: usize) -> bool {
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThread() -> isize;
+    fn SetThreadIdealProcessor(thread: isize, processor: u32) -> u32;
     fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
     fn GetCurrentProcessorNumber() -> u32;
     fn GetSystemCpuSetInformation(
@@ -738,8 +864,65 @@ mod tests {
     use super::*;
 
     #[test]
+    fn late_worker_cannot_claim_a_different_generation() {
+        let w = WorkerState::new();
+        w.offer.store(3, Ordering::Release);
+        assert!(w.claim(3));
+        assert!(!w.claim(3));
+        w.offer.store(5, Ordering::Release);
+        assert!(!w.claim(3));
+        assert!(w.claim(5));
+    }
+
+    #[test]
+    fn shared_queue_interleaves_with_fixed_jobs_without_losing_work() {
+        let pool = ClusterPool::build(&[0, 1, 2, 3], true, false);
+        let rows: Vec<_> = (0..193).map(|_| AtomicUsize::new(0)).collect();
+        for round in 0..512 {
+            let count = 1 + (round * 47) % rows.len();
+            pool.execute_dynamic_aligned(count, 4, |_, range| {
+                if range.start == 0 && round % 17 == 0 {
+                    thread::yield_now();
+                }
+                for i in range {
+                    rows[i].fetch_add(1, Ordering::Relaxed);
+                }
+            });
+            for (i, row) in rows.iter().enumerate() {
+                assert_eq!(row.swap(0, Ordering::Relaxed), usize::from(i < count));
+            }
+            if round % 7 == 0 {
+                let mask = AtomicUsize::new(0);
+                pool.execute(|i, _| {
+                    mask.fetch_or(1 << i, Ordering::Relaxed);
+                });
+                assert_eq!(mask.load(Ordering::Relaxed), 15);
+            }
+        }
+    }
+
+    #[test]
+    fn worker_failure_is_reported_after_join_and_pool_can_be_reused() {
+        let pool = ClusterPool::build(&[0, 1, 2], true, false);
+        let finished = AtomicBool::new(false);
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            pool.execute(|id, _| {
+                if id == 1 {
+                    panic!("worker failed");
+                }
+                if id == 2 {
+                    finished.store(true, Ordering::Release);
+                }
+            });
+        }));
+        assert!(err.is_err());
+        assert!(finished.load(Ordering::Acquire));
+        pool.execute(|_, _| {});
+    }
+
+    #[test]
     fn idle_policy_switch_preserves_partitions() {
-        let pool = ClusterPool::build(&[0, 1], true);
+        let pool = ClusterPool::build(&[0, 1], true, false);
         let sum = AtomicUsize::new(0);
         for i in 0..128 {
             pool.conserve_idle_cycles(i % 2 == 0);
@@ -760,7 +943,7 @@ mod tests {
 
     #[test]
     fn caller_and_workers_complete_each_partition_even_after_an_unwind() {
-        let pool = ClusterPool::build(&[0, 1], true);
+        let pool = ClusterPool::build(&[0, 1], true, false);
         let caller = thread::current().id();
         let completions = [AtomicUsize::new(0), AtomicUsize::new(0)];
         let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

@@ -424,7 +424,7 @@ impl<'a> InferenceRuntime<'a> {
         let prefill_pool = ((wide_k || !heterogeneous_big_cluster) && !prefill_cores.is_empty())
             .then(|| ClusterPool::for_inference(&prefill_cores, wide_k, use_k_prefill_tiles));
         let decode_pool = (!plan.decode_cores.is_empty()).then(|| {
-            ClusterPool::for_inference(
+            ClusterPool::for_decode(
                 &plan.decode_cores,
                 hw.system.soc_model.as_deref() == Some("SM6375") && hw.cpu.isa.dotprod,
                 use_k_prefill_tiles,

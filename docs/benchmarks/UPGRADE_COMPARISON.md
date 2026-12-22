@@ -1,5 +1,20 @@
 # MediMind upgrade comparison
 
+## R14 · 22 December 2026
+
+See the [protocol and results](../MEDIMIND-20261222-r14.md) and [per-run measurements](../medimind-20261222-r14.json). Each value is the median of three runs on the same machine. The R13 column is a fresh measurement.
+
+| CPU workload, median tokens/s | R13 | R14 | llama.cpp |
+| --- | ---: | ---: | ---: |
+| POCO decode, 201 tokens | 11.80 | 11.84 | 11.22 |
+| Windows decode, 220 tokens | 25.26 | 26.23 | 25.45 |
+| POCO prefill, 97 tokens | 37.02 | 36.88 | 31.75 |
+| Windows prefill, 97 tokens | 283.64 | 296.17 | 294.33 |
+
+The main comparison had stable sampled CPU limits. R14 led llama.cpp by 5.6% on POCO and 3.1% on Windows for sustained decoding. Both fell short of the target. Cooling and the large change in reference throughput make the earlier percentages unsuitable for tracking engine gains.
+
+## R13 · 20 December 2026
+
 Use the [R13 protocol and observations](../MEDIMIND-20261220-r13.md) and [per-run evidence](../medimind-20261220-r13.json) together. The [earlier lookup experiment](../MEDIMIND-20261220-r12.md) used a different configuration. The R12 column below is the baseline rerun in the R13 experiment.
 
 | CPU workload, median tokens/s | R12 | R13 | llama.cpp |

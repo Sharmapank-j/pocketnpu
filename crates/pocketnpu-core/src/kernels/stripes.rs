@@ -138,7 +138,58 @@ pub(crate) fn project<const N: usize>(
 // four-byte words feed the four independent output lanes of SDOT.
 const Q5_STRIPE: usize = 720;
 
+// Transpose four 32-bit words per lane with one interleaved store. The
+// upper half contributes three bits to each byte and a two-bit remainder.
+// This is only a layout conversion. No scale or dot-product rounding changes.
 fn stripe_q5(rows: [&[u8]; 4], dst: &mut [u8; Q5_STRIPE]) {
+    use core::arch::aarch64::*;
+    assert!(rows.iter().all(|r| r.len() == 176));
+    for (lane, row) in rows.iter().enumerate() {
+        dst[lane * 2..lane * 2 + 2].copy_from_slice(&row[..2]);
+        dst[8 + lane * 2..10 + lane * 2].copy_from_slice(&row[2..4]);
+    }
+    // SAFETY: AArch64 NEON, 176-byte validated source blocks. Each group
+    // reads 32 bytes of high bits at 16, then 32 bytes at 48..=144.
+    // The interleaved store and remainders fill exactly 80 bytes per group.
+    unsafe {
+        let shift = vld1q_s32([0, 2, 4, 6].as_ptr());
+        for g in 0..8 {
+            let src = 48 + (g / 2) * 32;
+            let base = 80 + g * 80;
+            let bit = vdupq_n_s8(-(g as i8));
+            let mut words = [vdupq_n_u32(0); 4];
+            for (lane, row) in rows.iter().enumerate() {
+                let (sc, mn) = get_scale_min_k4(g, &row[4..16]);
+                dst[16 + g * 4 + lane] = sc;
+                dst[48 + g * 4 + lane] = mn;
+                let unpack = |off| {
+                    let q = vld1q_u8(row.as_ptr().add(src + off));
+                    let h = vld1q_u8(row.as_ptr().add(16 + off));
+                    let low = if g % 2 == 0 {
+                        vandq_u8(q, vdupq_n_u8(15))
+                    } else {
+                        vshrq_n_u8::<4>(q)
+                    };
+                    let high = vandq_u8(vshlq_u8(h, bit), vdupq_n_u8(1));
+                    vorrq_u8(low, vshlq_n_u8::<4>(high))
+                };
+                let upper = unpack(16usize);
+                words[lane] = vreinterpretq_u32_u8(vorrq_u8(unpack(0), vshlq_n_u8::<5>(upper)));
+                let rem = vreinterpretq_u32_u8(vshrq_n_u8::<3>(upper));
+                let hi = vaddvq_u32(vshlq_u32(rem, shift));
+                let pos = base + 64 + lane * 4;
+                dst[pos..pos + 4].copy_from_slice(&hi.to_le_bytes());
+            }
+            vst4q_u32(
+                dst.as_mut_ptr().add(base).cast(),
+                uint32x4x4_t(words[0], words[1], words[2], words[3]),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+fn stripe_q5_reference(rows: [&[u8]; 4], dst: &mut [u8; Q5_STRIPE]) {
     for (lane, row) in rows.iter().enumerate() {
         dst[lane * 2..lane * 2 + 2].copy_from_slice(&row[..2]);
         dst[8 + lane * 2..10 + lane * 2].copy_from_slice(&row[2..4]);
@@ -206,7 +257,8 @@ unsafe fn stripe_dot_q5(weights: &[[u8; Q5_STRIPE]], act: &[Q5DecodeBlock]) -> [
         };
         for j in 0..4 {
             if let Some(future) = weights.get(i + 1) {
-                let next = future.as_ptr().add(j * 160);
+                // One hint per 64-byte interval, including the tail.
+                let next = future.as_ptr().add(j * 192);
                 prefetch_l1(next);
                 prefetch_l1(next.add(64));
                 prefetch_l1(next.add(128));
@@ -304,6 +356,29 @@ unsafe fn stripe_dot_q6(weights: &[[u8; Q6_STRIPE]], act: &[Q8_KActivationBlock]
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neon_packing_matches_every_byte_of_q5_reference() {
+        let mut state = 1u32;
+        for round in 0..96 {
+            let mut raw = [[0u8; 176]; 4];
+            for byte in raw.iter_mut().flatten() {
+                state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                *byte = match round {
+                    0 => 0,
+                    1 => 255,
+                    2..=9 => 1 << (round - 2),
+                    _ => (state >> 24) as u8,
+                };
+            }
+            let lanes = raw.each_ref().map(|r| r.as_slice());
+            let mut got = [0; Q5_STRIPE];
+            let mut expected = [0; Q5_STRIPE];
+            stripe_q5(lanes, &mut got);
+            stripe_q5_reference(lanes, &mut expected);
+            assert_eq!(got, expected);
+        }
+    }
 
     #[test]
     fn stripe_geometry_respects_budget_and_truncation() {

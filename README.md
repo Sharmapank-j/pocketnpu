@@ -6,7 +6,7 @@
 
 PocketNPU is an independent Rust inference engine with portable CPU paths and specialized ARM64 and x86-64 kernels. Try the Android chat app, run the CLI, or integrate the engine through the [Android SDK](android/engine), [C API](include/pocketnpu.h) or [Python bindings](python/pocketnpu.py).
 
-[Release v0.1.1](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.1) Â· [Development benchmarks](docs/MEDIMIND-20261220-r13.md) Â· [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) Â· [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
+[Release v0.1.1](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.1) Â· [Development benchmarks](docs/MEDIMIND-20261222-r14.md) Â· [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) Â· [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
 
 ## Android app
 
@@ -54,15 +54,16 @@ Dense chat uses classifier labels for photos. The experimental hybrid pipeline s
 
 ## Engine measurements
 
-The [R13 development comparison](docs/MEDIMIND-20261220-r13.md) used MediMind v2 Q5_K_M on CPU. Median tokens per second across three rotating runs are shown below. These results apply to the tested development binaries. The downloads above remain at v0.1.1.
+The [R14 development comparison](docs/MEDIMIND-20261222-r14.md) used MediMind v2 Q5_K_M on CPU. Each rate is the median tokens per second over three rotating rounds. The downloads above remain at v0.1.1.
 
-| Workload | PocketNPU R13 | llama.cpp | Relative speed |
+| Workload | PocketNPU R14 | llama.cpp | Relative speed |
 | --- | ---: | ---: | ---: |
-| POCO X4 Pro sustained decode | 10.64 | 7.70 | +38.2% |
-| Windows x64 sustained decode | 26.71 | 24.91 | +7.2% |
-| Windows x64 prefill, 97 tokens | 283.48 | 298.83 | -5.1% |
+| POCO X4 Pro sustained decode | 11.84 | 11.22 | +5.6% |
+| Windows x64 sustained decode | 26.23 | 25.45 | +3.1% |
+| POCO X4 Pro prefill, 97 tokens | 36.88 | 31.75 | +16.1% |
+| Windows x64 prefill, 97 tokens | 296.17 | 294.33 | +0.6% |
 
-On the POCO, preparing weights used an additional 982.5 MiB and raised median time to first token from 317 ms to 1,303 ms versus R12. CPU frequency limits fell during the runs. The tested outputs matched llama.cpp text and length on each platform. Windows and Android still produced different continuations.
+Both platforms fell short of the 20–30% sustained decode goal. Output text and decode steps matched llama.cpp per platform. The long continuation differed across platforms. The POCO kept its sampled CPU ceiling through the main comparison, with 982.5 MiB extra weight storage and 906 ms median time to first token on long requests. A separate six-core experiment reduced the ceiling. Longer thermal tests remain open.
 
 See the [development status](docs/audit/CURRENT_STATUS.md), [implementation and test report](docs/audit/IMPLEMENTATION_REPORT.md) and [update workflow](AGENTS.md).
 
