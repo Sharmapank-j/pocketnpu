@@ -1,6 +1,6 @@
-# PocketNPU development status · R15
+# PocketNPU development status · R16
 
-This assessment covers the source tree after v0.1.1. The download links on the front page still point to that release. R15 identifies the latest measured development build.
+This assessment covers the source tree after v0.1.1. The download links on the front page still point to that release. R16 identifies the latest measured development build.
 
 | Area | Evidence and scope | Status |
 | --- | --- | --- |

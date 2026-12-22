@@ -56,6 +56,22 @@ def shell(serial, args, timeout=180):
     return result.stdout, result.stderr
 
 
+def sample_cpu6(serial, args):
+    """Read the POCO big-core policy ceiling during inference without changing it."""
+    # Pass each argument separately. Prompts and model names must never become shell source.
+    monitor = (
+        '"$@" & job=$!; while kill -0 "$job" 2>/dev/null; do '
+        'cap=$(cat /sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq) || cap=unknown; '
+        'echo "__PNPU_CPU6_${cap}__" >&2; sleep 1; done; wait "$job"'
+    )
+    stdout, stderr = shell(serial, ["sh", "-c", monitor, "pnpu-sampler", *args])
+    marker = r"__PNPU_CPU6_([0-9]+|unknown)__"
+    values = re.findall(marker, stderr)
+    if not values or any(v == "unknown" or int(v) <= 0 for v in values):
+        raise RuntimeError("CPU 6 frequency ceiling is unavailable on this device")
+    return stdout, re.sub(marker, "", stderr), [int(v) for v in values]
+
+
 def telemetry(serial):
     values = {}
     for name, path in (("cpu6_cap_khz", "/sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq"),
@@ -113,8 +129,13 @@ def trial(opt, engine, prompt, count):
         args = ["env", f"POCKETNPU_LOOKAHEAD={opt.lookup_width}", *args]
     before = telemetry(opt.serial)
     start = time.perf_counter()
-    stdout, stderr = shell(opt.serial, args)
-    wall = time.perf_counter() - start
+    if getattr(opt, "sample_cpu6", False):
+        stdout, stderr, samples = sample_cpu6(opt.serial, args)
+        # The final polling sleep can delay shell exit by up to one second.
+        timing = dict(cpu6_cap_samples_khz=samples)
+    else:
+        stdout, stderr = shell(opt.serial, args)
+        timing = dict(wall_s=time.perf_counter() - start)
     if engine == "PocketNPU":
         payload = json.loads(stdout)
         data = payload.get("generation", payload)
@@ -128,7 +149,7 @@ def trial(opt, engine, prompt, count):
                       decode_ms=data["decode_ms"], decode_tps=data["decode_tok_per_sec"])
     else:
         result = parse_reference(stdout, stderr)
-    return dict(engine=engine, command=shlex.join(args), wall_s=wall, before=before,
+    return dict(engine=engine, command=shlex.join(args), **timing, before=before,
                 after=telemetry(opt.serial), **result)
 
 

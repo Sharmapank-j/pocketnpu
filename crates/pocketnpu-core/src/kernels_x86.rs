@@ -867,6 +867,110 @@ mod tests {
     }
 
     #[test]
+    fn paired_scale_decode_preserves_every_header_bit() {
+        if !has_avx2_fma() {
+            return;
+        }
+        // Include the bits shared between the first and last four groups.
+        // Select different fields in the second row to catch lane swaps.
+        for bit in 0..96 {
+            let mut a = [0u8; 16];
+            let mut b = [255u8; 16];
+            a[4 + bit / 8] = 1 << (bit % 8);
+            b[15 - bit / 8] ^= 1 << (bit % 8);
+            // SAFETY: AVX2 checked above, both headers have 16 bytes.
+            unsafe {
+                use std::arch::x86_64::*;
+                let [x, y, mins] = unpack_scale_pair(&a, &b);
+                let mut offsets = [0i16; 16];
+                _mm256_storeu_si256(offsets.as_mut_ptr().cast(), mins);
+                for (row, (raw, sc)) in [(&a, x), (&b, y)].into_iter().enumerate() {
+                    for group in 0..8 {
+                        let (s, m) = crate::kernels::get_scale_min_k4(group, &raw[4..]);
+                        let mut lanes = [0i16; 16];
+                        _mm256_storeu_si256(lanes.as_mut_ptr().cast(), decode_factor(sc, group));
+                        assert_eq!(lanes, [i16::from(s); 16]);
+                        assert_eq!(offsets[8 * row + group], i16::from(m));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_prefill_preserves_full_groups_and_output_stride() {
+        if !has_avx2_fma()
+            || !std::arch::is_x86_feature_detected!("f16c")
+            || !std::arch::is_x86_feature_detected!("avxvnni")
+        {
+            return;
+        }
+        const COLS: usize = 512;
+        const ROWS: usize = 17;
+        const PITCH: usize = 19;
+        let mut state = 983744u32;
+        let mut random = || {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 16) as f32 / 16384. - 2.
+        };
+        let floats: Vec<_> = (0..COLS * 129).map(|_| random()).collect();
+        let mut raw = vec![Q8_KActivationBlock::default(); floats.len() / 256];
+        quantize_row_q8_k_into(&floats, &mut raw);
+        for quant in [4u8, 5, 6] {
+            let weights: Vec<_> = (0..ROWS)
+                .flat_map(|_| {
+                    let samples = std::array::from_fn::<_, COLS, _>(|_| random());
+                    match quant {
+                        4 => quantize_row_to_gguf_q4_k(&samples),
+                        5 => quantize_row_to_gguf_q5_k(&samples),
+                        _ => quantize_row_to_gguf_q6_k(&samples),
+                    }
+                })
+                .collect();
+            for tokens in [63, 64, 65, 97, 128, 129] {
+                let mut inputs = Vec::new();
+                for b in 0..2 {
+                    for t in 0..tokens {
+                        inputs.push(MatrixBlock::from(&raw[t * 2 + b]));
+                    }
+                }
+                let mut expected = vec![42.; PITCH * tokens];
+                let mut got = expected.clone();
+                macro_rules! check {
+                    ($q:literal) => {{
+                        // SAFETY: feature detection above, exact block-major inputs
+                        // and a padded output row for every prompt token.
+                        unsafe {
+                            project_tiles_fmt_avx2::<$q>(
+                                &weights,
+                                &inputs,
+                                COLS,
+                                tokens,
+                                expected.as_mut_ptr(),
+                                PITCH,
+                            );
+                            project_k_fmt_vnni::<$q>(
+                                &weights,
+                                &inputs,
+                                COLS,
+                                tokens,
+                                got.as_mut_ptr(),
+                                PITCH,
+                            );
+                        }
+                    }};
+                }
+                match quant {
+                    4 => check!(4),
+                    5 => check!(5),
+                    _ => check!(6),
+                }
+                assert_eq!(expected, got, "Q{quant}, tokens={tokens}");
+            }
+        }
+    }
+
+    #[test]
     fn pair_lookahead_follows_the_next_two_rows() {
         for nb in [4, 5, 6, 35] {
             let order: Vec<_> = (0..8)
@@ -1354,11 +1458,14 @@ unsafe fn prefill_k_single_pass_vnni<const Q: u8>(
     out: *mut f32,
     pitch: usize,
 ) {
-    with_k_prefill_scratch::<Q>(tokens * prefill_rows(tokens), |lanes_ptr, corr_ptr| {
-        prefill_k_vnni_body::<Q>(
-            weights, input, cols, tokens, out, pitch, lanes_ptr, corr_ptr,
-        );
-    });
+    with_k_prefill_scratch::<Q>(
+        tokens.min(PROMPT_TILE) * prefill_rows(tokens),
+        |lanes_ptr, corr_ptr| {
+            prefill_k_vnni_body::<Q>(
+                weights, input, cols, tokens, out, pitch, lanes_ptr, corr_ptr,
+            );
+        },
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1606,7 +1713,7 @@ unsafe fn unpack_k_superblock<const Q: u8>(
         let d_w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(read_u16(
             &blk[208..210],
         )))));
-        let spread = 0x0101_0101_0101_0101i64;
+        let group_scales = q6_decode_scales(packed_scales);
         for half in 0..2 {
             let ql_h = ql.add(half * 64);
             let qh_h = qh.add(half * 32);
@@ -1633,10 +1740,8 @@ unsafe fn unpack_k_superblock<const Q: u8>(
             ];
             for (j, q) in quants.into_iter().enumerate() {
                 let index = 4 * half + j;
-                let byte = (index * 2) as i64;
-                let select = _mm_set_epi64x((byte + 1) * spread, byte * spread);
                 weights[index] = q;
-                factors[index] = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(packed_scales, select));
+                factors[index] = decode_factor(group_scales, index);
             }
         }
         (
@@ -1648,18 +1753,21 @@ unsafe fn unpack_k_superblock<const Q: u8>(
     }
 }
 
-// Reuse each activation block across adjacent output rows while it is hot.
-// Bound the extra accumulation buffers on very long prompts.
+// Limit the hot set per core. 64 aligned MatrixBlocks occupy 20 KiB,
+// with at most 18 KiB of partial sums for eight output rows.
+#[cfg(target_arch = "x86_64")]
+const PROMPT_TILE: usize = 64;
+
 #[cfg(target_arch = "x86_64")]
 fn prefill_rows(tokens: usize) -> usize {
-    match tokens {
-        32..=128 => 4,
-        129..=256 => 2,
-        _ => 1,
+    if tokens >= 32 {
+        8
+    } else {
+        1
     }
 }
 
-/// Unpack each weight block once, sharing it across all prompt tokens.
+/// Share one unpack per weight block across each prompt tile.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
@@ -1681,11 +1789,13 @@ unsafe fn prefill_k_single_pass<const Q: u8, const VNNI: bool>(
     let mut f_buf = [_mm256_setzero_si256(); 8];
 
     let mut row_offset: usize;
+    let mut start: usize;
+    let mut count: usize;
     macro_rules! tile_pass {
         ($t:expr, $b:expr, $d_w:expr, $dmin_w:expr, $offsets:expr, $q6_scales:expr, $n:literal, $first:expr) => {{
             let mut acc = [_mm256_setzero_si256(); $n];
             // Block-major layout: consecutive tokens at block `$b` are contiguous in memory.
-            let b_base = input.as_ptr().add($b * tokens + $t);
+            let b_base = input.as_ptr().add($b * tokens + start + $t);
             for c in 0..8 {
                 let w = w_buf[c];
                 let f = f_buf[c];
@@ -1773,15 +1883,15 @@ unsafe fn prefill_k_single_pass<const Q: u8, const VNNI: bool>(
             let (d_w, dmin_w, offsets, q6_scales) =
                 unpack_k_superblock::<Q>(blk, &mut w_buf, &mut f_buf);
             let mut t = 0usize;
-            while t + 8 <= tokens {
+            while t + 8 <= count {
                 tile_pass!(t, $b, d_w, dmin_w, offsets, q6_scales, 8, $first);
                 t += 8;
             }
-            while t + 4 <= tokens {
+            while t + 4 <= count {
                 tile_pass!(t, $b, d_w, dmin_w, offsets, q6_scales, 4, $first);
                 t += 4;
             }
-            while t < tokens {
+            while t < count {
                 tile_pass!(t, $b, d_w, dmin_w, offsets, q6_scales, 1, $first);
                 t += 1;
             }
@@ -1790,28 +1900,35 @@ unsafe fn prefill_k_single_pass<const Q: u8, const VNNI: bool>(
 
     let group = if VNNI { prefill_rows(tokens) } else { 1 };
     for (strip, rows) in weights.chunks(group * row_bytes).enumerate() {
-        // Scratch holds group * tokens entries. Use the actual row count
-        // for the final partial strip. Never read the Q6 correction pointer.
-        for (r, row) in rows.chunks_exact(row_bytes).enumerate() {
-            row_offset = r * tokens;
-            run_block!(row, 0, true);
-        }
-        for b in 1..nb {
+        // Keep the block-major input stride at the full token count. Only
+        // accumulation scratch is tiled. Reduce each row in original order.
+        let step = if VNNI { PROMPT_TILE } else { tokens };
+        for first in (0..tokens).step_by(step) {
+            start = first;
+            count = step.min(tokens - first);
+            // Scratch holds group * count entries. Use the actual row count
+            // for the final partial strip. Never read the Q6 correction pointer.
             for (r, row) in rows.chunks_exact(row_bytes).enumerate() {
-                row_offset = r * tokens;
-                run_block!(row, b, false);
+                row_offset = r * count;
+                run_block!(row, 0, true);
             }
-        }
-        for t in 0..tokens {
-            for r in 0..rows.len() / row_bytes {
-                let idx = r * tokens + t;
-                let v = *lanes_ptr.add(idx);
-                let value = if Q == 6 {
-                    reduce_k(v)
-                } else {
-                    reduce_k(v) + *corr_ptr.add(idx)
-                };
-                *out.add(t * pitch + strip * group + r) = value;
+            for b in 1..nb {
+                for (r, row) in rows.chunks_exact(row_bytes).enumerate() {
+                    row_offset = r * count;
+                    run_block!(row, b, false);
+                }
+            }
+            for t in 0..count {
+                for r in 0..rows.len() / row_bytes {
+                    let idx = r * count + t;
+                    let v = *lanes_ptr.add(idx);
+                    let value = if Q == 6 {
+                        reduce_k(v)
+                    } else {
+                        reduce_k(v) + *corr_ptr.add(idx)
+                    };
+                    *out.add((start + t) * pitch + strip * group + r) = value;
+                }
             }
         }
     }
@@ -1844,6 +1961,35 @@ unsafe fn decode_factor(
 ) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
     _mm256_shuffle_epi8(sc, _mm256_set1_epi16(0x0100 + index as i16 * 0x0202))
+}
+
+// Expand both Q4_K/Q5_K headers in parallel, one row per 128-bit lane.
+// Each lane starts with [d,dmin | x | y | z] as four dwords. x and y
+// carry the low four scales and minima, plus the top bits for groups 4..8.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn unpack_scale_pair(a: &[u8], b: &[u8]) -> [std::arch::x86_64::__m256i; 3] {
+    use std::arch::x86_64::*;
+    let header = _mm256_set_m128i(
+        _mm_loadu_si128(b.as_ptr().cast()),
+        _mm_loadu_si128(a.as_ptr().cast()),
+    );
+    let xy = _mm256_srli_si256::<4>(header);
+    let z = _mm256_shuffle_epi32::<0xff>(header);
+    let nibbles = _mm256_unpacklo_epi32(z, _mm256_srli_epi16::<4>(z));
+    let lo = _mm256_and_si256(xy, _mm256_set1_epi8(63));
+    let hi = _mm256_or_si256(
+        _mm256_and_si256(nibbles, _mm256_set1_epi8(15)),
+        _mm256_and_si256(_mm256_srli_epi16::<2>(xy), _mm256_set1_epi8(48)),
+    );
+    let both = _mm256_unpacklo_epi32(lo, hi);
+    let scales = _mm256_unpacklo_epi8(both, _mm256_setzero_si256());
+    let mins = _mm256_unpackhi_epi8(both, _mm256_setzero_si256());
+    [
+        _mm256_permute2x128_si256::<0x00>(scales, scales),
+        _mm256_permute2x128_si256::<0x11>(scales, scales),
+        mins,
+    ]
 }
 
 /// Two-row decode strip with lookahead prefetching into L1 across row boundaries.
@@ -1897,6 +2043,10 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                 let ps1 = _mm_loadu_si128(b1[192..208].as_ptr().cast());
                 let mut acc0 = _mm256_setzero_si256();
                 let mut acc1 = _mm256_setzero_si256();
+                // Two independent integer chains avoid a dependency through
+                // all eight VNNI groups. Rejoin before correction and FMA.
+                let mut high0 = _mm256_setzero_si256();
+                let mut high1 = _mm256_setzero_si256();
                 let scales0 = q6_decode_scales(ps0);
                 let scales1 = q6_decode_scales(ps1);
                 for half in 0..2 {
@@ -1950,13 +2100,22 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                         let p0 = _mm256_maddubs_epi16(q0s[k], x);
                         let p1 = _mm256_maddubs_epi16(q1s[k], x);
                         if VNNI {
-                            acc0 = _mm256_dpwssd_avx_epi32(acc0, p0, f0);
-                            acc1 = _mm256_dpwssd_avx_epi32(acc1, p1, f1);
+                            if k % 2 == 0 {
+                                acc0 = _mm256_dpwssd_avx_epi32(acc0, p0, f0);
+                                acc1 = _mm256_dpwssd_avx_epi32(acc1, p1, f1);
+                            } else {
+                                high0 = _mm256_dpwssd_avx_epi32(high0, p0, f0);
+                                high1 = _mm256_dpwssd_avx_epi32(high1, p1, f1);
+                            }
                         } else {
                             acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(p0, f0));
                             acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(p1, f1));
                         }
                     }
+                }
+                if VNNI {
+                    acc0 = _mm256_add_epi32(acc0, high0);
+                    acc1 = _mm256_add_epi32(acc1, high1);
                 }
                 let sums = _mm256_loadu_si256(a.sums16.as_ptr().cast());
                 let c0 = _mm256_slli_epi32::<5>(_mm256_madd_epi16(_mm256_cvtepi8_epi16(ps0), sums));
@@ -1976,8 +2135,7 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                 let dp1 = _mm_cvtph_ps(_mm_loadl_epi64(b1.as_ptr().cast()));
                 let d0 = _mm_cvtss_f32(dp0);
                 let d1 = _mm_cvtss_f32(dp1);
-                let (sc0, off0) = unpack_k4_scales_offsets(b0);
-                let (sc1, off1) = unpack_k4_scales_offsets(b1);
+                let [sc0, sc1, offsets] = unpack_scale_pair(b0, b1);
                 let qs_off = if Q == 4 { 16 } else { 48 };
                 let qh0 = if Q == 5 {
                     _mm256_loadu_si256(b0[16..48].as_ptr().cast())
@@ -2036,10 +2194,10 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                         u10 = _mm256_or_si256(u10, h10);
                         u11 = _mm256_or_si256(u11, h11);
                     }
-                    let f00 = _mm256_set1_epi16(i16::from(sc0[2 * chunk]));
-                    let f01 = _mm256_set1_epi16(i16::from(sc0[2 * chunk + 1]));
-                    let f10 = _mm256_set1_epi16(i16::from(sc1[2 * chunk]));
-                    let f11 = _mm256_set1_epi16(i16::from(sc1[2 * chunk + 1]));
+                    let f00 = decode_factor(sc0, 2 * chunk);
+                    let f01 = decode_factor(sc0, 2 * chunk + 1);
+                    let f10 = decode_factor(sc1, 2 * chunk);
+                    let f11 = decode_factor(sc1, 2 * chunk + 1);
                     let p00 = _mm256_maddubs_epi16(u00, va0);
                     let p01 = _mm256_maddubs_epi16(u01, va1);
                     let p10 = _mm256_maddubs_epi16(u10, va0);
@@ -2075,8 +2233,11 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                 let small = _mm_loadu_si128(a.sums32.as_ptr().cast());
                 // The two rows consume the same activation sums. Keep their
                 // minimum corrections in adjacent SIMD lanes across blocks.
-                let pairs =
-                    _mm_hadd_epi32(_mm_madd_epi16(small, off0), _mm_madd_epi16(small, off1));
+                let correction = _mm256_madd_epi16(_mm256_broadcastsi128_si256(small), offsets);
+                let pairs = _mm_hadd_epi32(
+                    _mm256_castsi256_si128(correction),
+                    _mm256_extracti128_si256::<1>(correction),
+                );
                 let sums = _mm_cvtepi32_ps(_mm_hadd_epi32(pairs, pairs));
                 let factors = _mm_unpacklo_ps(dp0, dp1);
                 let mins = _mm_movehl_ps(factors, factors);

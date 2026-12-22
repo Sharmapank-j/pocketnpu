@@ -1274,6 +1274,53 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    // The fixture must receive a complete HEAD or range request before
+    // replying. TCP reads can split even the four-byte header terminator.
+    fn read_fixture_header(mut reader: impl Read) -> io::Result<String> {
+        let mut buf = Vec::with_capacity(1024);
+        let mut tmp = [0u8; 1024];
+        const MAX: usize = 8192;
+        loop {
+            let limit = tmp.len().min(MAX - buf.len());
+            let n = match reader.read(&mut tmp[..limit]) {
+                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            let start = buf.len().saturating_sub(3);
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(end) = buf[start..].windows(4).position(|w| w == b"\r\n\r\n") {
+                buf.truncate(start + end + 4);
+                return String::from_utf8(buf).map_err(|_| io::ErrorKind::InvalidData.into());
+            }
+            if buf.len() == MAX {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+        }
+    }
+
+    #[test]
+    fn range_fixture_accepts_split_headers_and_rejects_partial_requests() {
+        let get = "GET /model HTTP/1.1\r\nHost: localhost\r\nRange: bytes=0-4095\r\n\r\n";
+        for req in ["HEAD /model HTTP/1.1\r\nHost: localhost\r\n\r\n", get] {
+            for i in 1..req.len() {
+                let (a, b) = req.as_bytes().split_at(i);
+                assert_eq!(read_fixture_header(a.chain(b)).unwrap(), req);
+            }
+            assert_eq!(
+                read_fixture_header(&req.as_bytes()[..req.len() - 1])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+        }
+        assert_eq!(
+            read_fixture_header(&[b'x'; 8192][..]).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
+
     #[test]
     fn http_range_provider_and_persistent_block_cache_resume_cleanly() {
         let payload: Vec<u8> = (0..16_384).map(|i| ((i * 13 + 7) & 0xff) as u8).collect();
@@ -1285,14 +1332,18 @@ mod tests {
         let stop_srv = stop.clone();
 
         let server_thread = std::thread::spawn(move || {
-            listener.set_nonblocking(true).ok();
+            listener
+                .set_nonblocking(true)
+                .expect("configure test listener");
             while !stop_srv.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((mut sock, _)) => {
+                        // Windows can inherit the listener's nonblocking mode.
+                        sock.set_nonblocking(false).expect("blocking test client");
+                        sock.set_read_timeout(Some(Duration::from_secs(2)))
+                            .expect("request timeout");
                         let data = payload_arc.clone();
-                        let mut buf = [0u8; 4096];
-                        let n = sock.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let req = read_fixture_header(&mut sock).expect("complete test request");
                         let first_line = req.lines().next().unwrap_or("");
                         let is_head = first_line.starts_with("HEAD ");
                         let range_hdr = req.lines().find_map(|l| {
@@ -1331,7 +1382,8 @@ mod tests {
                     Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
                     }
-                    Err(_) => break,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => panic!("accept range request: {e}"),
                 }
             }
         });
@@ -1371,7 +1423,7 @@ mod tests {
 
         // Reopen with offline_only = true: cached blocks 0 & 1 serve offline with 0 network reads!
         stop.store(true, Ordering::Relaxed);
-        let _ = server_thread.join();
+        server_thread.join().expect("range fixture failed");
 
         let offline = CachedRangeStorageProvider::open(
             http.clone(),

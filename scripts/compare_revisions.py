@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import statistics
+import time
 
 import android_compare as android
 import windows_compare as windows
@@ -82,6 +83,10 @@ def main():
     p.add_argument("--batch-mask")
     p.add_argument("--serial")
     p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--sample-cpu6", action="store_true",
+                   help="Sample the Android CPU 6 ceiling during each trial and omit process wall time")
+    p.add_argument("--rest-seconds", type=int, default=0,
+                   help="Idle before each measured run, including the first after warmup")
     workloads = [*android.workloads(True), LOOKUP_CASE]
     p.add_argument("--lookahead", type=int, choices=range(4), default=0,
                    help="Draft tokens for the candidate only (baseline always uses zero)")
@@ -89,6 +94,10 @@ def main():
                    default="sustained_224")
     p.add_argument("--output", type=Path, required=True)
     opt = p.parse_args()
+    if opt.sample_cpu6 and not opt.serial:
+        p.error("--sample-cpu6 requires an Android device")
+    if opt.rest_seconds < 0:
+        p.error("--rest-seconds cannot be negative")
     if min(opt.rounds, opt.threads) < 1:
         p.error("Rounds and thread count must be positive")
     for mask in [opt.cpu_mask] + ([opt.batch_mask] if opt.batch_mask is not None else []):
@@ -110,7 +119,8 @@ def main():
                   platform="android" if opt.serial else "windows", sha256=fingerprints(opt),
                   case=opt.case, candidate_lookahead=opt.lookahead, rounds_requested=opt.rounds, reference_threads=opt.threads,
                   cpu_mask=opt.cpu_mask, batch_mask=opt.batch_mask,
-                  reference_warmup=opt.reference_warmup, groups=groups)
+                  reference_warmup=opt.reference_warmup, groups=groups,
+                  rest_seconds=opt.rest_seconds, sample_cpu6=opt.sample_cpu6)
 
     def run(name, text, tokens):
         if name != "llama.cpp":
@@ -125,6 +135,8 @@ def main():
             pivot = i % 3
             runs = {}
             for name in ENGINES[pivot:] + ENGINES[:pivot]:
+                if opt.rest_seconds:
+                    time.sleep(opt.rest_seconds)
                 row = run(name, prompt, count)
                 row.update(pair=i + 1, requested_output=count)
                 runs[name] = row

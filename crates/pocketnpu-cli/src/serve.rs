@@ -1313,7 +1313,7 @@ mod tests {
             chat_payload
         );
         let (code_c, body_c) = send_http(addr, &chat_req);
-        assert_eq!(code_c, 200);
+        assert_eq!(code_c, 200, "chat response: {body_c}");
         assert!(body_c["choices"][0]["message"]["content"].is_string());
         assert!(body_c["usage"]["completion_tokens"].as_u64().unwrap_or(0) > 0);
         assert!(body_c["pocketnpu"]["thermal_regime"].is_string());
@@ -1422,6 +1422,8 @@ mod tests {
         assert!(head.contains("200 OK"), "head={head}");
         assert!(head.contains("text/event-stream"), "head={head}");
         assert!(body.contains("\"chat.completion.chunk\""), "body={body}");
+        assert!(!body.contains("\"error\":"), "body={body}");
+        assert!(body.contains("\"completion_tokens\":"), "body={body}");
         assert!(body.contains("data: [DONE]"), "body={body}");
 
         handle.join().expect("server thread finishes cleanly");

@@ -1,7 +1,8 @@
 """Regression tests for the shared Windows and Android comparison logic."""
 import unittest
+from unittest.mock import patch
 
-from android_compare import compare_pair
+from android_compare import compare_pair, sample_cpu6
 
 
 class ComparisonTests(unittest.TestCase):
@@ -11,6 +12,26 @@ class ComparisonTests(unittest.TestCase):
                            pair=1, decode_tps=12)
         self.ref = dict(engine="llama.cpp", prompt_tokens=5, decode_steps=3,
                         text="hello [end of text]", decode_tps=10)
+
+    @patch("android_compare.shell")
+    def test_sampler_keeps_prompt_separate_and_observes_mid_run_limit(self, shell):
+        args = ["/path with spaces/cli", "-p", "quoted 'text' and $variable"]
+        shell.return_value = ("answer", "__PNPU_CPU6_2208000__\n__PNPU_CPU6_1804800__\n"
+                                        "timings\n__PNPU_CPU6_2208000__")
+        stdout, stderr, caps = sample_cpu6("device", args)
+        self.assertEqual(stdout, "answer")
+        self.assertEqual(stderr.strip(), "timings")
+        self.assertEqual(caps, [2208000, 1804800, 2208000])
+        command = shell.call_args.args[1]
+        self.assertEqual(command[4:], args)
+        self.assertNotIn(args[-1], command[2])
+
+    @patch("android_compare.shell")
+    def test_sampler_requires_real_readings(self, shell):
+        for log in ("", "__PNPU_CPU6_0__", "__PNPU_CPU6_2208000____PNPU_CPU6_unknown__"):
+            shell.return_value = ("answer", log)
+            with self.assertRaises(RuntimeError):
+                sample_cpu6("device", ["cli"])
 
     def test_early_stop_keeps_the_raw_reference(self):
         result = compare_pair(self.ref, self.engine)

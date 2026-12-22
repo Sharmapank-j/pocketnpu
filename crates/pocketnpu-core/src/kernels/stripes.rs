@@ -19,6 +19,7 @@ impl Stripes {
         rows: usize,
         cols: usize,
         limit: usize,
+        pool: Option<&ClusterPool>,
     ) -> Option<Self> {
         if rows == 0 || !rows.is_multiple_of(4) || cols == 0 || !cols.is_multiple_of(256) {
             return None;
@@ -26,8 +27,8 @@ impl Stripes {
         let blocks = cols / 256;
         let len = (rows / 4).checked_mul(blocks)?;
         let data = match quant {
-            QuantType::Q5_K => Payload::Q5(pack(raw, 176, len, blocks, limit, stripe_q5)?),
-            QuantType::Q6_K => Payload::Q6(pack(raw, 210, len, blocks, limit, stripe_q6)?),
+            QuantType::Q5_K => Payload::Q5(pack(raw, 176, len, blocks, limit, stripe_q5, pool)?),
+            QuantType::Q6_K => Payload::Q6(pack(raw, 210, len, blocks, limit, stripe_q6, pool)?),
             _ => return None,
         };
         Some(Self { rows, blocks, data })
@@ -47,20 +48,50 @@ fn pack<const N: usize>(
     blocks: usize,
     limit: usize,
     encode: fn([&[u8]; 4], &mut [u8; N]),
+    pool: Option<&ClusterPool>,
 ) -> Option<Vec<[u8; N]>> {
     if len.checked_mul(N)? > limit || len.checked_mul(4)?.checked_mul(bytes)? != raw.len() {
         return None;
     }
     let stride = blocks * bytes;
-    let mut result = Vec::new();
+    let mut result = Vec::<[u8; N]>::new();
     result.try_reserve_exact(len).ok()?;
-    for rows in raw.chunks_exact(4 * stride) {
-        for b in 0..blocks {
-            let mut tile = [0u8; N];
-            let slices = std::array::from_fn(|r| &rows[r * stride + b * bytes..][..bytes]);
-            encode(slices, &mut tile);
-            result.push(tile);
+    let fill = |input: &[u8], dest: &mut [std::mem::MaybeUninit<[u8; N]>]| {
+        let mut slots = dest.iter_mut();
+        for rows in input.chunks_exact(4 * stride) {
+            for b in 0..blocks {
+                let slices = std::array::from_fn(|r| &rows[r * stride + b * bytes..][..bytes]);
+                encode(slices, slots.next().unwrap().write([0u8; N]));
+            }
         }
+        assert!(slots.next().is_none());
+    };
+    let slots = &mut result.spare_capacity_mut()[..len];
+    let middle = (len / blocks / 2) * blocks;
+    if let Some(pool) = pool.filter(|p| p.worker_count() == 2 && middle != 0) {
+        // Partition on four-row boundaries. Each worker writes its own
+        // final destination, with no matrix-sized concatenation buffer.
+        let (a, b) = slots.split_at_mut(middle);
+        let (left, right) = raw.split_at(middle * 4 * bytes);
+        let parts = [
+            std::sync::Mutex::new(Some(a)),
+            std::sync::Mutex::new(Some(b)),
+        ];
+        pool.execute(|worker, _| {
+            let target = parts[worker].lock().unwrap().take().unwrap();
+            fill(if worker == 0 { left } else { right }, target);
+        });
+        assert!(parts
+            .into_iter()
+            .all(|part| part.into_inner().unwrap().is_none()));
+    } else {
+        fill(raw, slots);
+    }
+    // SAFETY: fill writes every destination slot and checks exhaustion.
+    // The synchronous pool joins both halves and propagates any panic
+    // before we expose initialized tiles to the caller.
+    unsafe {
+        result.set_len(len);
     }
     Some(result)
 }
@@ -148,7 +179,10 @@ pub(crate) fn project<const N: usize>(
 
 // A tile holds four Q5_K rows for one 256-column block. Consecutive
 // four-byte words feed the four independent output lanes of SDOT.
-const Q5_STRIPE: usize = 720;
+// A 64-byte header plus 8 groups of 80 bytes matches four raw Q5_K
+// blocks exactly. The final four minima occupy the spare top two bits
+// in each of the other three vectors of six-bit factors.
+const Q5_STRIPE: usize = 704;
 
 // Transpose four 32-bit words per lane with one interleaved store. The
 // upper half contributes three bits to each byte and a two-bit remainder.
@@ -165,15 +199,22 @@ fn stripe_q5(rows: [&[u8]; 4], dst: &mut [u8; Q5_STRIPE]) {
     // The interleaved store and remainders fill exactly 80 bytes per group.
     unsafe {
         let shift = vld1q_s32([0, 2, 4, 6].as_ptr());
+        for (lane, row) in rows.iter().enumerate() {
+            for g in 0..4 {
+                let (a, c) = get_scale_min_k4(g, &row[4..16]);
+                let (b, d) = get_scale_min_k4(g + 4, &row[4..16]);
+                let pos = g * 4 + lane;
+                dst[16 + pos] = a | (d << 6);
+                dst[32 + pos] = b | ((d & 12) << 4);
+                dst[48 + pos] = c | ((d & 48) << 2);
+            }
+        }
         for g in 0..8 {
             let src = 48 + (g / 2) * 32;
-            let base = 80 + g * 80;
+            let base = 64 + g * 80;
             let bit = vdupq_n_s8(-(g as i8));
             let mut words = [vdupq_n_u32(0); 4];
             for (lane, row) in rows.iter().enumerate() {
-                let (sc, mn) = get_scale_min_k4(g, &row[4..16]);
-                dst[16 + g * 4 + lane] = sc;
-                dst[48 + g * 4 + lane] = mn;
                 let unpack = |off| {
                     let q = vld1q_u8(row.as_ptr().add(src + off));
                     let h = vld1q_u8(row.as_ptr().add(16 + off));
@@ -208,14 +249,20 @@ fn stripe_q5_reference(rows: [&[u8]; 4], dst: &mut [u8; Q5_STRIPE]) {
         let read = |pos: usize| u32::from_le_bytes(row[pos..pos + 4].try_into().unwrap());
         for group in 0..8 {
             let (sc, mn) = get_scale_min_k4(group, &row[4..16]);
-            dst[16 + group * 4 + lane] = sc;
-            dst[48 + group * 4 + lane] = mn;
+            dst[16 + group * 4 + lane] |= sc;
+            if group < 4 {
+                dst[48 + group * 4 + lane] |= mn;
+            } else {
+                for pair in 0..3 {
+                    dst[16 + pair * 16 + (group - 4) * 4 + lane] |= ((mn >> (pair * 2)) & 3) << 6;
+                }
+            }
             let value = |word: usize| {
                 let q = read(48 + (group / 2) * 32 + word * 4);
                 let high = read(16 + word * 4);
                 ((q >> (4 * (group % 2))) & 0x0f0f0f0f) | (((high >> group) & 0x01010101) << 4)
             };
-            let base = 80 + group * 80 + lane * 4;
+            let base = 64 + group * 80 + lane * 4;
             let mut hi = 0;
             for j in 0..4 {
                 let upper = value(j + 4);
@@ -246,8 +293,26 @@ unsafe fn stripe_dot_q5(weights: &[[u8; Q5_STRIPE]], act: &[Q5DecodeBlock]) -> [
         );
         let scale = vmulq_n_f32(d, a.d);
         let mut offset = z;
+        let a0 = vld1q_u8(p.add(16));
+        let a1 = vld1q_u8(p.add(32));
+        let m0 = vld1q_u8(p.add(48));
+        let m1 = vshrq_n_u8::<2>(vsriq_n_u8::<2>(m0, vsriq_n_u8::<2>(a1, a0)));
+        let six = vdupq_n_u8(63);
+        let sc0 = vandq_u8(a0, six);
+        let sc1 = vandq_u8(a1, six);
+        let m0 = vandq_u8(m0, six);
+        let groups = |x, y| {
+            [
+                vget_low_u8(x),
+                vget_high_u8(x),
+                vget_low_u8(y),
+                vget_high_u8(y),
+            ]
+        };
+        let scales = groups(sc0, sc1);
+        let mins = groups(m0, m1);
         let dot = |g: usize| {
-            let base = p.add(80 + g * 80);
+            let base = p.add(64 + g * 80);
             let ptr = a.qs.as_ptr().add(32 * g);
             let x = vld1q_s8(ptr);
             let xx = vld1q_s8(ptr.add(16));
@@ -273,10 +338,12 @@ unsafe fn stripe_dot_q5(weights: &[[u8; Q5_STRIPE]], act: &[Q5DecodeBlock]) -> [
                 let next = future.as_ptr().add(j * 192);
                 prefetch_l1(next);
                 prefetch_l1(next.add(64));
-                prefetch_l1(next.add(128));
+                if j < 3 {
+                    prefetch_l1(next.add(128));
+                }
             }
-            let s = vmovl_u8(vld1_u8(p.add(16 + j * 8)));
-            let m = vreinterpretq_s16_u16(vmovl_u8(vld1_u8(p.add(48 + j * 8))));
+            let s = vmovl_u8(scales[j]);
+            let m = vreinterpretq_s16_u16(vmovl_u8(mins[j]));
             offset = vmlal_n_s16(offset, vget_low_s16(m), a.sums[2 * j]);
             offset = vmlal_n_s16(offset, vget_high_s16(m), a.sums[2 * j + 1]);
             let v = vmulq_s32(
@@ -473,12 +540,17 @@ mod tests {
             (QuantType::Q6_K, 210, Q6_STRIPE),
         ] {
             let src = vec![0; 4 * bs];
-            assert!(Stripes::prepare(quant, &src, 4, 256, n - 1).is_none());
-            assert!(Stripes::prepare(quant, &src[1..], 4, 256, n).is_none());
-            assert!(Stripes::prepare(quant, &src, 4, 255, n).is_none());
-            assert!(Stripes::prepare(quant, &src, 3, 256, n).is_none());
-            assert!(Stripes::prepare(quant, &src, usize::MAX - 3, 512, n).is_none());
-            assert_eq!(Stripes::prepare(quant, &src, 4, 256, n).unwrap().bytes(), n);
+            assert!(Stripes::prepare(quant, &src, 4, 256, n - 1, None).is_none());
+            assert!(Stripes::prepare(quant, &src[1..], 4, 256, n, None).is_none());
+            assert!(Stripes::prepare(quant, &src, 4, 255, n, None).is_none());
+            assert!(Stripes::prepare(quant, &src, 3, 256, n, None).is_none());
+            assert!(Stripes::prepare(quant, &src, usize::MAX - 3, 512, n, None).is_none());
+            assert_eq!(
+                Stripes::prepare(quant, &src, 4, 256, n, None)
+                    .unwrap()
+                    .bytes(),
+                n
+            );
         }
     }
 
@@ -509,7 +581,16 @@ mod tests {
                 let weights: Vec<_> = (0..rows * cols / 256)
                     .flat_map(|_| encode(&std::array::from_fn::<_, 256, _>(|_| value())))
                     .collect();
-                let packed = Stripes::prepare(quant, &weights, rows, cols, usize::MAX).unwrap();
+                let packed =
+                    Stripes::prepare(quant, &weights, rows, cols, usize::MAX, None).unwrap();
+                let parallel =
+                    Stripes::prepare(quant, &weights, rows, cols, packed.bytes(), Some(&pool))
+                        .unwrap();
+                match (&packed.data, &parallel.data) {
+                    (Payload::Q5(a), Payload::Q5(b)) => assert_eq!(a, b),
+                    (Payload::Q6(a), Payload::Q6(b)) => assert_eq!(a, b),
+                    _ => unreachable!(),
+                }
                 let mut expected = vec![0.; rows];
                 let mut gate = vec![0.; rows];
                 let mut up = vec![0.; rows];

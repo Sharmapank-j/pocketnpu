@@ -706,11 +706,11 @@ impl<'a> TransformerModel<'a> {
         mut cancel: impl FnMut() -> bool,
     ) -> usize {
         use crate::kernels::stripes::Stripes;
-        let build = |w: &LinearWeight<'_>, limit| {
+        let build = |w: &LinearWeight<'_>, limit, workers: Option<&ClusterPool>| {
             if w.packed.is_some() {
                 return None;
             }
-            Stripes::prepare(w.quant, w.raw_bytes, w.rows, w.cols, limit)
+            Stripes::prepare(w.quant, w.raw_bytes, w.rows, w.cols, limit, workers)
         };
         let mut remaining = budget;
         if budget == 0 || pool.worker_count() != 2 {
@@ -730,7 +730,7 @@ impl<'a> TransformerModel<'a> {
             let pair = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
             pool.execute(|id, _| {
                 let weight = if id == 0 { gate } else { up };
-                let _ = pair[id].set(build(weight, remaining / 2));
+                let _ = pair[id].set(build(weight, remaining / 2, None));
             });
             let [gate_data, up_data] = pair;
             let (Some(Some(g)), Some(Some(u))) = (gate_data.into_inner(), up_data.into_inner())
@@ -745,7 +745,9 @@ impl<'a> TransformerModel<'a> {
             if cancel() || remaining == 0 {
                 break;
             }
-            if let Some(m) = build(w, remaining) {
+            // Gate and up already use the two workers as a pair. Split each
+            // standalone down or vocabulary matrix across the same pool.
+            if let Some(m) = build(w, remaining, Some(pool)) {
                 remaining -= m.bytes();
                 let _ = w.stripes.set(m);
             }
@@ -2595,13 +2597,43 @@ impl TempFileGuard {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        base.join(format!("pocketnpu_{}_{nanos}_{suffix}", std::process::id()))
+        Self::path_at(&base, suffix, nanos)
+    }
+
+    // Clock resolution can be coarser than the interval between concurrent
+    // requests. This sequence also separates sidecar staging file names.
+    fn path_at(base: &Path, suffix: &str, nanos: u128) -> PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        base.join(format!(
+            "pocketnpu_{}_{nanos}_{seq}_{suffix}",
+            std::process::id()
+        ))
     }
 
     pub fn write_temp(dir: Option<&Path>, suffix: &str, bytes: &[u8]) -> std::io::Result<Self> {
-        let path = Self::unique_path(dir, suffix);
-        fs::write(&path, bytes)?;
-        Ok(Self { path })
+        use std::io::{ErrorKind, Write};
+        for _ in 0..16 {
+            let path = Self::unique_path(dir, suffix);
+            let mut file = match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            // Only own paths we created. Close the handle before cleanup
+            // on both success and failure, including Windows.
+            let guard = Self { path };
+            let result = file.write_all(bytes);
+            drop(file);
+            result?;
+            return Ok(guard);
+        }
+        Err(ErrorKind::AlreadyExists.into())
     }
 
     pub fn path_only(dir: Option<&Path>, suffix: &str) -> Self {
@@ -2621,6 +2653,29 @@ impl Drop for TempFileGuard {
 mod tests {
     use super::*;
     use pocketnpu_hw::HardwareProfile;
+
+    #[test]
+    fn concurrent_self_tests_do_not_share_a_clock_tick_path() {
+        let mut names = std::collections::HashSet::new();
+        for _ in 0..64 {
+            let path = TempFileGuard::path_at(Path::new("."), "phase6_selftest.pnpu-pack", 42);
+            assert!(names.insert(path.with_extension("pnpu-pack.tmp")));
+            assert!(names.insert(path));
+        }
+        let guards: Vec<_> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = (0..8u8)
+                .map(|i| {
+                    scope.spawn(move || {
+                        TempFileGuard::write_temp(None, "phase6_selftest.gguf", &[i; 32]).unwrap()
+                    })
+                })
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        for (i, guard) in guards.iter().enumerate() {
+            assert_eq!(fs::read(&guard.path).unwrap(), [i as u8; 32]);
+        }
+    }
 
     #[test]
     fn transformer_parity_passes_for_llama_qwen2_and_pnpu_pack() {
