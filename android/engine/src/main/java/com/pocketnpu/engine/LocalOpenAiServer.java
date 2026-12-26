@@ -110,8 +110,12 @@ public final class LocalOpenAiServer {
     private final ArrayDeque<Long> windowTimestamps = new ArrayDeque<>();
     private final ArrayDeque<RequestLogEntry> logs = new ArrayDeque<>();
 
-    LocalOpenAiServer(PocketNpuEngine engine) {
+    public LocalOpenAiServer(PocketNpuEngine engine) {
         this.engine = engine;
+    }
+
+    private void logEngine(String line) {
+        if (engine != null) engine.log(line);
     }
 
     public static String generateApiKey() {
@@ -128,7 +132,7 @@ public final class LocalOpenAiServer {
         if (lanAccess && cleanToken.length() < 12) {
             throw new IOException("LAN access requires a Bearer API key of at least 12 characters.");
         }
-        int safePort = (port >= 1024 && port <= 65535) ? port : 8080;
+        int safePort = (port == 0 || (port >= 1024 && port <= 65535)) ? port : 8080;
         String host = lanAccess ? "0.0.0.0" : "127.0.0.1";
         ServerSocket ss = new ServerSocket(safePort, 16, InetAddress.getByName(host));
         this.serverSocket = ss;
@@ -139,7 +143,7 @@ public final class LocalOpenAiServer {
         this.running.set(true);
         this.acceptExec = Executors.newSingleThreadExecutor(r -> new Thread(r, "pnpu-http-accept"));
         this.clientExec = Executors.newFixedThreadPool(4, r -> new Thread(r, "pnpu-http-worker"));
-        this.engine.log("Server listening on http://" + this.bindHost + ":" + this.port);
+        logEngine("Server listening on http://" + this.bindHost + ":" + this.port);
         acceptExec.execute(this::acceptLoop);
     }
 
@@ -150,7 +154,7 @@ public final class LocalOpenAiServer {
         }
         this.authToken = cleanToken;
         if (running.get()) {
-            this.engine.log("Updated server Bearer API key live.");
+            logEngine("Updated server Bearer API key live.");
         }
     }
 
@@ -169,7 +173,7 @@ public final class LocalOpenAiServer {
         if (clientExec != null) clientExec.shutdownNow();
         acceptExec = null;
         clientExec = null;
-        engine.log("Server stopped");
+        logEngine("Server stopped");
     }
 
     public StatusSnapshot snapshot() {
@@ -185,7 +189,7 @@ public final class LocalOpenAiServer {
             port,
             detectLanIpv4(),
             !authToken.isEmpty(),
-            engine.activeModelLabel(),
+            engine != null ? engine.activeModelLabel() : "none",
             activeClients.get(),
             tot,
             avg,
@@ -220,6 +224,7 @@ public final class LocalOpenAiServer {
         int status = 500;
         int tokens = 0;
         String note = "";
+        String corsOrigin = null;
         try {
             socket.setSoTimeout(30_000);
             InputStream in = new BufferedInputStream(socket.getInputStream());
@@ -232,19 +237,28 @@ public final class LocalOpenAiServer {
             method = req.method;
             path = req.path;
 
+            String originHdr = req.header("origin");
+            if (originHdr != null && !originHdr.trim().isEmpty()) {
+                if (!isLoopbackOrigin(originHdr)) {
+                    status = 403;
+                    note = "forbidden_origin";
+                    writeJson(out, 403, errorJson("Cross-origin request rejected", "forbidden_origin"), null, false);
+                    return;
+                }
+                corsOrigin = originHdr.trim();
+            }
+
             if (!checkRateLimit()) {
                 status = 429;
                 note = "rate_limited";
-                writeJson(out, 429, errorJson("Rate limit exceeded", "rate_limit"));
+                writeJson(out, 429, errorJson("Rate limit exceeded", "rate_limit"), corsOrigin, false);
                 return;
             }
 
             if ("OPTIONS".equals(method)) {
                 status = 204;
                 String hdr = "HTTP/1.1 204 No Content\r\n"
-                    + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
-                    + "Access-Control-Allow-Headers: Authorization, Content-Type\r\n"
-                    + (!"0.0.0.0".equals(bindHost) ? "Access-Control-Allow-Origin: *\r\n" : "")
+                    + corsHeaders(corsOrigin)
                     + "Content-Length: 0\r\nConnection: close\r\n\r\n";
                 out.write(hdr.getBytes(StandardCharsets.US_ASCII));
                 out.flush();
@@ -252,49 +266,56 @@ public final class LocalOpenAiServer {
             }
 
             if (path.startsWith("/v1/") && !authToken.isEmpty()) {
-                String auth = req.header("authorization");
-                String expected = "Bearer " + authToken;
-                if (auth == null || !MessageDigest.isEqual(
-                    auth.getBytes(StandardCharsets.UTF_8),
-                    expected.getBytes(StandardCharsets.UTF_8))) {
+                if (!authorizeBearer(req.header("authorization"), authToken)) {
                     status = 401;
                     note = "unauthorized";
-                    writeJson(out, 401, errorJson("Unauthorized: invalid or missing Bearer token", "unauthorized"));
+                    writeJson(out, 401, errorJson("Unauthorized: invalid or missing Bearer token", "unauthorized"), corsOrigin, true);
                     return;
                 }
             }
 
             if ("GET".equals(method) && "/health".equals(path)) {
                 status = 200;
+                boolean ready = engine != null && engine.isSessionReady();
+                String modelLabel = engine != null ? engine.activeModelLabel() : "none";
+                String profileWire = engine != null ? engine.activeProfile().wireName : OperatingProfile.BALANCED.wireName;
                 JSONObject h = new JSONObject()
-                    .put("status", engine.isSessionReady() ? "ready" : "idle")
-                    .put("model", engine.activeModelLabel())
-                    .put("profile", engine.activeProfile().wireName);
-                writeJson(out, 200, h.toString());
+                    .put("status", ready ? "ready" : "idle")
+                    .put("model", modelLabel)
+                    .put("profile", profileWire);
+                writeJson(out, 200, h.toString(), corsOrigin, false);
             } else if ("GET".equals(method) && "/v1/models".equals(path)) {
                 status = 200;
                 JSONArray data = new JSONArray();
-                if (engine.isSessionReady()) {
+                if (engine != null && engine.isSessionReady()) {
                     data.put(new JSONObject()
                         .put("id", engine.activeModelLabel())
                         .put("object", "model")
                         .put("owned_by", "pocketnpu-ondevice"));
                 }
-                writeJson(out, 200, new JSONObject().put("object", "list").put("data", data).toString());
+                writeJson(out, 200, new JSONObject().put("object", "list").put("data", data).toString(), corsOrigin, false);
             } else if ("POST".equals(method) && ("/v1/chat/completions".equals(path) || "/v1/completions".equals(path))) {
-                if (!engine.isSessionReady()) {
+                if (engine == null || !engine.isSessionReady()) {
                     status = 503;
                     note = "no_model_loaded";
-                    writeJson(out, 503, errorJson("No model loaded in PocketNPU Engine. Load a bundle in Models first.", "model_not_ready"));
+                    writeJson(out, 503, errorJson("No model loaded in PocketNPU Engine. Load a bundle in Models first.", "model_not_ready"), corsOrigin, false);
                     return;
                 }
-                JSONObject body = new JSONObject(req.body);
+                JSONObject body;
+                try {
+                    body = new JSONObject(req.body);
+                } catch (Exception jsonErr) {
+                    status = 400;
+                    note = "invalid_json";
+                    writeJson(out, 400, errorJson("Invalid JSON request body", "invalid_request"), corsOrigin, false);
+                    return;
+                }
                 JSONArray rawMessages = "/v1/chat/completions".equals(path)
                     ? body.optJSONArray("messages")
                     : new JSONArray().put(new JSONObject().put("role", "user").put("content", body.optString("prompt", "")));
                 if (rawMessages == null || rawMessages.length() == 0) {
                     status = 400;
-                    writeJson(out, 400, errorJson("Missing messages or prompt", "invalid_request"));
+                    writeJson(out, 400, errorJson("Missing messages or prompt", "invalid_request"), corsOrigin, false);
                     return;
                 }
                 NormalizedChat norm = normalizeMessages(rawMessages);
@@ -308,7 +329,7 @@ public final class LocalOpenAiServer {
                     norm.messages.toString(), norm.imagePacket, reset, ctxLen, maxTok, false, false, null
                 );
                 if (stream) {
-                    EngineTurnResult res = writeSseTurn(out, turnReq, body.optString("model", engine.activeModelLabel()));
+                    EngineTurnResult res = writeSseTurn(out, turnReq, body.optString("model", engine.activeModelLabel()), corsOrigin);
                     status = res.hasError() ? 500 : 200;
                     tokens = res.generatedTokens;
                     note = res.hasError() ? res.error : "sse";
@@ -317,27 +338,33 @@ public final class LocalOpenAiServer {
                     if (res.hasError()) {
                         status = 500;
                         note = res.error;
-                        writeJson(out, 500, errorJson(res.error, "engine_error"));
+                        writeJson(out, 500, errorJson(res.error, "engine_error"), corsOrigin, false);
                     } else {
                         status = 200;
                         tokens = res.generatedTokens;
                         if (res.decodeTps > 0) lastDecodeTps = res.decodeTps;
                         if ("/v1/chat/completions".equals(path)) {
-                            writeJson(out, 200, chatCompletionJson(res, engine.activeModelLabel()));
+                            writeJson(out, 200, chatCompletionJson(res, engine.activeModelLabel()), corsOrigin, false);
                         } else {
-                            writeJson(out, 200, completionJson(res, engine.activeModelLabel()));
+                            writeJson(out, 200, completionJson(res, engine.activeModelLabel()), corsOrigin, false);
                         }
                     }
                 }
             } else {
                 status = 404;
-                writeJson(out, 404, errorJson("Route not found: " + method + " " + path, "not_found"));
+                writeJson(out, 404, errorJson("Route not found: " + method + " " + path, "not_found"), corsOrigin, false);
             }
+        } catch (HttpBadRequestException badReq) {
+            status = 400;
+            note = badReq.getMessage() == null ? "bad_request" : badReq.getMessage();
+            try {
+                writeJson(socket.getOutputStream(), 400, errorJson(note, "invalid_request"), corsOrigin, false);
+            } catch (IOException ignored) {}
         } catch (Exception e) {
             status = 500;
             note = e.getMessage() == null ? "error" : e.getMessage();
             try {
-                writeJson(socket.getOutputStream(), 500, errorJson(note, "server_error"));
+                writeJson(socket.getOutputStream(), 500, errorJson(note, "server_error"), corsOrigin, false);
             } catch (IOException ignored) {}
         } finally {
             activeClients.decrementAndGet();
@@ -351,11 +378,11 @@ public final class LocalOpenAiServer {
         }
     }
 
-    private EngineTurnResult writeSseTurn(OutputStream out, EngineTurnRequest req, String modelId) throws Exception {
+    private EngineTurnResult writeSseTurn(OutputStream out, EngineTurnRequest req, String modelId, String corsOrigin) throws Exception {
         String hdr = "HTTP/1.1 200 OK\r\n"
             + "Content-Type: text/event-stream; charset=utf-8\r\n"
             + "Cache-Control: no-cache\r\n"
-            + (!"0.0.0.0".equals(bindHost) ? "Access-Control-Allow-Origin: *\r\n" : "")
+            + corsHeaders(corsOrigin)
             + "Connection: close\r\n\r\n";
         out.write(hdr.getBytes(StandardCharsets.US_ASCII));
         out.flush();
@@ -534,24 +561,88 @@ public final class LocalOpenAiServer {
         }
     }
 
+    private static final class HttpBadRequestException extends IOException {
+        HttpBadRequestException(String message) {
+            super(message);
+        }
+    }
+
+    public static boolean isLoopbackOrigin(String origin) {
+        if (origin == null) return false;
+        String trimmed = origin.trim();
+        if (trimmed.isEmpty()) return false;
+        try {
+            java.net.URI uri = java.net.URI.create(trimmed);
+            String scheme = uri.getScheme();
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+                return false;
+            }
+            if (uri.getRawUserInfo() != null) return false;
+            String p = uri.getRawPath();
+            if (p != null && !p.isEmpty() && !"/".equals(p)) return false;
+            if (uri.getRawQuery() != null || uri.getRawFragment() != null) return false;
+            String host = uri.getHost();
+            if (host == null) return false;
+            String lower = host.toLowerCase(Locale.ROOT);
+            return "localhost".equals(lower)
+                || "127.0.0.1".equals(lower)
+                || "[::1]".equals(lower)
+                || "::1".equals(lower);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private static String corsHeaders(String corsOrigin) {
+        if (corsOrigin == null || corsOrigin.isEmpty()) return "";
+        return "Access-Control-Allow-Origin: " + corsOrigin + "\r\n"
+            + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+            + "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+            + "Vary: Origin\r\n";
+    }
+
+    private static boolean authorizeBearer(String auth, String expectedToken) {
+        if (auth == null || !auth.regionMatches(true, 0, "Bearer ", 0, 7)) {
+            return false;
+        }
+        String supplied = auth.substring(7).trim();
+        return MessageDigest.isEqual(
+            supplied.getBytes(StandardCharsets.UTF_8),
+            expectedToken.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
     private static HttpRequest readRequest(InputStream in) throws IOException {
         ByteArrayOutputStream hdrBuf = new ByteArrayOutputStream();
         int state = 0;
+        boolean headersDone = false;
         while (hdrBuf.size() < MAX_HEADER_BYTES) {
             int b = in.read();
-            if (b < 0) return null;
+            if (b < 0) {
+                if (hdrBuf.size() == 0) return null;
+                throw new HttpBadRequestException("Truncated HTTP headers");
+            }
             hdrBuf.write(b);
             if (state == 0 && b == '\r') state = 1;
             else if (state == 1 && b == '\n') state = 2;
             else if (state == 2 && b == '\r') state = 3;
-            else if (state == 3 && b == '\n') break;
-            else state = (b == '\r') ? 1 : 0;
+            else if (state == 3 && b == '\n') {
+                headersDone = true;
+                break;
+            } else {
+                state = (b == '\r') ? 1 : 0;
+            }
+        }
+        if (!headersDone) {
+            throw new HttpBadRequestException("HTTP headers exceed 32 KiB limit");
         }
         String raw = hdrBuf.toString("UTF-8");
         String[] lines = raw.split("\r\n");
-        if (lines.length == 0) return null;
+        if (lines.length == 0) throw new HttpBadRequestException("Empty HTTP request");
         String[] reqLine = lines[0].split(" ");
-        if (reqLine.length < 2) return null;
+        if (reqLine.length < 2 || reqLine[0].trim().isEmpty()) {
+            throw new HttpBadRequestException("Malformed HTTP request line");
+        }
         String method = reqLine[0].toUpperCase(Locale.ROOT);
         String fullPath = reqLine[1];
         int q = fullPath.indexOf('?');
@@ -559,35 +650,66 @@ public final class LocalOpenAiServer {
 
         java.util.HashMap<String, String> headers = new java.util.HashMap<>();
         int contentLen = 0;
+        boolean seenContentLength = false;
         for (int i = 1; i < lines.length; i++) {
             int col = lines[i].indexOf(':');
             if (col <= 0) continue;
             String k = lines[i].substring(0, col).trim().toLowerCase(Locale.ROOT);
             String v = lines[i].substring(col + 1).trim();
-            headers.put(k, v);
-            if ("content-length".equals(k)) {
-                try { contentLen = Integer.parseInt(v); } catch (NumberFormatException ignored) {}
+            if ("transfer-encoding".equals(k)) {
+                throw new HttpBadRequestException("Transfer-Encoding is not supported; send Content-Length instead");
             }
-        }
-        if (contentLen < 0 || contentLen > MAX_BODY_BYTES) {
-            throw new IOException("HTTP body exceeds 1 MiB limit");
+            if ("content-length".equals(k)) {
+                if (seenContentLength) {
+                    throw new HttpBadRequestException("Multiple Content-Length headers are not supported");
+                }
+                long parsed;
+                try {
+                    parsed = Long.parseLong(v);
+                } catch (NumberFormatException e) {
+                    throw new HttpBadRequestException("Invalid Content-Length header");
+                }
+                if (parsed < 0 || parsed > MAX_BODY_BYTES) {
+                    throw new HttpBadRequestException("HTTP Content-Length is negative or exceeds 1 MiB limit");
+                }
+                seenContentLength = true;
+                contentLen = (int) parsed;
+            }
+            headers.put(k, v);
         }
         byte[] bodyBytes = new byte[contentLen];
         int read = 0;
         while (read < contentLen) {
             int n = in.read(bodyBytes, read, contentLen - read);
-            if (n < 0) break;
+            if (n < 0) {
+                throw new HttpBadRequestException("HTTP body ended before Content-Length bytes were received");
+            }
             read += n;
         }
         return new HttpRequest(method, path, headers, new String(bodyBytes, 0, read, StandardCharsets.UTF_8));
     }
 
-    private static void writeJson(OutputStream out, int code, String json) throws IOException {
+    private static String httpReason(int code) {
+        switch (code) {
+            case 200: return "OK";
+            case 204: return "No Content";
+            case 400: return "Bad Request";
+            case 401: return "Unauthorized";
+            case 403: return "Forbidden";
+            case 404: return "Not Found";
+            case 429: return "Too Many Requests";
+            case 500: return "Internal Server Error";
+            case 503: return "Service Unavailable";
+            default: return "Error";
+        }
+    }
+
+    private static void writeJson(OutputStream out, int code, String json, String corsOrigin, boolean wwwAuth) throws IOException {
         byte[] payload = json.getBytes(StandardCharsets.UTF_8);
-        String reason = code == 200 ? "OK" : code == 401 ? "Unauthorized" : code == 429 ? "Too Many Requests"
-            : code == 503 ? "Service Unavailable" : code == 404 ? "Not Found" : "Error";
-        String hdr = "HTTP/1.1 " + code + " " + reason + "\r\n"
+        String hdr = "HTTP/1.1 " + code + " " + httpReason(code) + "\r\n"
             + "Content-Type: application/json; charset=utf-8\r\n"
+            + corsHeaders(corsOrigin)
+            + (wwwAuth ? "WWW-Authenticate: Bearer\r\n" : "")
             + "Content-Length: " + payload.length + "\r\n"
             + "Connection: close\r\n\r\n";
         out.write(hdr.getBytes(StandardCharsets.US_ASCII));

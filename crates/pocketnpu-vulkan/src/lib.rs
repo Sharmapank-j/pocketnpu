@@ -43,11 +43,147 @@ struct RmsNormPushConstants {
     eps: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum PipelineKind {
     GemmF32,
     GemmQ8_0,
     RmsNorm,
+}
+
+impl PipelineKind {
+    const fn index(self) -> usize {
+        match self {
+            PipelineKind::GemmF32 => 0,
+            PipelineKind::GemmQ8_0 => 1,
+            PipelineKind::RmsNorm => 2,
+        }
+    }
+}
+
+type WeightCacheKey = (usize, usize, u64);
+
+struct CachedWeight<V> {
+    value: V,
+    byte_len: usize,
+    last_used: u64,
+}
+
+/// Bounded LRU weight cache keyed by tensor slice pointer, length, and FNV-1a signature.
+/// Evicts the least-recently-used single tensor instead of clearing the entire cache.
+struct LruWeightCache<V> {
+    entries: HashMap<WeightCacheKey, CachedWeight<V>>,
+    total_bytes: usize,
+    max_bytes: usize,
+    max_entries: usize,
+    clock: u64,
+    evictions: usize,
+    hits: usize,
+    misses: usize,
+}
+
+impl<V> LruWeightCache<V> {
+    fn new(max_bytes: usize, max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            total_bytes: 0,
+            max_bytes: max_bytes.max(1),
+            max_entries: max_entries.max(1),
+            clock: 0,
+            evictions: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn bump_clock(&mut self) -> u64 {
+        self.clock = self.clock.wrapping_add(1);
+        self.clock
+    }
+
+    fn get(&mut self, key: &WeightCacheKey) -> Option<&V> {
+        if !self.entries.contains_key(key) {
+            return None;
+        }
+        let stamp = self.bump_clock();
+        self.hits += 1;
+        let entry = self.entries.get_mut(key).expect("checked contains_key");
+        entry.last_used = stamp;
+        Some(&entry.value)
+    }
+
+    fn fits_single(&self, byte_len: usize) -> bool {
+        byte_len <= self.max_bytes
+    }
+
+    #[cfg(test)]
+    fn set_limits(&mut self, max_bytes: usize, max_entries: usize) -> Vec<V> {
+        self.max_bytes = max_bytes.max(1);
+        self.max_entries = max_entries.max(1);
+        self.evict_until_within(0, false)
+    }
+
+    fn evict_until_within(&mut self, incoming_bytes: usize, make_room_for_new: bool) -> Vec<V> {
+        let mut evicted = Vec::new();
+        let entry_limit = if make_room_for_new {
+            self.max_entries.saturating_sub(1)
+        } else {
+            self.max_entries
+        };
+        while !self.entries.is_empty()
+            && (self.entries.len() > entry_limit
+                || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
+        {
+            let Some((&victim_key, _)) =
+                self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
+                self.evictions += 1;
+                evicted.push(removed.value);
+            }
+        }
+        evicted
+    }
+
+    /// Insert `value` of size `byte_len`, returning any displaced or LRU-evicted values
+    /// so callers can invalidate GPU descriptor bindings before dropping handles.
+    fn insert(&mut self, key: WeightCacheKey, byte_len: usize, value: V) -> Vec<V> {
+        self.misses += 1;
+        let mut displaced = Vec::new();
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.byte_len);
+            displaced.push(old.value);
+        }
+        displaced.extend(self.evict_until_within(byte_len, true));
+        let stamp = self.bump_clock();
+        self.total_bytes = self.total_bytes.saturating_add(byte_len);
+        self.entries.insert(
+            key,
+            CachedWeight {
+                value,
+                byte_len,
+                last_used: stamp,
+            },
+        );
+        displaced
+    }
+
+    fn clear(&mut self) -> Vec<V> {
+        self.total_bytes = 0;
+        self.entries.drain().map(|(_, e)| e.value).collect()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    fn contains(&self, key: &WeightCacheKey) -> bool {
+        self.entries.contains_key(key)
+    }
 }
 
 struct ComputePipeline {
@@ -87,23 +223,23 @@ impl GpuBuffer {
                 self.byte_len
             ));
         }
+        let tail_end = (data.len() + 4).min(self.byte_len);
         let mut mapped: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
-            (self.dev_fns.map_memory)(
-                self.device,
-                self.memory,
-                0,
-                self.byte_len as u64,
-                0,
-                &mut mapped,
-            )
+            (self.dev_fns.map_memory)(self.device, self.memory, 0, tail_end as u64, 0, &mut mapped)
         };
         if rc != VK_SUCCESS || mapped.is_null() {
             return Err(format!("vkMapMemory (upload) failed with VkResult {rc}"));
         }
         unsafe {
-            std::ptr::write_bytes(mapped as *mut u8, 0, self.byte_len);
             std::ptr::copy_nonoverlapping(data.as_ptr(), mapped as *mut u8, data.len());
+            if tail_end > data.len() {
+                std::ptr::write_bytes(
+                    (mapped as *mut u8).add(data.len()),
+                    0,
+                    tail_end - data.len(),
+                );
+            }
             (self.dev_fns.unmap_memory)(self.device, self.memory);
         }
         Ok(())
@@ -171,9 +307,11 @@ pub struct VulkanContext {
     pipe_gemm_f32: ComputePipeline,
     pipe_gemm_q8_0: ComputePipeline,
     pipe_rmsnorm: ComputePipeline,
+    desc_sets: [VkDescriptorSet; 3],
+    last_bound: [(VkBuffer, VkBuffer, VkBuffer); 3],
     scratch_a: Option<GpuBuffer>,
     scratch_c: Option<GpuBuffer>,
-    weight_cache: HashMap<(usize, usize, u64), GpuBuffer>,
+    weight_cache: LruWeightCache<GpuBuffer>,
     pub device_name: String,
     pub device_type: String,
     pub api_version: String,
@@ -185,7 +323,8 @@ impl Drop for VulkanContext {
         // Drop GPU buffers before destroying VkDevice.
         self.scratch_a = None;
         self.scratch_c = None;
-        self.weight_cache.clear();
+        let _ = self.weight_cache.clear();
+        self.last_bound = [(0, 0, 0); 3];
         unsafe {
             for p in [
                 &self.pipe_gemm_f32,
@@ -423,13 +562,13 @@ impl VulkanContext {
 
             let pool_size = VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptor_count: 256,
+                descriptor_count: 9,
             };
             let dp_info = VkDescriptorPoolCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                 p_next: std::ptr::null(),
-                flags: VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-                max_sets: 64,
+                flags: 0,
+                max_sets: 3,
                 pool_size_count: 1,
                 p_pool_sizes: &pool_size,
             };
@@ -490,6 +629,49 @@ impl VulkanContext {
                 std::mem::size_of::<RmsNormPushConstants>() as u32,
             )?;
 
+            let set_layouts = [
+                pipe_gemm_f32.set_layout,
+                pipe_gemm_q8_0.set_layout,
+                pipe_rmsnorm.set_layout,
+            ];
+            let mut desc_sets = [VK_NULL_HANDLE; 3];
+            let alloc_info = VkDescriptorSetAllocateInfo {
+                s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                p_next: std::ptr::null(),
+                descriptor_pool,
+                descriptor_set_count: 3,
+                p_set_layouts: set_layouts.as_ptr(),
+            };
+            let rc = unsafe {
+                (dev_fns.allocate_descriptor_sets)(device, &alloc_info, desc_sets.as_mut_ptr())
+            };
+            if rc != VK_SUCCESS {
+                unsafe {
+                    for p in [&pipe_gemm_f32, &pipe_gemm_q8_0, &pipe_rmsnorm] {
+                        (dev_fns.destroy_pipeline)(device, p.pipeline, std::ptr::null());
+                        (dev_fns.destroy_pipeline_layout)(
+                            device,
+                            p.pipeline_layout,
+                            std::ptr::null(),
+                        );
+                        (dev_fns.destroy_descriptor_set_layout)(
+                            device,
+                            p.set_layout,
+                            std::ptr::null(),
+                        );
+                        (dev_fns.destroy_shader_module)(device, p.shader_module, std::ptr::null());
+                    }
+                    (dev_fns.destroy_fence)(device, fence, std::ptr::null());
+                    (dev_fns.destroy_descriptor_pool)(device, descriptor_pool, std::ptr::null());
+                    (dev_fns.destroy_command_pool)(device, command_pool, std::ptr::null());
+                    (dev_fns.destroy_device)(device, std::ptr::null());
+                }
+                return Err(format!("vkAllocateDescriptorSets failed (rc={rc})"));
+            }
+
+            let (cache_max_bytes, cache_max_entries) =
+                compute_weight_cache_limits(&props, &mem_props);
+
             let major = (props.api_version >> 22) & 0x7f;
             let minor = (props.api_version >> 12) & 0x3ff;
             let patch = props.api_version & 0xfff;
@@ -509,9 +691,11 @@ impl VulkanContext {
                 pipe_gemm_f32,
                 pipe_gemm_q8_0,
                 pipe_rmsnorm,
+                desc_sets,
+                last_bound: [(0, 0, 0); 3],
                 scratch_a: None,
                 scratch_c: None,
-                weight_cache: HashMap::new(),
+                weight_cache: LruWeightCache::new(cache_max_bytes, cache_max_entries),
                 device_name: cstr_bytes(&props.device_name),
                 device_type: dt_label.to_string(),
                 api_version: format!("{major}.{minor}.{patch}"),
@@ -774,14 +958,20 @@ impl VulkanContext {
             .as_ref()
             .is_none_or(|b| b.byte_len < a_bytes + 4)
         {
-            self.scratch_a = Some(self.create_storage_buffer(a_bytes)?);
+            let next_a = self.create_storage_buffer(a_bytes)?;
+            if let Some(old) = self.scratch_a.replace(next_a) {
+                self.invalidate_buffer_handle(old.buffer);
+            }
         }
         if self
             .scratch_c
             .as_ref()
             .is_none_or(|b| b.byte_len < c_bytes + 4)
         {
-            self.scratch_c = Some(self.create_storage_buffer(c_bytes)?);
+            let next_c = self.create_storage_buffer(c_bytes)?;
+            if let Some(old) = self.scratch_c.replace(next_c) {
+                self.invalidate_buffer_handle(old.buffer);
+            }
         }
 
         let buf_a_handle = {
@@ -810,6 +1000,17 @@ impl VulkanContext {
             .download_into(&mut out[..m * n])
     }
 
+    fn invalidate_buffer_handle(&mut self, handle: VkBuffer) {
+        if handle == VK_NULL_HANDLE {
+            return;
+        }
+        for entry in &mut self.last_bound {
+            if entry.0 == handle || entry.1 == handle || entry.2 == handle {
+                *entry = (0, 0, 0);
+            }
+        }
+    }
+
     fn dispatch_3buf_handles<P: Copy>(
         &mut self,
         kind: PipelineKind,
@@ -822,59 +1023,49 @@ impl VulkanContext {
         let pipe = self.pipeline(kind);
         let pipe_handle = pipe.pipeline;
         let pipe_layout = pipe.pipeline_layout;
-        let set_layout = pipe.set_layout;
+        let pipe_idx = kind.index();
+        let set = self.desc_sets[pipe_idx];
 
-        let alloc_info = VkDescriptorSetAllocateInfo {
-            s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-            p_next: std::ptr::null(),
-            descriptor_pool: self.descriptor_pool,
-            descriptor_set_count: 1,
-            p_set_layouts: &set_layout,
-        };
-        let mut set: VkDescriptorSet = VK_NULL_HANDLE;
-        let rc =
-            unsafe { (self.dev_fns.allocate_descriptor_sets)(self.device, &alloc_info, &mut set) };
-        if rc != VK_SUCCESS {
-            return Err(format!("vkAllocateDescriptorSets failed (rc={rc})"));
-        }
-
-        let buf_infos = [
-            VkDescriptorBufferInfo {
-                buffer: b0,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
-            },
-            VkDescriptorBufferInfo {
-                buffer: b1,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
-            },
-            VkDescriptorBufferInfo {
-                buffer: b2,
-                offset: 0,
-                range: VK_WHOLE_SIZE,
-            },
-        ];
-        let writes: [VkWriteDescriptorSet; 3] = std::array::from_fn(|i| VkWriteDescriptorSet {
-            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            p_next: std::ptr::null(),
-            dst_set: set,
-            dst_binding: i as u32,
-            dst_array_element: 0,
-            descriptor_count: 1,
-            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            p_image_info: std::ptr::null(),
-            p_buffer_info: &buf_infos[i],
-            p_texel_buffer_view: std::ptr::null(),
-        });
-        unsafe {
-            (self.dev_fns.update_descriptor_sets)(
-                self.device,
-                writes.len() as u32,
-                writes.as_ptr(),
-                0,
-                std::ptr::null(),
-            );
+        if self.last_bound[pipe_idx] != (b0, b1, b2) {
+            let buf_infos = [
+                VkDescriptorBufferInfo {
+                    buffer: b0,
+                    offset: 0,
+                    range: VK_WHOLE_SIZE,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: b1,
+                    offset: 0,
+                    range: VK_WHOLE_SIZE,
+                },
+                VkDescriptorBufferInfo {
+                    buffer: b2,
+                    offset: 0,
+                    range: VK_WHOLE_SIZE,
+                },
+            ];
+            let writes: [VkWriteDescriptorSet; 3] = std::array::from_fn(|i| VkWriteDescriptorSet {
+                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                p_next: std::ptr::null(),
+                dst_set: set,
+                dst_binding: i as u32,
+                dst_array_element: 0,
+                descriptor_count: 1,
+                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                p_image_info: std::ptr::null(),
+                p_buffer_info: &buf_infos[i],
+                p_texel_buffer_view: std::ptr::null(),
+            });
+            unsafe {
+                (self.dev_fns.update_descriptor_sets)(
+                    self.device,
+                    writes.len() as u32,
+                    writes.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                );
+            }
+            self.last_bound[pipe_idx] = (b0, b1, b2);
         }
 
         let begin_info = VkCommandBufferBeginInfo {
@@ -967,11 +1158,51 @@ impl VulkanContext {
             Ok(())
         })();
 
-        unsafe {
-            (self.dev_fns.free_descriptor_sets)(self.device, self.descriptor_pool, 1, &set);
-        }
         dispatch_res
     }
+}
+
+fn compute_weight_cache_limits(
+    props: &VkPhysicalDeviceProperties,
+    mem_props: &VkPhysicalDeviceMemoryProperties,
+) -> (usize, usize) {
+    let max_allocs = props.limits.max_memory_allocation_count as usize;
+    let max_entries = if max_allocs > 0 {
+        (max_allocs / 2).clamp(64, 1024)
+    } else {
+        512
+    };
+
+    const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
+    let heap_count = (mem_props.memory_heap_count as usize).min(16);
+    let device_local_heap_bytes = mem_props.memory_heaps[..heap_count]
+        .iter()
+        .filter(|h| (h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
+        .map(|h| h.size)
+        .max()
+        .unwrap_or(0);
+
+    let default_mib = match props.device_type {
+        VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 512usize,
+        VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 256usize,
+        _ => 256usize,
+    };
+    let configured_mib = std::env::var("POCKETNPU_VK_CACHE_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&m| m >= 16)
+        .unwrap_or(default_mib);
+    let mut max_bytes = configured_mib.saturating_mul(1024 * 1024);
+    if device_local_heap_bytes > 0 {
+        let divisor = if props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
+            2u64
+        } else {
+            4u64
+        };
+        let heap_cap = ((device_local_heap_bytes / divisor) as usize).max(64 * 1024 * 1024);
+        max_bytes = max_bytes.min(heap_cap);
+    }
+    (max_bytes, max_entries)
 }
 
 fn weight_signature(bytes: &[u8]) -> u64 {
@@ -1028,20 +1259,36 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
             QuantType::F32 => PipelineKind::GemmF32,
             _ => return None,
         };
+        let expected_bytes = match kind {
+            PipelineKind::GemmQ8_0 => rows.checked_mul(cols / 32)?.checked_mul(34)?,
+            PipelineKind::GemmF32 => rows.checked_mul(cols)?.checked_mul(4)?,
+            PipelineKind::RmsNorm => return None,
+        };
+        if weights_raw.len() != expected_bytes
+            || act_f32_m.len() < m_rows.checked_mul(cols)?
+            || out_m.len() < m_rows.checked_mul(rows)?
+            || !self.ctx.weight_cache.fits_single(weights_raw.len())
+        {
+            return None;
+        }
         let key = (
             weights_raw.as_ptr() as usize,
             weights_raw.len(),
             weight_signature(weights_raw),
         );
-        if !self.ctx.weight_cache.contains_key(&key) {
-            if self.ctx.weight_cache.len() >= 64 {
-                self.ctx.weight_cache.clear();
-            }
+        let buf_b_handle = if let Some(cached) = self.ctx.weight_cache.get(&key) {
+            cached.buffer
+        } else {
             let buf = self.ctx.create_storage_buffer(weights_raw.len()).ok()?;
             buf.upload_bytes(weights_raw).ok()?;
-            self.ctx.weight_cache.insert(key, buf);
-        }
-        let buf_b_handle = self.ctx.weight_cache.get(&key)?.buffer;
+            let handle = buf.buffer;
+            let evicted = self.ctx.weight_cache.insert(key, weights_raw.len(), buf);
+            for gone in evicted {
+                self.ctx.invalidate_buffer_handle(gone.buffer);
+                drop(gone);
+            }
+            handle
+        };
         self.ctx
             .dispatch_resident_gemm_into(
                 kind,
@@ -1460,18 +1707,17 @@ pub fn run_vulkan_benchmarks_and_calibrate() -> VulkanBenchReport {
         }
     };
 
-    let crossover_m = sweep.iter().find(|r| r.vulkan_faster_than_cpu).map(|r| r.m);
+    let crossover_m = sweep
+        .iter()
+        .find(|r| r.m >= 8 && r.vulkan_faster_than_cpu)
+        .map(|r| r.m);
     let recommendation = match crossover_m {
-        Some(1) => format!(
-            "Offload both decode (M=1) and prefill GEMM to Vulkan ({}); parity verified.",
-            ctx.device_name
-        ),
         Some(m) => format!(
-            "Offload prefill GEMM to Vulkan ({}) for prompt batch M >= {m}; keep M < {m} decode on CPU.",
+            "Offload prefill GEMM to Vulkan ({}) for prompt batch M >= {m}; keep decode (M=1) on CPU.",
             ctx.device_name
         ),
         None => format!(
-            "CPU prefill outpaced Vulkan ({}) across M<=256 for 1024x1024 Q8_0; keep decode & short prefill on CPU.",
+            "CPU prefill outpaced Vulkan ({}) across M=8..256 for 1024x1024 Q8_0; keep decode & prefill on CPU (pass --vulkan-prefill to force).",
             ctx.device_name
         ),
     };
@@ -1627,5 +1873,115 @@ mod tests {
                 &mut gpu_out[..n]
             )
             .is_none());
+    }
+
+    #[test]
+    fn lru_weight_cache_respects_entry_and_byte_budgets() {
+        let mut cache = LruWeightCache::new(100, 3);
+        let k0 = (1usize, 40usize, 100u64);
+        let k1 = (2usize, 40usize, 101u64);
+        let k2 = (3usize, 40usize, 102u64);
+        let k3 = (4usize, 30usize, 103u64);
+
+        assert!(cache.fits_single(100));
+        assert!(!cache.fits_single(101));
+
+        assert!(cache.insert(k0, 40, "w0").is_empty());
+        assert!(cache.insert(k1, 40, "w1").is_empty());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes, 80);
+
+        // Touch k0 so k1 becomes least recently used.
+        assert_eq!(cache.get(&k0).copied(), Some("w0"));
+        assert_eq!(cache.hits, 1);
+
+        // Inserting k2 (40B) pushes total to 120B > 100B, evicting only k1.
+        let evicted = cache.insert(k2, 40, "w2");
+        assert_eq!(evicted, vec!["w1"]);
+        assert!(cache.contains(&k0));
+        assert!(!cache.contains(&k1));
+        assert!(cache.contains(&k2));
+        assert_eq!(cache.total_bytes, 80);
+        assert_eq!(cache.evictions, 1);
+
+        // Inserting k3 (30B) pushes total to 110B > 100B, evicting k0 (older than k2).
+        let evicted2 = cache.insert(k3, 30, "w3");
+        assert_eq!(evicted2, vec!["w0"]);
+        assert!(!cache.contains(&k0));
+        assert!(cache.contains(&k2));
+        assert!(cache.contains(&k3));
+        assert_eq!(cache.total_bytes, 70);
+
+        // Replacing existing key k2 must not double-count bytes.
+        let replaced = cache.insert(k2, 40, "w2-new");
+        assert_eq!(replaced, vec!["w2"]);
+        assert_eq!(cache.total_bytes, 70);
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn vulkan_prefill_backend_lru_cache_handles_many_matrices() {
+        let Ok(mut backend) = VulkanPrefillBackend::new(4) else {
+            return;
+        };
+        let m = 4usize;
+        let n = 16usize;
+        let k = 32usize;
+        let act = deterministic_vec(m * k, 13);
+        let b_f32 = deterministic_vec(n * k, 17);
+        let mut weights = Vec::new();
+        for idx in 0..72usize {
+            let mut row_scaled = Vec::with_capacity(n * k);
+            for (j, &v) in b_f32.iter().enumerate() {
+                row_scaled.push(v * (1.0 + ((idx + j) % 5) as f32 * 0.05));
+            }
+            let mut q8 = Vec::with_capacity(n * 34);
+            for col in 0..n {
+                q8.extend_from_slice(&quantize_row_to_gguf_q8_0(
+                    &row_scaled[col * k..(col + 1) * k],
+                ));
+            }
+            weights.push(q8);
+        }
+
+        // More than 64 distinct weight matrices stay resident without wiping the cache at 64.
+        let mut out = vec![0.0f32; m * n];
+        for w in &weights {
+            assert!(backend
+                .try_gemm(QuantType::Q8_0, w, n, k, &act, m, &mut out)
+                .is_some());
+        }
+        assert_eq!(backend.ctx.weight_cache.len(), 72);
+        assert_eq!(backend.ctx.weight_cache.evictions, 0);
+
+        // Shrink budget to force single-buffer LRU eviction & descriptor invalidation on live GPU buffers.
+        let displaced = backend.ctx.weight_cache.set_limits(4096, 4);
+        for gone in displaced {
+            backend.ctx.invalidate_buffer_handle(gone.buffer);
+            drop(gone);
+        }
+        assert!(backend.ctx.weight_cache.len() <= 4);
+
+        let mut cpu_ref = vec![0.0f32; m * n];
+        quantized_gemm(
+            QuantType::Q8_0,
+            &weights[0],
+            n,
+            k,
+            &act,
+            m,
+            &mut cpu_ref,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(backend
+            .try_gemm(QuantType::Q8_0, &weights[0], n, k, &act, m, &mut out)
+            .is_some());
+        let stats = compute_parity_stats(&cpu_ref, &out);
+        assert!(
+            stats.cosine_similarity >= 0.9999,
+            "LRU re-upload Q8_0 parity failed: {stats:?}"
+        );
     }
 }

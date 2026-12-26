@@ -410,12 +410,14 @@ impl<'a> InferenceRuntime<'a> {
         // across four activation rows. Decode selects its own row grouping.
         let use_k_prefill_tiles =
             hw.cpu.isa.dotprod && plan.decode_cores.len() >= 2 && !hw.cpu.clusters.is_empty();
-        // Use dynamic work sharing on the Snapdragon 695 for longer
-        // batches. Small batches and single tokens stay on the big cores.
+        let prefill_override = std::env::var_os("POCKETNPU_PREFILL_THREADS").is_some();
+        // Use dynamic work sharing on the Snapdragon 695 only for K-quant models where
+        // bit-unpacking benefits from all 8 cores; Q8_0 prefill is faster on 2xA78 alone.
         let wide_k = hw.system.soc_model.as_deref() == Some("SM6375")
             && hw.cpu.isa.dotprod
             && plan.decode_cores.len() == 2
-            && prefill_cores.len() > 2;
+            && prefill_cores.len() > 2
+            && (model.uses_k_quant_weights() || prefill_override);
         let heterogeneous_big_cluster = cfg!(all(
             target_arch = "aarch64",
             any(target_os = "linux", target_os = "android")
@@ -823,10 +825,14 @@ impl<'a> InferenceRuntime<'a> {
             } else {
                 None
             };
+        let fast_elem_pool = wide_prefill
+            .then_some(decode_pool.as_ref())
+            .flatten()
+            .filter(|dp| pp_pool.is_some_and(|pp| pp.worker_count() > dp.worker_count()));
         let prefill_complete = if setup_cancelled {
             false
         } else if let Some(ref embs) = mm_embeddings {
-            model.forward_embeddings_cancellable(
+            model.forward_embeddings_cancellable_with_fast_pool(
                 embs,
                 prompt_ids.len(),
                 0,
@@ -835,11 +841,12 @@ impl<'a> InferenceRuntime<'a> {
                 &mut logits,
                 pp_pool,
                 pp_weights,
+                fast_elem_pool,
                 active_prefill_backend,
                 &mut cancelled,
             )?
         } else {
-            model.forward_tokens_cancellable(
+            model.forward_tokens_cancellable_with_fast_pool(
                 suffix_ids,
                 reuse_len,
                 &mut state.kv,
@@ -847,6 +854,7 @@ impl<'a> InferenceRuntime<'a> {
                 &mut logits,
                 pp_pool,
                 pp_weights,
+                fast_elem_pool,
                 active_prefill_backend,
                 &mut cancelled,
             )?

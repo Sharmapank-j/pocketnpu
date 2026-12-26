@@ -22,8 +22,8 @@ use crate::hybrid_moe::{HybridMoeModel, HybridMoeState};
 use crate::loader::{LoaderError, MappedGgufFile, MemoryGatePolicy};
 use crate::memory::KvCacheDtype;
 use crate::mtp::{
-    evaluate_mtp_policy, generate_speculative_greedy, MtpController, MtpDraftModel, MtpPolicy,
-    MtpState,
+    evaluate_mtp_policy, generate_speculative_greedy_at_pos, MtpController, MtpDraftModel,
+    MtpPolicy, MtpState,
 };
 use crate::pack::MappedPnpuPack;
 use crate::pool::ClusterPool;
@@ -815,7 +815,10 @@ impl BundleInferenceSession {
                         .zip(prompt_tokens.iter())
                         .take_while(|(a, b)| a == b)
                         .count();
-                    let delta = if lcp == cached_tokens.len() && lcp < prompt_tokens.len() {
+                    let delta = if lcp == cached_tokens.len()
+                        && cached_tokens.len() == state.seq_len
+                        && lcp < prompt_tokens.len()
+                    {
                         reused_prompt_tokens = lcp;
                         &prompt_tokens[lcp..]
                     } else {
@@ -902,56 +905,60 @@ impl BundleInferenceSession {
 
                 if use_mtp_spec {
                     let first_tok = argmax_slice(&logits);
-                    emit_decoded_piece(
-                        tokenizer,
-                        &mut decoder,
-                        first_tok,
-                        show_special,
-                        &mut generated_ids,
-                        &mut generated_text,
-                        &mut on_piece,
-                    );
                     if first_token_ms.is_none() {
                         first_token_ms = Some(t_start.elapsed().as_secs_f64() * 1000.0);
                     }
-                    if is_generation_stop(tokenizer, first_tok) || max_tokens <= 1 {
-                        stop_reason = if is_generation_stop(tokenizer, first_tok) {
-                            "eos"
-                        } else {
-                            "length"
-                        };
-                    } else if let Some((mtp_m, mtp_s)) = mtp.as_mut() {
-                        let spec = generate_speculative_greedy(
-                            model,
-                            state,
-                            &[first_tok],
-                            max_tokens.saturating_sub(1),
-                            tokenizer.eos_token_id(),
-                            Some((mtp_m, mtp_s)),
-                            mtp_controller,
-                            thermal.last_decision().regime,
-                            Some(decode_pool),
-                            None,
-                            &mut cancelled,
-                        )?;
-                        if spec.cancelled {
-                            stop_reason = "cancelled";
-                        }
-                        for &tid in &spec.generated_tokens {
-                            emit_decoded_piece(
-                                tokenizer,
-                                &mut decoder,
-                                tid,
-                                show_special,
-                                &mut generated_ids,
-                                &mut generated_text,
-                                &mut on_piece,
-                            );
-                            cached_tokens.push(tid);
+                    if is_generation_stop(tokenizer, first_tok) {
+                        stop_reason = "eos";
+                    } else {
+                        emit_decoded_piece(
+                            tokenizer,
+                            &mut decoder,
+                            first_tok,
+                            show_special,
+                            &mut generated_ids,
+                            &mut generated_text,
+                            &mut on_piece,
+                        );
+                        if max_tokens <= 1 || state.seq_len >= state.kv.max_seq_len() {
+                            stop_reason = "length";
+                        } else if let Some((mtp_m, mtp_s)) = mtp.as_mut() {
+                            let mrope_base = *next_mrope_pos;
+                            cached_tokens.push(first_tok);
                             *next_mrope_pos += 1;
-                            if is_generation_stop(tokenizer, tid) {
-                                stop_reason = "eos";
-                                break;
+                            let spec = generate_speculative_greedy_at_pos(
+                                model,
+                                state,
+                                &[first_tok],
+                                mrope_base,
+                                max_tokens.saturating_sub(1),
+                                tokenizer.eos_token_id(),
+                                Some((mtp_m, mtp_s)),
+                                mtp_controller,
+                                thermal.last_decision().regime,
+                                Some(decode_pool),
+                                None,
+                                &mut cancelled,
+                            )?;
+                            if spec.cancelled {
+                                stop_reason = "cancelled";
+                            }
+                            for &tid in &spec.generated_tokens {
+                                if is_generation_stop(tokenizer, tid) {
+                                    stop_reason = "eos";
+                                    break;
+                                }
+                                emit_decoded_piece(
+                                    tokenizer,
+                                    &mut decoder,
+                                    tid,
+                                    show_special,
+                                    &mut generated_ids,
+                                    &mut generated_text,
+                                    &mut on_piece,
+                                );
+                                cached_tokens.push(tid);
+                                *next_mrope_pos += 1;
                             }
                         }
                     }
@@ -1527,13 +1534,7 @@ mod tests {
         out
     }
 
-    #[test]
-    fn bundle_session_runs_qwen4_hybrid_text_and_handles_missing_mmproj_fallback() {
-        let dir = std::env::temp_dir().join("pnpu_runtime_bridge_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("tiny_qwen4.gguf");
-
+    fn write_tiny_qwen4_test_gguf(path: &Path, with_embedded_mtp: bool, eos_token_id: u32) {
         let n_embd = 16usize;
         let hc = 2usize;
         let hc_dim = hc * n_embd;
@@ -1566,7 +1567,7 @@ mod tests {
             }
             out
         };
-        let tensors = vec![
+        let mut tensors = vec![
             RawT {
                 name: "token_embd.weight".into(),
                 dims: vec![n_embd as u64, vocab as u64],
@@ -1592,94 +1593,134 @@ mod tests {
                 dims: vec![n_embd as u64, vocab as u64],
                 bytes: f32_bytes(vocab * n_embd, 4),
             },
-            RawT {
-                name: "blk.0.hc_attn_norm.weight".into(),
-                dims: vec![hc_dim as u64],
-                bytes: ones(hc_dim),
-            },
-            RawT {
-                name: "blk.0.hc_attn_down_inject.weight".into(),
-                dims: vec![hc_dim as u64, (low_rank + hc) as u64],
-                bytes: f32_bytes(hc_dim * (low_rank + hc), 5),
-            },
-            RawT {
-                name: "blk.0.hc_attn_up.weight".into(),
-                dims: vec![low_rank as u64, hc_dim as u64],
-                bytes: f32_bytes(low_rank * hc_dim, 6),
-            },
-            RawT {
-                name: "blk.0.attn_q.weight".into(),
-                dims: vec![n_embd as u64, (n_heads * head_dim * 2) as u64],
-                bytes: f32_bytes(n_heads * head_dim * 2 * n_embd, 7),
-            },
-            RawT {
-                name: "blk.0.attn_k.weight".into(),
-                dims: vec![n_embd as u64, (n_kv_heads * head_dim) as u64],
-                bytes: f32_bytes(n_kv_heads * head_dim * n_embd, 8),
-            },
-            RawT {
-                name: "blk.0.attn_v.weight".into(),
-                dims: vec![n_embd as u64, (n_kv_heads * head_dim) as u64],
-                bytes: f32_bytes(n_kv_heads * head_dim * n_embd, 9),
-            },
-            RawT {
-                name: "blk.0.attn_output.weight".into(),
-                dims: vec![(n_heads * head_dim) as u64, n_embd as u64],
-                bytes: f32_bytes(n_embd * n_heads * head_dim, 10),
-            },
-            RawT {
-                name: "blk.0.attn_q_norm.weight".into(),
-                dims: vec![head_dim as u64],
-                bytes: ones(head_dim),
-            },
-            RawT {
-                name: "blk.0.attn_k_norm.weight".into(),
-                dims: vec![head_dim as u64],
-                bytes: ones(head_dim),
-            },
-            RawT {
-                name: "blk.0.hc_ffn_norm.weight".into(),
-                dims: vec![hc_dim as u64],
-                bytes: ones(hc_dim),
-            },
-            RawT {
-                name: "blk.0.hc_ffn_down_inject.weight".into(),
-                dims: vec![hc_dim as u64, (low_rank + hc) as u64],
-                bytes: f32_bytes(hc_dim * (low_rank + hc), 11),
-            },
-            RawT {
-                name: "blk.0.hc_ffn_up.weight".into(),
-                dims: vec![low_rank as u64, hc_dim as u64],
-                bytes: f32_bytes(low_rank * hc_dim, 12),
-            },
-            RawT {
-                name: "blk.0.ffn_gate_inp.weight".into(),
-                dims: vec![n_embd as u64, n_experts as u64],
-                bytes: f32_bytes(n_experts * n_embd, 13),
-            },
-            RawT {
-                name: "blk.0.ffn_gate_exps.weight".into(),
-                dims: vec![n_embd as u64, exp_ffn as u64, n_experts as u64],
-                bytes: f32_bytes(n_experts * exp_ffn * n_embd, 14),
-            },
-            RawT {
-                name: "blk.0.ffn_up_exps.weight".into(),
-                dims: vec![n_embd as u64, exp_ffn as u64, n_experts as u64],
-                bytes: f32_bytes(n_experts * exp_ffn * n_embd, 15),
-            },
-            RawT {
-                name: "blk.0.ffn_down_exps.weight".into(),
-                dims: vec![exp_ffn as u64, n_embd as u64, n_experts as u64],
-                bytes: f32_bytes(n_experts * n_embd * exp_ffn, 16),
-            },
         ];
+        let push_layer = |dst: &mut Vec<RawT>, il: usize, seed_off: usize| {
+            dst.extend([
+                RawT {
+                    name: format!("blk.{il}.hc_attn_norm.weight"),
+                    dims: vec![hc_dim as u64],
+                    bytes: ones(hc_dim),
+                },
+                RawT {
+                    name: format!("blk.{il}.hc_attn_down_inject.weight"),
+                    dims: vec![hc_dim as u64, (low_rank + hc) as u64],
+                    bytes: f32_bytes(hc_dim * (low_rank + hc), 5 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.hc_attn_up.weight"),
+                    dims: vec![low_rank as u64, hc_dim as u64],
+                    bytes: f32_bytes(low_rank * hc_dim, 6 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.attn_q.weight"),
+                    dims: vec![n_embd as u64, (n_heads * head_dim * 2) as u64],
+                    bytes: f32_bytes(n_heads * head_dim * 2 * n_embd, 7 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.attn_k.weight"),
+                    dims: vec![n_embd as u64, (n_kv_heads * head_dim) as u64],
+                    bytes: f32_bytes(n_kv_heads * head_dim * n_embd, 8 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.attn_v.weight"),
+                    dims: vec![n_embd as u64, (n_kv_heads * head_dim) as u64],
+                    bytes: f32_bytes(n_kv_heads * head_dim * n_embd, 9 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.attn_output.weight"),
+                    dims: vec![(n_heads * head_dim) as u64, n_embd as u64],
+                    bytes: f32_bytes(n_embd * n_heads * head_dim, 10 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.attn_q_norm.weight"),
+                    dims: vec![head_dim as u64],
+                    bytes: ones(head_dim),
+                },
+                RawT {
+                    name: format!("blk.{il}.attn_k_norm.weight"),
+                    dims: vec![head_dim as u64],
+                    bytes: ones(head_dim),
+                },
+                RawT {
+                    name: format!("blk.{il}.hc_ffn_norm.weight"),
+                    dims: vec![hc_dim as u64],
+                    bytes: ones(hc_dim),
+                },
+                RawT {
+                    name: format!("blk.{il}.hc_ffn_down_inject.weight"),
+                    dims: vec![hc_dim as u64, (low_rank + hc) as u64],
+                    bytes: f32_bytes(hc_dim * (low_rank + hc), 11 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.hc_ffn_up.weight"),
+                    dims: vec![low_rank as u64, hc_dim as u64],
+                    bytes: f32_bytes(low_rank * hc_dim, 12 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.ffn_gate_inp.weight"),
+                    dims: vec![n_embd as u64, n_experts as u64],
+                    bytes: f32_bytes(n_experts * n_embd, 13 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.ffn_gate_exps.weight"),
+                    dims: vec![n_embd as u64, exp_ffn as u64, n_experts as u64],
+                    bytes: f32_bytes(n_experts * exp_ffn * n_embd, 14 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.ffn_up_exps.weight"),
+                    dims: vec![n_embd as u64, exp_ffn as u64, n_experts as u64],
+                    bytes: f32_bytes(n_experts * exp_ffn * n_embd, 15 + seed_off),
+                },
+                RawT {
+                    name: format!("blk.{il}.ffn_down_exps.weight"),
+                    dims: vec![exp_ffn as u64, n_embd as u64, n_experts as u64],
+                    bytes: f32_bytes(n_experts * n_embd * exp_ffn, 16 + seed_off),
+                },
+            ]);
+        };
+        push_layer(&mut tensors, 0, 0);
+        if with_embedded_mtp {
+            push_layer(&mut tensors, 1, 20);
+            tensors.extend([
+                RawT {
+                    name: "blk.1.nextn.enorm.weight".into(),
+                    dims: vec![n_embd as u64],
+                    bytes: ones(n_embd),
+                },
+                RawT {
+                    name: "blk.1.nextn.hnorm.weight".into(),
+                    dims: vec![hc_dim as u64],
+                    bytes: ones(hc_dim),
+                },
+                RawT {
+                    name: "blk.1.nextn.eh_proj.weight".into(),
+                    dims: vec![(2 * n_embd) as u64, n_embd as u64],
+                    bytes: f32_bytes(n_embd * 2 * n_embd, 37),
+                },
+                RawT {
+                    name: "blk.1.nextn.hc_head_norm.weight".into(),
+                    dims: vec![hc_dim as u64],
+                    bytes: ones(hc_dim),
+                },
+                RawT {
+                    name: "blk.1.nextn.hc_head_down.weight".into(),
+                    dims: vec![hc_dim as u64, low_rank as u64],
+                    bytes: f32_bytes(hc_dim * low_rank, 38),
+                },
+                RawT {
+                    name: "blk.1.nextn.hc_head_up.weight".into(),
+                    dims: vec![low_rank as u64, hc_dim as u64],
+                    bytes: f32_bytes(low_rank * hc_dim, 39),
+                },
+            ]);
+        }
         let kv_str = |s: &str| {
             let mut v = Vec::new();
             push_str(&mut v, s);
             v
         };
         let t_types = vec![1i32; vocab];
-        let kv = vec![
+        let mut kv = vec![
             ("general.architecture", 8, kv_str("qwen4exp")),
             ("qwen4exp.block_count", 4, 1u32.to_le_bytes().to_vec()),
             (
@@ -1761,10 +1802,26 @@ mod tests {
             (
                 "tokenizer.ggml.eos_token_id",
                 4,
-                9u32.to_le_bytes().to_vec(),
+                eos_token_id.to_le_bytes().to_vec(),
             ),
         ];
-        write_gguf(&path, &kv, &tensors).unwrap();
+        if with_embedded_mtp {
+            kv.push((
+                "qwen4exp.nextn_predict_layers",
+                4,
+                1u32.to_le_bytes().to_vec(),
+            ));
+        }
+        write_gguf(path, &kv, &tensors).unwrap();
+    }
+
+    #[test]
+    fn bundle_session_runs_qwen4_hybrid_text_and_handles_missing_mmproj_fallback() {
+        let dir = std::env::temp_dir().join("pnpu_runtime_bridge_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tiny_qwen4.gguf");
+        write_tiny_qwen4_test_gguf(&path, false, 9);
 
         let hw = HardwareProfile::collect();
         let cfg = BundleSessionConfig {
@@ -1803,6 +1860,97 @@ mod tests {
         assert_eq!(rep.generation.arch, "qwen4exp");
         assert!(rep.mmproj_fallback_note.is_some());
         assert!(rep.tensor_store.is_some());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_session_mtp_spec_stops_cleanly_when_first_token_is_eos() {
+        let dir = std::env::temp_dir().join("pnpu_runtime_mtp_first_eos_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let probe_path = dir.join("tiny_qwen4_mtp_probe.gguf");
+        write_tiny_qwen4_test_gguf(&probe_path, true, 10);
+
+        let hw = HardwareProfile::collect();
+        let probe_cfg = BundleSessionConfig {
+            spec: BundleInputSpec {
+                model_inputs: vec![probe_path.to_string_lossy().into_owned()],
+                discover_siblings: false,
+                ..Default::default()
+            },
+            profile: OperatingProfile::Balanced,
+            mtp_policy: MtpPolicy::ForceEnable,
+            context_len_override: Some(64),
+            ..Default::default()
+        };
+        let mut probe_session = BundleInferenceSession::open(probe_cfg, hw.clone(), None).unwrap();
+        let probe_rep = probe_session
+            .generate_turn(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "hello".into(),
+                }],
+                None,
+                &[],
+                4,
+                &SamplingParams::greedy(),
+                false,
+                None,
+                |_| {},
+                || false,
+            )
+            .unwrap();
+        assert!(
+            probe_rep.mtp_disabled_reason.is_none(),
+            "expected ForceEnable embedded MTP to be active: {:?}",
+            probe_rep.mtp_disabled_reason
+        );
+
+        let (eos_path, expected_eos_id) = match probe_rep.generation.generated_token_ids.first() {
+            Some(&tok) => {
+                let p = dir.join("tiny_qwen4_mtp_eos.gguf");
+                write_tiny_qwen4_test_gguf(&p, true, tok as u32);
+                (p, tok as u32)
+            }
+            None => (probe_path.clone(), 10u32),
+        };
+        let _ = expected_eos_id;
+
+        let eos_cfg = BundleSessionConfig {
+            spec: BundleInputSpec {
+                model_inputs: vec![eos_path.to_string_lossy().into_owned()],
+                discover_siblings: false,
+                ..Default::default()
+            },
+            profile: OperatingProfile::Balanced,
+            mtp_policy: MtpPolicy::ForceEnable,
+            context_len_override: Some(64),
+            ..Default::default()
+        };
+        let mut eos_session = BundleInferenceSession::open(eos_cfg, hw, None).unwrap();
+        let mut streamed = String::new();
+        let eos_rep = eos_session
+            .generate_turn(
+                &[ChatMessage {
+                    role: "user".into(),
+                    content: "hello".into(),
+                }],
+                None,
+                &[],
+                4,
+                &SamplingParams::greedy(),
+                false,
+                None,
+                |piece| streamed.push_str(piece),
+                || false,
+            )
+            .unwrap();
+        assert!(eos_rep.mtp_disabled_reason.is_none());
+        assert_eq!(eos_rep.generation.stop_reason, "eos");
+        assert_eq!(eos_rep.generation.generated_tokens, 0);
+        assert!(eos_rep.generation.generated_token_ids.is_empty());
+        assert!(streamed.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

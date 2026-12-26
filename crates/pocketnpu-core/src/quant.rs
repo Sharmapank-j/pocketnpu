@@ -281,9 +281,14 @@ impl QuantType {
         }
         if (cpu.arch == "x86_64" || cpu.arch == "x86") && cpu.x86.avx2 && cpu.x86.fma {
             return match self {
-                Self::F32 | Self::Q4_0 | Self::Q8_0 | Self::Q4_K | Self::Q5_K | Self::Q6_K => {
-                    KernelStrategy::FastSimdAvx2
-                }
+                Self::F32
+                | Self::Q4_0
+                | Self::Q5_0
+                | Self::Q5_1
+                | Self::Q8_0
+                | Self::Q4_K
+                | Self::Q5_K
+                | Self::Q6_K => KernelStrategy::FastSimdAvx2,
                 _ => KernelStrategy::F32DequantFallback,
             };
         }
@@ -359,6 +364,28 @@ mod tests {
             QuantType::Unknown(999).v1_kernel_strategy(&isa),
             KernelStrategy::F32DequantFallback
         );
+
+        let mut x86_cpu = pocketnpu_hw::cpu::probe_cpu();
+        x86_cpu.arch = "x86_64".into();
+        x86_cpu.isa = ArmIsaFeatures::default();
+        x86_cpu.x86.avx2 = true;
+        x86_cpu.x86.fma = true;
+        for q in [
+            QuantType::F32,
+            QuantType::Q4_0,
+            QuantType::Q5_0,
+            QuantType::Q5_1,
+            QuantType::Q8_0,
+            QuantType::Q4_K,
+            QuantType::Q5_K,
+            QuantType::Q6_K,
+        ] {
+            assert_eq!(
+                q.v1_kernel_strategy_for_cpu(&x86_cpu),
+                KernelStrategy::FastSimdAvx2,
+                "{q:?} should use FastSimdAvx2"
+            );
+        }
     }
 
     #[test]

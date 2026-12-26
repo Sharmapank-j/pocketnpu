@@ -401,7 +401,7 @@ unsafe fn quantize_row_q8_0_into_neon(
             blk.qs = [0i8; 32];
             let mut bsum = 0i32;
             for (j, &v) in src[start..end].iter().enumerate() {
-                let q = (v * id).round().clamp(-127.0, 127.0) as i8;
+                let q = (v * id).round_ties_even().clamp(-127.0, 127.0) as i8;
                 blk.qs[j] = q;
                 bsum += q as i32;
             }
@@ -425,19 +425,19 @@ unsafe fn quantize_row_q8_0_into_neon(
         let mut s_acc = vdupq_n_s32(0);
         for half in 0..2 {
             let hp = sp.add(half * 16);
-            let s0 = vcvtaq_s32_f32(vminq_f32(
+            let s0 = vcvtnq_s32_f32(vminq_f32(
                 vmaxq_f32(vmulq_f32(vld1q_f32(hp), vid), vmin),
                 vmax,
             ));
-            let s1 = vcvtaq_s32_f32(vminq_f32(
+            let s1 = vcvtnq_s32_f32(vminq_f32(
                 vmaxq_f32(vmulq_f32(vld1q_f32(hp.add(4)), vid), vmin),
                 vmax,
             ));
-            let s2 = vcvtaq_s32_f32(vminq_f32(
+            let s2 = vcvtnq_s32_f32(vminq_f32(
                 vmaxq_f32(vmulq_f32(vld1q_f32(hp.add(8)), vid), vmin),
                 vmax,
             ));
-            let s3 = vcvtaq_s32_f32(vminq_f32(
+            let s3 = vcvtnq_s32_f32(vminq_f32(
                 vmaxq_f32(vmulq_f32(vld1q_f32(hp.add(12)), vid), vmin),
                 vmax,
             ));
@@ -1214,6 +1214,8 @@ pub fn quant_kernel_label(quant: QuantType, isa: &ArmIsaFeatures) -> &'static st
         },
         KernelStrategy::FastSimdAvx2 => match quant {
             QuantType::Q4_0 => "q4_0_q8_0_avx2",
+            QuantType::Q5_0 => "q5_0_q8_0_avx2",
+            QuantType::Q5_1 => "q5_1_q8_0_avx2",
             QuantType::Q8_0 => "q8_0_q8_0_avx2",
             QuantType::Q4_K => "q4_k_q8_k_avx2",
             QuantType::Q5_K => "q5_k_q8_k_avx2",
@@ -1244,6 +1246,8 @@ pub fn quant_kernel_label_for_cpu(
     match quant.v1_kernel_strategy_for_cpu(cpu) {
         KernelStrategy::FastSimdAvx2 => match quant {
             QuantType::Q4_0 => "q4_0_q8_0_avx2",
+            QuantType::Q5_0 => "q5_0_q8_0_avx2",
+            QuantType::Q5_1 => "q5_1_q8_0_avx2",
             QuantType::Q8_0 => "q8_0_q8_0_avx2",
             QuantType::Q4_K => "q4_k_q8_k_avx2",
             QuantType::Q5_K => "q5_k_q8_k_avx2",
@@ -1678,6 +1682,263 @@ unsafe fn vec_dot_q8_0_q8_0_m8_dotprod(
         }
     }
     s
+}
+
+/// 4×4 register-tiled ARM64 DotProd `Q8_0 × Q8_0` prefill over block-major activations `(b, t)`.
+///
+/// # Safety
+/// Caller ensures `dotprod`, `weights.len() % (cols.div_ceil(32) * 34) == 0`,
+/// `input_bm.len() >= cols.div_ceil(32) * tokens`, and `out` has `tokens * pitch` elements.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn prefill_q8_0_dotprod(
+    weights: &[u8],
+    input_bm: &[Q8_0ActivationBlock],
+    cols: usize,
+    tokens: usize,
+    out: *mut f32,
+    pitch: usize,
+) {
+    use core::arch::aarch64::*;
+    const BK: usize = 32;
+    let nb = cols.div_ceil(32);
+    let row_bytes = nb * 34;
+    if row_bytes == 0 || tokens == 0 {
+        return;
+    }
+    let n_rows = weights.len() / row_bytes;
+    let z = vdupq_n_s32(0);
+
+    let mut r = 0usize;
+    while r + 4 <= n_rows {
+        let wp0 = weights.as_ptr().add(r * row_bytes);
+        let wp1 = wp0.add(row_bytes);
+        let wp2 = wp1.add(row_bytes);
+        let wp3 = wp2.add(row_bytes);
+        let mut b0 = 0usize;
+        while b0 < nb {
+            let b_end = (b0 + BK).min(nb);
+            let add_existing = b0 > 0;
+            let mut t = 0usize;
+            while t + 4 <= tokens {
+                let mut acc0 = vdupq_n_f32(0.0);
+                let mut acc1 = vdupq_n_f32(0.0);
+                let mut acc2 = vdupq_n_f32(0.0);
+                let mut acc3 = vdupq_n_f32(0.0);
+                for b in b0..b_end {
+                    let boff = b * 34;
+                    if b + 2 < b_end {
+                        let po = (b + 2) * 34;
+                        prefetch_l1(wp0.add(po));
+                        prefetch_l1(wp1.add(po));
+                        prefetch_l1(wp2.add(po));
+                        prefetch_l1(wp3.add(po));
+                        prefetch_l1(input_bm.as_ptr().add((b + 2) * tokens + t).cast());
+                    }
+                    let ap = input_bm.as_ptr().add(b * tokens + t);
+                    let a0 = &*ap;
+                    let a1 = &*ap.add(1);
+                    let a2 = &*ap.add(2);
+                    let a3 = &*ap.add(3);
+                    let a0_lo = vld1q_s8(a0.qs.as_ptr());
+                    let a0_hi = vld1q_s8(a0.qs.as_ptr().add(16));
+                    let a1_lo = vld1q_s8(a1.qs.as_ptr());
+                    let a1_hi = vld1q_s8(a1.qs.as_ptr().add(16));
+                    let a2_lo = vld1q_s8(a2.qs.as_ptr());
+                    let a2_hi = vld1q_s8(a2.qs.as_ptr().add(16));
+                    let a3_lo = vld1q_s8(a3.qs.as_ptr());
+                    let a3_hi = vld1q_s8(a3.qs.as_ptr().add(16));
+                    let da_arr = [a0.d, a1.d, a2.d, a3.d];
+                    let da_v = vld1q_f32(da_arr.as_ptr());
+
+                    let dw_bits = [
+                        core::ptr::read_unaligned(wp0.add(boff) as *const u16),
+                        core::ptr::read_unaligned(wp1.add(boff) as *const u16),
+                        core::ptr::read_unaligned(wp2.add(boff) as *const u16),
+                        core::ptr::read_unaligned(wp3.add(boff) as *const u16),
+                    ];
+                    let dw_v = vcvt_f32_f16(core::mem::transmute::<uint16x4_t, float16x4_t>(
+                        vld1_u16(dw_bits.as_ptr()),
+                    ));
+
+                    macro_rules! row4_dot {
+                        ($wp:expr, $lane:literal, $acc:expr) => {{
+                            let qp = $wp.add(boff + 2).cast::<i8>();
+                            let w_lo = vld1q_s8(qp);
+                            let w_hi = vld1q_s8(qp.add(16));
+                            let d0 = vdotq_s32(vdotq_s32(z, w_lo, a0_lo), w_hi, a0_hi);
+                            let d1 = vdotq_s32(vdotq_s32(z, w_lo, a1_lo), w_hi, a1_hi);
+                            let d2 = vdotq_s32(vdotq_s32(z, w_lo, a2_lo), w_hi, a2_hi);
+                            let d3 = vdotq_s32(vdotq_s32(z, w_lo, a3_lo), w_hi, a3_hi);
+                            let sum4 = vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3));
+                            $acc = vaddq_f32(
+                                $acc,
+                                vmulq_f32(
+                                    vmulq_laneq_f32::<$lane>(da_v, dw_v),
+                                    vcvtq_f32_s32(sum4),
+                                ),
+                            );
+                        }};
+                    }
+                    row4_dot!(wp0, 0, acc0);
+                    row4_dot!(wp1, 1, acc1);
+                    row4_dot!(wp2, 2, acc2);
+                    row4_dot!(wp3, 3, acc3);
+                }
+
+                // Transpose 4x4 float32x4_t (weight rows -> token columns) for aligned 16B stores.
+                let t01_lo = vtrn1q_f32(acc0, acc1);
+                let t01_hi = vtrn2q_f32(acc0, acc1);
+                let t23_lo = vtrn1q_f32(acc2, acc3);
+                let t23_hi = vtrn2q_f32(acc2, acc3);
+                let out_t0 = vreinterpretq_f32_f64(vzip1q_f64(
+                    vreinterpretq_f64_f32(t01_lo),
+                    vreinterpretq_f64_f32(t23_lo),
+                ));
+                let out_t1 = vreinterpretq_f32_f64(vzip1q_f64(
+                    vreinterpretq_f64_f32(t01_hi),
+                    vreinterpretq_f64_f32(t23_hi),
+                ));
+                let out_t2 = vreinterpretq_f32_f64(vzip2q_f64(
+                    vreinterpretq_f64_f32(t01_lo),
+                    vreinterpretq_f64_f32(t23_lo),
+                ));
+                let out_t3 = vreinterpretq_f32_f64(vzip2q_f64(
+                    vreinterpretq_f64_f32(t01_hi),
+                    vreinterpretq_f64_f32(t23_hi),
+                ));
+                let p0 = out.add(t * pitch + r);
+                let p1 = out.add((t + 1) * pitch + r);
+                let p2 = out.add((t + 2) * pitch + r);
+                let p3 = out.add((t + 3) * pitch + r);
+                if add_existing {
+                    vst1q_f32(p0, vaddq_f32(vld1q_f32(p0), out_t0));
+                    vst1q_f32(p1, vaddq_f32(vld1q_f32(p1), out_t1));
+                    vst1q_f32(p2, vaddq_f32(vld1q_f32(p2), out_t2));
+                    vst1q_f32(p3, vaddq_f32(vld1q_f32(p3), out_t3));
+                } else {
+                    vst1q_f32(p0, out_t0);
+                    vst1q_f32(p1, out_t1);
+                    vst1q_f32(p2, out_t2);
+                    vst1q_f32(p3, out_t3);
+                }
+                t += 4;
+            }
+            while t < tokens {
+                let mut acc_r = vdupq_n_f32(0.0);
+                for b in b0..b_end {
+                    let boff = b * 34;
+                    let a = &*input_bm.as_ptr().add(b * tokens + t);
+                    let a_lo = vld1q_s8(a.qs.as_ptr());
+                    let a_hi = vld1q_s8(a.qs.as_ptr().add(16));
+                    let dot1 = |wp: *const u8| {
+                        let qp = wp.add(boff + 2).cast::<i8>();
+                        vdotq_s32(vdotq_s32(z, vld1q_s8(qp), a_lo), vld1q_s8(qp.add(16)), a_hi)
+                    };
+                    let sum4 = vpaddq_s32(
+                        vpaddq_s32(dot1(wp0), dot1(wp1)),
+                        vpaddq_s32(dot1(wp2), dot1(wp3)),
+                    );
+                    let dw_bits = [
+                        core::ptr::read_unaligned(wp0.add(boff) as *const u16),
+                        core::ptr::read_unaligned(wp1.add(boff) as *const u16),
+                        core::ptr::read_unaligned(wp2.add(boff) as *const u16),
+                        core::ptr::read_unaligned(wp3.add(boff) as *const u16),
+                    ];
+                    let dw_v = vcvt_f32_f16(core::mem::transmute::<uint16x4_t, float16x4_t>(
+                        vld1_u16(dw_bits.as_ptr()),
+                    ));
+                    acc_r = vaddq_f32(
+                        acc_r,
+                        vmulq_f32(vmulq_n_f32(dw_v, a.d), vcvtq_f32_s32(sum4)),
+                    );
+                }
+                let dst = out.add(t * pitch + r);
+                let out_v = if add_existing {
+                    vaddq_f32(vld1q_f32(dst), acc_r)
+                } else {
+                    acc_r
+                };
+                vst1q_f32(dst, out_v);
+                t += 1;
+            }
+            b0 += BK;
+        }
+        r += 4;
+    }
+
+    while r < n_rows {
+        let wp = weights.as_ptr().add(r * row_bytes);
+        let mut t = 0usize;
+        while t + 4 <= tokens {
+            let mut acc = vdupq_n_f32(0.0);
+            for b in 0..nb {
+                let bw = wp.add(b * 34);
+                let dw = f16_one_to_f32_hw(bw);
+                let qp = bw.add(2).cast::<i8>();
+                let w_lo = vld1q_s8(qp);
+                let w_hi = vld1q_s8(qp.add(16));
+                let ap = input_bm.as_ptr().add(b * tokens + t);
+                let a0 = &*ap;
+                let a1 = &*ap.add(1);
+                let a2 = &*ap.add(2);
+                let a3 = &*ap.add(3);
+                let d0 = vdotq_s32(
+                    vdotq_s32(z, w_lo, vld1q_s8(a0.qs.as_ptr())),
+                    w_hi,
+                    vld1q_s8(a0.qs.as_ptr().add(16)),
+                );
+                let d1 = vdotq_s32(
+                    vdotq_s32(z, w_lo, vld1q_s8(a1.qs.as_ptr())),
+                    w_hi,
+                    vld1q_s8(a1.qs.as_ptr().add(16)),
+                );
+                let d2 = vdotq_s32(
+                    vdotq_s32(z, w_lo, vld1q_s8(a2.qs.as_ptr())),
+                    w_hi,
+                    vld1q_s8(a2.qs.as_ptr().add(16)),
+                );
+                let d3 = vdotq_s32(
+                    vdotq_s32(z, w_lo, vld1q_s8(a3.qs.as_ptr())),
+                    w_hi,
+                    vld1q_s8(a3.qs.as_ptr().add(16)),
+                );
+                let sum4 = vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3));
+                let da_arr = [a0.d, a1.d, a2.d, a3.d];
+                acc = vaddq_f32(
+                    acc,
+                    vmulq_f32(
+                        vmulq_n_f32(vld1q_f32(da_arr.as_ptr()), dw),
+                        vcvtq_f32_s32(sum4),
+                    ),
+                );
+            }
+            let mut vals = [0.0f32; 4];
+            vst1q_f32(vals.as_mut_ptr(), acc);
+            for (k, &v) in vals.iter().enumerate() {
+                *out.add((t + k) * pitch + r) = v;
+            }
+            t += 4;
+        }
+        while t < tokens {
+            let mut sum = 0.0f32;
+            for b in 0..nb {
+                let bw = wp.add(b * 34);
+                let dw = f16_one_to_f32_hw(bw);
+                let qp = bw.add(2).cast::<i8>();
+                let a = &*input_bm.as_ptr().add(b * tokens + t);
+                let dot = vdotq_s32(
+                    vdotq_s32(z, vld1q_s8(qp), vld1q_s8(a.qs.as_ptr())),
+                    vld1q_s8(qp.add(16)),
+                    vld1q_s8(a.qs.as_ptr().add(16)),
+                );
+                sum += dw * a.d * (vaddvq_s32(dot) as f32);
+            }
+            *out.add(t * pitch + r) = sum;
+            t += 1;
+        }
+        r += 1;
+    }
 }
 
 pub fn vec_dot_q8_0_q8_0_scalar(w_raw: &[u8], act: &[Q8_0ActivationBlock], cols: usize) -> f32 {
@@ -4423,7 +4684,7 @@ pub struct ActivationScratch {
     q6_centers: Vec<Q6Centers>,
     #[cfg(target_arch = "x86_64")]
     matrix: Vec<crate::kernels_x86::MatrixBlock>,
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     q8_0_bm: Vec<Q8_0ActivationBlock>,
 }
 
@@ -4445,7 +4706,7 @@ impl ActivationScratch {
             q6_centers: Vec::new(),
             #[cfg(target_arch = "x86_64")]
             matrix: Vec::new(),
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             q8_0_bm: Vec::new(),
         }
     }
@@ -4688,9 +4949,16 @@ pub fn quantized_gemm_batch_shared(
         && !projections.iter().any(|p| {
             p.rows != 0
                 && (p.packed_payload.is_some()
-                    || !matches!(p.quant, QuantType::Q5_0 | QuantType::Q8_0))
+                    || !matches!(p.quant, QuantType::Q5_0 | QuantType::Q5_1 | QuantType::Q8_0))
         });
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let q8_0_bm_only = needs_q8_0
+        && std::arch::is_aarch64_feature_detected!("dotprod")
+        && m_rows > 1
+        && !projections
+            .iter()
+            .any(|p| p.rows != 0 && (p.packed_payload.is_some() || p.quant != QuantType::Q8_0));
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let q8_0_bm_only = false;
 
     if needs_q8_0 && !q8_0_bm_only {
@@ -4944,8 +5212,23 @@ pub fn quantized_gemm_batch_shared(
         }
         scratch.matrix.as_slice()
     };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     let q8_0_bm = {
+        #[cfg(target_arch = "aarch64")]
+        let use_q8_0_bm_transpose = std::arch::is_aarch64_feature_detected!("dotprod")
+            && m_rows > 1
+            && projections
+                .iter()
+                .any(|p| p.rows != 0 && p.packed_payload.is_none() && p.quant == QuantType::Q8_0);
+        #[cfg(target_arch = "x86_64")]
+        let use_q8_0_bm_transpose = use_k_simd
+            && m_rows > 1
+            && projections.iter().any(|p| {
+                p.rows != 0
+                    && p.packed_payload.is_none()
+                    && matches!(p.quant, QuantType::Q5_0 | QuantType::Q5_1 | QuantType::Q8_0)
+            });
+
         if q8_0_bm_only {
             let total = m_rows * stride_q8_0;
             scratch
@@ -4996,14 +5279,7 @@ pub fn quantized_gemm_batch_shared(
                 fill_q80_bm(0..m_rows);
             }
             scratch.q8_0_bm.as_slice()
-        } else if use_k_simd
-            && m_rows > 1
-            && projections.iter().any(|p| {
-                p.rows != 0
-                    && p.packed_payload.is_none()
-                    && matches!(p.quant, QuantType::Q5_0 | QuantType::Q8_0)
-            })
-        {
+        } else if use_q8_0_bm_transpose {
             scratch.q8_0_bm.clear();
             let total = m_rows * stride_q8_0;
             scratch.q8_0_bm.reserve(total);
@@ -5154,32 +5430,54 @@ pub fn quantized_gemm_batch_shared(
 
             let w_ptr = meta.weights_addr as *const u8;
             #[cfg(target_arch = "x86_64")]
-            if use_k_simd && matches!(meta.quant, QuantType::Q5_0 | QuantType::Q8_0) && cols > 0 {
+            if use_k_simd
+                && matches!(
+                    meta.quant,
+                    QuantType::Q5_0 | QuantType::Q5_1 | QuantType::Q8_0
+                )
+                && cols > 0
+            {
                 let remaining = meta.end_row.min(row_range.end) - global_r;
                 unsafe {
                     let weights = std::slice::from_raw_parts(
                         w_ptr.add(r * meta.row_bytes),
                         remaining * meta.row_bytes,
                     );
-                    if meta.quant == QuantType::Q5_0 {
-                        crate::kernels_x86::project_q80_family::<true>(
-                            weights,
-                            q8_0_bm,
-                            cols,
-                            m_rows,
-                            out_ptr.add(r),
-                            meta.rows,
-                        );
-                    } else {
-                        crate::kernels_x86::project_q80_family::<false>(
-                            weights,
-                            q8_0_bm,
-                            cols,
-                            m_rows,
-                            out_ptr.add(r),
-                            meta.rows,
-                        );
+                    let out_r = out_ptr.add(r);
+                    match meta.quant {
+                        QuantType::Q5_0 => crate::kernels_x86::project_q80_family::<
+                            { crate::kernels_x86::Q80_FMT_Q5_0 },
+                        >(
+                            weights, q8_0_bm, cols, m_rows, out_r, meta.rows
+                        ),
+                        QuantType::Q5_1 => crate::kernels_x86::project_q80_family::<
+                            { crate::kernels_x86::Q80_FMT_Q5_1 },
+                        >(
+                            weights, q8_0_bm, cols, m_rows, out_r, meta.rows
+                        ),
+                        _ => crate::kernels_x86::project_q80_family::<
+                            { crate::kernels_x86::Q80_FMT_Q8_0 },
+                        >(
+                            weights, q8_0_bm, cols, m_rows, out_r, meta.rows
+                        ),
                     }
+                }
+                global_r += remaining;
+                continue;
+            }
+            #[cfg(target_arch = "aarch64")]
+            if m_rows > 1
+                && meta.quant == QuantType::Q8_0
+                && cols > 0
+                && std::arch::is_aarch64_feature_detected!("dotprod")
+            {
+                let remaining = meta.end_row.min(row_range.end) - global_r;
+                unsafe {
+                    let weights = std::slice::from_raw_parts(
+                        w_ptr.add(r * meta.row_bytes),
+                        remaining * meta.row_bytes,
+                    );
+                    prefill_q8_0_dotprod(weights, q8_0_bm, cols, m_rows, out_ptr.add(r), meta.rows);
                 }
                 global_r += remaining;
                 continue;
@@ -5760,6 +6058,7 @@ pub fn quantized_gemm_batch_shared(
                             | QuantType::Q5_K
                             | QuantType::Q6_K
                             | QuantType::Q5_0
+                            | QuantType::Q5_1
                             | QuantType::Q8_0
                     )
             })
@@ -5778,7 +6077,16 @@ pub fn quantized_gemm_batch_shared(
             return Ok(());
         }
         if p.worker_count() > 2 && p.narrow_k_quant_decode {
-            p.execute_dynamic_aligned(total_rows, 4, |_, r| worker_fn(r));
+            let align = if m_rows > 1
+                && !projections
+                    .iter()
+                    .any(|p| matches!(p.quant, QuantType::Q5_K | QuantType::Q6_K))
+            {
+                16
+            } else {
+                4
+            };
+            p.execute_dynamic_aligned(total_rows, align, |_, r| worker_fn(r));
         } else {
             p.execute_weighted(total_rows, w, |_idx, range| worker_fn(range));
         }
@@ -5905,6 +6213,75 @@ mod tests {
             assert_eq!(&block.qs[..5], &[127, 0, 2, -2, -4]);
             assert_eq!(block.bsums[0], 123);
             assert_eq!(block.d, 1.0);
+        }
+    }
+
+    #[test]
+    fn q8_0_rounds_midpoints_to_even_in_full_and_tail_blocks() {
+        let mut src = vec![0.0; 37];
+        for start in [0, 32] {
+            src[start..start + 5].copy_from_slice(&[127.0, 0.5, 1.5, -2.5, -3.5]);
+        }
+        let mut blocks = vec![Q8_0ActivationBlock::default(); 2];
+        quantize_row_q8_0_into(&src, &mut blocks);
+        for block in blocks {
+            assert_eq!(&block.qs[..5], &[127, 0, 2, -2, -4]);
+            assert_eq!(block.bsum, 123);
+            assert_eq!(block.d, 1.0);
+        }
+    }
+
+    #[test]
+    fn q8_0_bm_prefill_matches_scalar_across_shapes() {
+        let mk = |n: usize, seed: usize| -> Vec<f32> {
+            (0..n)
+                .map(|j| ((j * 19 + seed + j / 37) % 127) as f32 * 0.015 - 0.95)
+                .collect()
+        };
+        for cols in [64usize, 896, 2080] {
+            for rows in [3usize, 7, 17] {
+                let weights: Vec<u8> = mk(cols * rows, 17)
+                    .chunks_exact(cols)
+                    .flat_map(quantize_row_to_gguf_q8_0)
+                    .collect();
+                for m_rows in [2usize, 4, 5, 16] {
+                    let act = mk(cols * m_rows, 31);
+                    let mut out_pool = vec![f32::NAN; rows * m_rows];
+                    let mut out_scalar = vec![0.0f32; rows * m_rows];
+                    let pool = ClusterPool::for_inference(&[0, 1], false, false);
+                    quantized_gemm(
+                        QuantType::Q8_0,
+                        &weights,
+                        rows,
+                        cols,
+                        &act,
+                        m_rows,
+                        &mut out_pool,
+                        Some(&pool),
+                        None,
+                    )
+                    .unwrap();
+                    let stride = cols.div_ceil(32);
+                    let row_bytes = stride * 34;
+                    let mut a8 = vec![Q8_0ActivationBlock::default(); stride];
+                    for m in 0..m_rows {
+                        quantize_row_q8_0_into(&act[m * cols..(m + 1) * cols], &mut a8);
+                        for r in 0..rows {
+                            out_scalar[m * rows + r] = vec_dot_q8_0_q8_0_scalar(
+                                &weights[r * row_bytes..(r + 1) * row_bytes],
+                                &a8,
+                                cols,
+                            );
+                        }
+                    }
+                    for (idx, (&got, &want)) in out_pool.iter().zip(&out_scalar).enumerate() {
+                        assert!(
+                            (got - want).abs() < 2e-2,
+                            "Q8_0 prefill cols={cols} rows={rows} m_rows={m_rows} idx={idx}: got={got} want={want}"
+                        );
+                    }
+                }
+            }
         }
     }
 

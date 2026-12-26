@@ -623,6 +623,41 @@ pub fn generate_speculative_greedy(
     prompt_tokens: &[usize],
     max_new_tokens: usize,
     eos_token_id: Option<usize>,
+    mtp: Option<(&MtpDraftModel, &mut MtpState)>,
+    controller: &mut MtpController,
+    thermal: ThermalRegime,
+    pool: Option<&ClusterPool>,
+    core_weights: Option<&[u32]>,
+    cancelled: impl FnMut() -> bool,
+) -> Result<SpeculativeGenerationResult, OutOfCoreError> {
+    let initial_rope_pos = trunk_state.seq_len;
+    generate_speculative_greedy_at_pos(
+        trunk_model,
+        trunk_state,
+        prompt_tokens,
+        initial_rope_pos,
+        max_new_tokens,
+        eos_token_id,
+        mtp,
+        controller,
+        thermal,
+        pool,
+        core_weights,
+        cancelled,
+    )
+}
+
+/// Variant of [`generate_speculative_greedy`] that starts 4D IMRoPE coordinates at an explicit
+/// `initial_rope_pos` cursor (needed after multimodal image turns where `next_mrope_pos != seq_len`),
+/// and clamps verification batch lengths to both trunk and draft KV cache capacities.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_speculative_greedy_at_pos(
+    trunk_model: &HybridMoeModel,
+    trunk_state: &mut HybridMoeState,
+    prompt_tokens: &[usize],
+    initial_rope_pos: usize,
+    max_new_tokens: usize,
+    eos_token_id: Option<usize>,
     mut mtp: Option<(&MtpDraftModel, &mut MtpState)>,
     controller: &mut MtpController,
     thermal: ThermalRegime,
@@ -640,12 +675,16 @@ pub fn generate_speculative_greedy(
     let v = trunk_model.config.vocab_size;
     let hc_dim = trunk_model.config.hc * trunk_model.config.n_embd;
 
+    let mut rope_cursor = initial_rope_pos;
+    let prompt_pos: Vec<[usize; 4]> = (rope_cursor..rope_cursor + prompt_tokens.len())
+        .map(|p| [p; 4])
+        .collect();
     let mut prompt_logits = vec![0.0f32; v];
     let mut current_h = vec![0.0f32; hc_dim];
     if !trunk_model.forward_tokens_with_hc_tail(
         prompt_tokens,
         None,
-        None,
+        Some(&prompt_pos),
         trunk_state,
         &mut prompt_logits,
         Some(&mut current_h),
@@ -659,6 +698,7 @@ pub fn generate_speculative_greedy(
             controller: controller.clone(),
         });
     }
+    rope_cursor += prompt_tokens.len();
 
     let mut generated = Vec::with_capacity(max_new_tokens);
     let mut pending_tok = argmax(&prompt_logits);
@@ -683,9 +723,26 @@ pub fn generate_speculative_greedy(
                 controller: controller.clone(),
             });
         }
+        let trunk_room = trunk_state
+            .kv
+            .max_seq_len()
+            .saturating_sub(trunk_state.seq_len);
+        if trunk_room == 0 {
+            generated.push(pending_tok);
+            break;
+        }
         let remaining = max_new_tokens - generated.len();
+        let max_draft_trunk = trunk_room.saturating_sub(1);
+        let max_draft_mtp = match &mtp {
+            Some((_, st)) => st.kv.max_seq_len().saturating_sub(st.seq_len),
+            None => 0,
+        };
         let draft_k = if mtp.is_some() {
-            controller.active_draft_k().min(remaining.saturating_sub(1))
+            controller
+                .active_draft_k()
+                .min(remaining.saturating_sub(1))
+                .min(max_draft_trunk)
+                .min(max_draft_mtp)
         } else {
             0
         };
@@ -704,7 +761,7 @@ pub fn generate_speculative_greedy(
                         mtp_st,
                         cur_tok,
                         &mtp_h,
-                        trunk_state.seq_len + d_step,
+                        rope_cursor + d_step,
                         &mut mtp_logits,
                         &mut mtp_h_next,
                         pool,
@@ -720,6 +777,9 @@ pub fn generate_speculative_greedy(
             };
 
         let n_verify = verify_tokens.len();
+        let verify_pos: Vec<[usize; 4]> = (rope_cursor..rope_cursor + n_verify)
+            .map(|p| [p; 4])
+            .collect();
         let target_snap = if draft_k > 0 {
             Some(trunk_state.snapshot())
         } else {
@@ -730,7 +790,7 @@ pub fn generate_speculative_greedy(
         if !trunk_model.forward_tokens_batch_outputs(
             &verify_tokens,
             None,
-            None,
+            Some(&verify_pos),
             trunk_state,
             &mut batch_logits,
             Some(&mut batch_hc),
@@ -772,7 +832,7 @@ pub fn generate_speculative_greedy(
             let _ = trunk_model.forward_tokens_batch_outputs(
                 commit_slice,
                 None,
-                None,
+                Some(&verify_pos[..commit_slice.len()]),
                 trunk_state,
                 &mut commit_logits,
                 Some(&mut commit_hc),
@@ -784,6 +844,7 @@ pub fn generate_speculative_greedy(
                 mtp_st.restore(&msnap)?;
             }
         }
+        rope_cursor += accepted_drafts + 1;
 
         if draft_k > 0 {
             controller.record_round(draft_k, accepted_drafts, thermal);
@@ -1743,5 +1804,95 @@ mod tests {
         assert_eq!(geom.len(), 1);
         assert_eq!(geom[0].layer, 40);
         assert_eq!(geom[0].n_experts, 256);
+    }
+
+    #[test]
+    fn speculative_greedy_respects_kv_capacity_and_explicit_rope_offset() {
+        let dir = std::env::temp_dir().join("pnpu_mtp_cap_offset_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (trunk_p, mtp_p) = build_trunk_and_mtp_files(&dir, false, true);
+        let bundle = Arc::new(
+            ModelBundle::discover_and_validate(&BundleInputSpec {
+                model_inputs: vec![trunk_p.to_string_lossy().into_owned()],
+                mtp_input: mtp_p.map(|p| p.to_string_lossy().into_owned()),
+                discover_siblings: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let trunk = HybridMoeModel::load_from_bundle(
+            Arc::clone(&bundle),
+            ExpertCacheConfig::default(),
+            None,
+            OutOfCoreMemoryMode::HybridResidentTrunk,
+        )
+        .unwrap();
+        let mtp =
+            MtpDraftModel::open_from_trunk(&trunk, ExpertCacheConfig::default(), false).unwrap();
+
+        // Trunk KV capacity = 8, prompt = 5 tokens => room left is only 3 tokens.
+        // Without KV-room clamping, active_draft_k=3 would build a 4-token verify batch and overflow.
+        let prompt = [2usize, 5, 9, 14, 21];
+        let mut st_off = trunk.new_state(8, KvCacheDtype::F16).unwrap();
+        let mut ctl_off = MtpController::new(
+            MtpPolicy::ForceDisable,
+            evaluate_mtp_policy(
+                &bundle,
+                OutOfCoreMemoryMode::HybridResidentTrunk,
+                16384,
+                MtpPolicy::ForceDisable,
+            ),
+            3,
+        );
+        let base = generate_speculative_greedy_at_pos(
+            &trunk,
+            &mut st_off,
+            &prompt,
+            20, // shifted IMRoPE offset
+            6,
+            None,
+            None,
+            &mut ctl_off,
+            ThermalRegime::Normal,
+            None,
+            None,
+            || false,
+        )
+        .unwrap();
+        assert!(!base.generated_tokens.is_empty());
+        assert!(base.generated_tokens.len() <= 4);
+
+        let mut st_spec = trunk.new_state(8, KvCacheDtype::F16).unwrap();
+        let mut mtp_st = mtp.new_state(8, KvCacheDtype::F16).unwrap();
+        let mut ctl_on = MtpController::new(
+            MtpPolicy::ForceEnable,
+            evaluate_mtp_policy(
+                &bundle,
+                OutOfCoreMemoryMode::HybridResidentTrunk,
+                16384,
+                MtpPolicy::ForceEnable,
+            ),
+            3,
+        );
+        let spec = generate_speculative_greedy_at_pos(
+            &trunk,
+            &mut st_spec,
+            &prompt,
+            20,
+            6,
+            None,
+            Some((&mtp, &mut mtp_st)),
+            &mut ctl_on,
+            ThermalRegime::Normal,
+            None,
+            None,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(spec.generated_tokens, base.generated_tokens);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

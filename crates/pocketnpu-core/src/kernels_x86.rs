@@ -1195,6 +1195,123 @@ mod tests {
     }
 
     #[test]
+    fn q5_1_avx2_and_vnni_match_scalar() {
+        if !has_avx2_fma() || !std::arch::is_x86_feature_detected!("f16c") {
+            return;
+        }
+        const COLS: usize = 896;
+        const ROWS: usize = 3;
+        const NB: usize = COLS / 32;
+        let input: Vec<f32> = (0..65 * COLS)
+            .map(|j| ((j * 23 + j / 29) % 127) as f32 * 0.015 - 0.95)
+            .collect();
+        let mut act8 = vec![Q8_0ActivationBlock::default(); input.len() / 32];
+        quantize_row_q8_0_into(&input, &mut act8);
+
+        let mut q5_1_rows = Vec::with_capacity(ROWS * NB * 24);
+        for r in 0..ROWS {
+            for b in 0..NB {
+                let d_bits = 0x3000u16; // f16 0.125
+                let m_bits = if (r + b) % 2 == 0 {
+                    0xB400u16
+                } else {
+                    0x3400u16
+                };
+                q5_1_rows.extend_from_slice(&d_bits.to_le_bytes());
+                q5_1_rows.extend_from_slice(&m_bits.to_le_bytes());
+                let qh: u32 =
+                    (r as u32).wrapping_mul(0x9E37_79B9) ^ (b as u32).wrapping_mul(0x85EB_CA6B);
+                q5_1_rows.extend_from_slice(&qh.to_le_bytes());
+                for k in 0..16 {
+                    q5_1_rows.push(((r * 11 + b * 17 + k * 5) & 0xFF) as u8);
+                }
+            }
+        }
+
+        let single_dot =
+            unsafe { vec_dot_q5_1_q8_0_avx2(&q5_1_rows[..NB * 24], &act8[..NB], COLS) };
+        let scalar_dot =
+            crate::kernels_iq::vec_dot_q5_1_q8_0_scalar(&q5_1_rows[..NB * 24], &act8[..NB], COLS);
+        assert!(
+            (single_dot - scalar_dot).abs() < 1e-3,
+            "single q5_1 avx2={single_dot} vs scalar={scalar_dot}"
+        );
+
+        for tokens in [1, 3, 5, 16, 64, 65] {
+            let act_arg: Vec<Q8_0ActivationBlock> = if tokens > 1 {
+                let mut bm = Vec::with_capacity(tokens * NB);
+                for b in 0..NB {
+                    for t in 0..tokens {
+                        bm.push(act8[t * NB + b]);
+                    }
+                }
+                bm
+            } else {
+                act8[..NB].to_vec()
+            };
+            let mut out_a = vec![f32::NAN; tokens * ROWS];
+            unsafe {
+                if tokens == 1 {
+                    decode_q80_family_avx2::<Q80_FMT_Q5_1>(
+                        &q5_1_rows,
+                        &act_arg,
+                        COLS,
+                        out_a.as_mut_ptr(),
+                    );
+                } else {
+                    prefill_q80_family_avx2::<Q80_FMT_Q5_1>(
+                        &q5_1_rows,
+                        &act_arg,
+                        COLS,
+                        tokens,
+                        out_a.as_mut_ptr(),
+                        ROWS,
+                    );
+                }
+            }
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                let mut out_v = vec![f32::NAN; tokens * ROWS];
+                unsafe {
+                    if tokens == 1 {
+                        decode_q80_family_vnni::<Q80_FMT_Q5_1>(
+                            &q5_1_rows,
+                            &act_arg,
+                            COLS,
+                            out_v.as_mut_ptr(),
+                        );
+                    } else {
+                        prefill_q80_family_vnni::<Q80_FMT_Q5_1>(
+                            &q5_1_rows,
+                            &act_arg,
+                            COLS,
+                            tokens,
+                            out_v.as_mut_ptr(),
+                            ROWS,
+                        );
+                    }
+                }
+                assert_eq!(out_a, out_v, "Q5_1 avxvnni mismatch tokens={tokens}");
+            }
+            for t in [0, tokens - 1] {
+                for r in 0..ROWS {
+                    let row = &q5_1_rows[r * NB * 24..(r + 1) * NB * 24];
+                    let ref_val = crate::kernels_iq::vec_dot_q5_1_q8_0_scalar(
+                        row,
+                        &act8[t * NB..(t + 1) * NB],
+                        COLS,
+                    );
+                    let diff = (out_a[t * ROWS + r] - ref_val).abs();
+                    assert!(
+                        diff < 5e-3,
+                        "Q5_1 tokens={tokens} t={t} r={r}: got={} ref={ref_val} diff={diff}",
+                        out_a[t * ROWS + r]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn q5_0_and_q8_0_vnni_match_avx2_and_scalar() {
         if !has_avx2_fma()
             || !std::arch::is_x86_feature_detected!("f16c")
@@ -1252,22 +1369,32 @@ mod tests {
             let mut out_q5_v = vec![f32::NAN; tokens * ROWS];
             unsafe {
                 if tokens == 1 {
-                    decode_q80_family_avx2::<false>(
+                    decode_q80_family_avx2::<Q80_FMT_Q8_0>(
                         &q8_rows,
                         &act_arg,
                         COLS,
                         out_q8_a.as_mut_ptr(),
                     );
-                    decode_q80_family_vnni::<false>(
+                    decode_q80_family_vnni::<Q80_FMT_Q8_0>(
                         &q8_rows,
                         &act_arg,
                         COLS,
                         out_q8_v.as_mut_ptr(),
                     );
-                    decode_q80_family_avx2::<true>(&q5_rows, &act_arg, COLS, out_q5_a.as_mut_ptr());
-                    decode_q80_family_vnni::<true>(&q5_rows, &act_arg, COLS, out_q5_v.as_mut_ptr());
+                    decode_q80_family_avx2::<Q80_FMT_Q5_0>(
+                        &q5_rows,
+                        &act_arg,
+                        COLS,
+                        out_q5_a.as_mut_ptr(),
+                    );
+                    decode_q80_family_vnni::<Q80_FMT_Q5_0>(
+                        &q5_rows,
+                        &act_arg,
+                        COLS,
+                        out_q5_v.as_mut_ptr(),
+                    );
                 } else {
-                    prefill_q80_family_avx2::<false>(
+                    prefill_q80_family_avx2::<Q80_FMT_Q8_0>(
                         &q8_rows,
                         &act_arg,
                         COLS,
@@ -1275,7 +1402,7 @@ mod tests {
                         out_q8_a.as_mut_ptr(),
                         ROWS,
                     );
-                    prefill_q80_family_vnni::<false>(
+                    prefill_q80_family_vnni::<Q80_FMT_Q8_0>(
                         &q8_rows,
                         &act_arg,
                         COLS,
@@ -1283,7 +1410,7 @@ mod tests {
                         out_q8_v.as_mut_ptr(),
                         ROWS,
                     );
-                    prefill_q80_family_avx2::<true>(
+                    prefill_q80_family_avx2::<Q80_FMT_Q5_0>(
                         &q5_rows,
                         &act_arg,
                         COLS,
@@ -1291,7 +1418,7 @@ mod tests {
                         out_q5_a.as_mut_ptr(),
                         ROWS,
                     );
-                    prefill_q80_family_vnni::<true>(
+                    prefill_q80_family_vnni::<Q80_FMT_Q5_0>(
                         &q5_rows,
                         &act_arg,
                         COLS,
@@ -2357,14 +2484,66 @@ pub unsafe fn vec_dot_q5_0_q8_0_avx2(
     sumf
 }
 
-/// Stream a contiguous strip of `Q5_0` (`Q = 50`) or `Q8_0` (`Q = 80`) rows through
-/// `Q8_0ActivationBlock` inputs. Uses isolated `#[inline(never)]` decode / prefill paths.
+#[cfg(target_arch = "x86_64")]
+pub(crate) const Q80_FMT_Q8_0: u8 = 0;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const Q80_FMT_Q5_0: u8 = 1;
+#[cfg(target_arch = "x86_64")]
+pub(crate) const Q80_FMT_Q5_1: u8 = 2;
+
+/// AVX2 integer `Q5_1 × Q8_0` dot product leveraging precomputed `Q8_0ActivationBlock::d_sum`.
+///
+/// # Safety
+/// Caller must ensure `avx2`, `w_raw.len() >= cols.div_ceil(32) * 24`, and `act.len() >= cols.div_ceil(32)`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub unsafe fn vec_dot_q5_1_q8_0_avx2(
+    w_raw: &[u8],
+    act: &[Q8_0ActivationBlock],
+    cols: usize,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let nb = cols.div_ceil(32);
+    let mask0f = _mm_set1_epi8(0x0F);
+    let sel = _mm256_setr_epi8(
+        0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
+        3, 3,
+    );
+    let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
+    let bit16 = _mm256_set1_epi8(0x10);
+    let zero = _mm256_setzero_si256();
+    let ones = _mm256_set1_epi16(1);
+    let wp = w_raw.as_ptr();
+    let mut sumf = 0.0f32;
+    for (b, a) in act.iter().enumerate().take(nb) {
+        let blk = wp.add(b * 24);
+        let d_w = f16_to_f32(read_u16(std::slice::from_raw_parts(blk, 2)));
+        let m_w = f16_to_f32(read_u16(std::slice::from_raw_parts(blk.add(2), 2)));
+        let qh = std::ptr::read_unaligned(blk.add(4).cast::<i32>());
+        let qs16 = _mm_loadu_si128(blk.add(8).cast::<__m128i>());
+        let hi_raw = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(qh), sel), bits);
+        let hi = _mm256_andnot_si256(_mm256_cmpeq_epi8(hi_raw, zero), bit16);
+        let nibs = _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16::<4>(qs16), mask0f),
+            _mm_and_si128(qs16, mask0f),
+        );
+        let u5 = _mm256_or_si256(nibs, hi);
+        let va = _mm256_loadu_si256(a.qs.as_ptr().cast::<__m256i>());
+        let prod32 = _mm256_madd_epi16(_mm256_maddubs_epi16(u5, va), ones);
+        let sumi = hsum256_epi32(prod32);
+        sumf += d_w * a.d * (sumi as f32) + m_w * a.d_sum;
+    }
+    sumf
+}
+
+/// Stream a contiguous strip of `Q8_0` (`Q80_FMT_Q8_0`), `Q5_0` (`Q80_FMT_Q5_0`), or
+/// `Q5_1` (`Q80_FMT_Q5_1`) rows through `Q8_0ActivationBlock` inputs.
 ///
 /// # Safety
 /// Caller checks AVX2+FMA+F16C, complete block geometry, and disjoint output row ranges.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
-pub(crate) unsafe fn project_q80_family<const Q5_0: bool>(
+pub(crate) unsafe fn project_q80_family<const FMT: u8>(
     weights: &[u8],
     input: &[Q8_0ActivationBlock],
     cols: usize,
@@ -2374,20 +2553,22 @@ pub(crate) unsafe fn project_q80_family<const Q5_0: bool>(
 ) {
     if std::arch::is_x86_feature_detected!("avxvnni") {
         if tokens == 1 {
-            decode_q80_family_vnni::<Q5_0>(weights, input, cols, out);
+            decode_q80_family_vnni::<FMT>(weights, input, cols, out);
         } else {
-            prefill_q80_family_vnni::<Q5_0>(weights, input, cols, tokens, out, pitch);
+            prefill_q80_family_vnni::<FMT>(weights, input, cols, tokens, out, pitch);
         }
     } else if tokens == 1 {
-        decode_q80_family_avx2::<Q5_0>(weights, input, cols, out);
+        decode_q80_family_avx2::<FMT>(weights, input, cols, out);
     } else {
-        prefill_q80_family_avx2::<Q5_0>(weights, input, cols, tokens, out, pitch);
+        prefill_q80_family_avx2::<FMT>(weights, input, cols, tokens, out, pitch);
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn unpack_q5_0_block(blk: *const u8) -> (f32, std::arch::x86_64::__m256i) {
+unsafe fn unpack_q5_block<const Q5_1: bool>(
+    blk: *const u8,
+) -> (f32, f32, std::arch::x86_64::__m256i) {
     use std::arch::x86_64::*;
     let mask0f = _mm_set1_epi8(0x0F);
     let sel = _mm256_setr_epi8(
@@ -2396,29 +2577,39 @@ unsafe fn unpack_q5_0_block(blk: *const u8) -> (f32, std::arch::x86_64::__m256i)
     );
     let bits = _mm256_set1_epi64x(0x8040_2010_0804_0201u64 as i64);
     let bit16 = _mm256_set1_epi8(0x10);
-    let d_w = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(
-        std::ptr::read_unaligned(blk.cast::<u16>()),
-    ))));
-    let qh = std::ptr::read_unaligned(blk.add(2).cast::<i32>());
-    let qs16 = _mm_loadu_si128(blk.add(6).cast::<__m128i>());
+    let (d_w, m_w, qh_off, qs_off) = if Q5_1 {
+        let dm = _mm_cvtph_ps(_mm_cvtsi32_si128(std::ptr::read_unaligned(
+            blk.cast::<i32>(),
+        )));
+        let d = _mm_cvtss_f32(dm);
+        let m = _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(dm, dm));
+        (d, m, 4usize, 8usize)
+    } else {
+        let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(
+            std::ptr::read_unaligned(blk.cast::<u16>()),
+        ))));
+        (d, 0.0f32, 2usize, 6usize)
+    };
+    let qh = std::ptr::read_unaligned(blk.add(qh_off).cast::<i32>());
+    let qs16 = _mm_loadu_si128(blk.add(qs_off).cast::<__m128i>());
     let hi_raw = _mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(qh), sel), bits);
     let hi = _mm256_andnot_si256(_mm256_cmpeq_epi8(hi_raw, _mm256_setzero_si256()), bit16);
     let nibs = _mm256_set_m128i(
         _mm_and_si128(_mm_srli_epi16::<4>(qs16), mask0f),
         _mm_and_si128(qs16, mask0f),
     );
-    (d_w, _mm256_or_si256(nibs, hi))
+    (d_w, m_w, _mm256_or_si256(nibs, hi))
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn dot_q5_0_or_q8_0<const Q5_0: bool, const VNNI: bool>(
+unsafe fn dot_q80_fmt<const FMT: u8, const VNNI: bool>(
     vw: std::arch::x86_64::__m256i,
     va: std::arch::x86_64::__m256i,
     ones: std::arch::x86_64::__m256i,
 ) -> std::arch::x86_64::__m256i {
     use std::arch::x86_64::*;
-    let pairs = if Q5_0 {
+    let pairs = if FMT != Q80_FMT_Q8_0 {
         _mm256_maddubs_epi16(vw, va)
     } else {
         // Exact for all vw in [-128, 127] and va in [-127, 127].
@@ -2434,30 +2625,48 @@ unsafe fn dot_q5_0_or_q8_0<const Q5_0: bool, const VNNI: bool>(
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
-unsafe fn decode_q80_family_vnni<const Q5_0: bool>(
+unsafe fn decode_q80_family_vnni<const FMT: u8>(
     weights: &[u8],
     input: &[Q8_0ActivationBlock],
     cols: usize,
     out: *mut f32,
 ) {
-    decode_q80_family::<Q5_0, true>(weights, input, cols, out);
+    decode_q80_family::<FMT, true>(weights, input, cols, out);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn decode_q80_family_avx2<const Q5_0: bool>(
+unsafe fn decode_q80_family_avx2<const FMT: u8>(
     weights: &[u8],
     input: &[Q8_0ActivationBlock],
     cols: usize,
     out: *mut f32,
 ) {
-    decode_q80_family::<Q5_0, false>(weights, input, cols, out);
+    decode_q80_family::<FMT, false>(weights, input, cols, out);
 }
 
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-unsafe fn decode_q80_family<const Q5_0: bool, const VNNI: bool>(
+unsafe fn load_q80_family_block<const FMT: u8>(
+    bp: *const u8,
+) -> (f32, f32, std::arch::x86_64::__m256i) {
+    use std::arch::x86_64::*;
+    if FMT == Q80_FMT_Q5_0 {
+        unpack_q5_block::<false>(bp)
+    } else if FMT == Q80_FMT_Q5_1 {
+        unpack_q5_block::<true>(bp)
+    } else {
+        let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(
+            std::ptr::read_unaligned(bp.cast::<u16>()),
+        ))));
+        (d, 0.0, _mm256_loadu_si256(bp.add(2).cast()))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn decode_q80_family<const FMT: u8, const VNNI: bool>(
     weights: &[u8],
     input: &[Q8_0ActivationBlock],
     cols: usize,
@@ -2465,7 +2674,11 @@ unsafe fn decode_q80_family<const Q5_0: bool, const VNNI: bool>(
 ) {
     use std::arch::x86_64::*;
     let nb = cols.div_ceil(32);
-    let blk_bytes = if Q5_0 { 22 } else { 34 };
+    let blk_bytes = match FMT {
+        Q80_FMT_Q5_0 => 22,
+        Q80_FMT_Q5_1 => 24,
+        _ => 34,
+    };
     let row_bytes = nb * blk_bytes;
     let n_rows = weights.len() / row_bytes;
     let ones = _mm256_set1_epi16(1);
@@ -2485,32 +2698,19 @@ unsafe fn decode_q80_family<const Q5_0: bool, const VNNI: bool>(
             }
             let a = input.get_unchecked(b);
             let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
-            let (d0, w0) = if Q5_0 {
-                unpack_q5_0_block(r0.add(b * blk_bytes))
-            } else {
-                let bp = r0.add(b * blk_bytes);
-                let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(
-                    std::ptr::read_unaligned(bp.cast::<u16>()),
-                ))));
-                (d, _mm256_loadu_si256(bp.add(2).cast()))
-            };
-            let (d1, w1) = if Q5_0 {
-                unpack_q5_0_block(r1.add(b * blk_bytes))
-            } else {
-                let bp = r1.add(b * blk_bytes);
-                let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(
-                    std::ptr::read_unaligned(bp.cast::<u16>()),
-                ))));
-                (d, _mm256_loadu_si256(bp.add(2).cast()))
-            };
-            let i0 = dot_q5_0_or_q8_0::<Q5_0, VNNI>(w0, va, ones);
-            let i1 = dot_q5_0_or_q8_0::<Q5_0, VNNI>(w1, va, ones);
+            let (d0, m0, w0) = load_q80_family_block::<FMT>(r0.add(b * blk_bytes));
+            let (d1, m1, w1) = load_q80_family_block::<FMT>(r1.add(b * blk_bytes));
+            let i0 = dot_q80_fmt::<FMT, VNNI>(w0, va, ones);
+            let i1 = dot_q80_fmt::<FMT, VNNI>(w1, va, ones);
             lanes0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * a.d), _mm256_cvtepi32_ps(i0), lanes0);
             lanes1 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * a.d), _mm256_cvtepi32_ps(i1), lanes1);
-            if Q5_0 {
+            if FMT == Q80_FMT_Q5_0 {
                 let bs = (a.bsum << 4) as f32;
                 corr0 = (-d0 * a.d).mul_add(bs, corr0);
                 corr1 = (-d1 * a.d).mul_add(bs, corr1);
+            } else if FMT == Q80_FMT_Q5_1 {
+                corr0 = m0.mul_add(a.d_sum, corr0);
+                corr1 = m1.mul_add(a.d_sum, corr1);
             }
         }
         *out.add(j) = reduce_k(lanes0) + corr0;
@@ -2524,19 +2724,13 @@ unsafe fn decode_q80_family<const Q5_0: bool, const VNNI: bool>(
         for b in 0..nb {
             let a = input.get_unchecked(b);
             let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
-            let (d0, w0) = if Q5_0 {
-                unpack_q5_0_block(r0.add(b * blk_bytes))
-            } else {
-                let bp = r0.add(b * blk_bytes);
-                let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(
-                    std::ptr::read_unaligned(bp.cast::<u16>()),
-                ))));
-                (d, _mm256_loadu_si256(bp.add(2).cast()))
-            };
-            let i0 = dot_q5_0_or_q8_0::<Q5_0, VNNI>(w0, va, ones);
+            let (d0, m0, w0) = load_q80_family_block::<FMT>(r0.add(b * blk_bytes));
+            let i0 = dot_q80_fmt::<FMT, VNNI>(w0, va, ones);
             lanes0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * a.d), _mm256_cvtepi32_ps(i0), lanes0);
-            if Q5_0 {
+            if FMT == Q80_FMT_Q5_0 {
                 corr0 = (-d0 * a.d).mul_add((a.bsum << 4) as f32, corr0);
+            } else if FMT == Q80_FMT_Q5_1 {
+                corr0 = m0.mul_add(a.d_sum, corr0);
             }
         }
         *out.add(j) = reduce_k(lanes0) + corr0;
@@ -2546,7 +2740,7 @@ unsafe fn decode_q80_family<const Q5_0: bool, const VNNI: bool>(
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[target_feature(enable = "avx2,fma,f16c,avxvnni")]
-unsafe fn prefill_q80_family_vnni<const Q5_0: bool>(
+unsafe fn prefill_q80_family_vnni<const FMT: u8>(
     weights: &[u8],
     input: &[Q8_0ActivationBlock],
     cols: usize,
@@ -2554,8 +2748,8 @@ unsafe fn prefill_q80_family_vnni<const Q5_0: bool>(
     out: *mut f32,
     pitch: usize,
 ) {
-    with_q80_prefill_scratch::<Q5_0>(tokens, |lanes_ptr, corr_ptr| {
-        prefill_q80_family::<Q5_0, true>(
+    with_q80_prefill_scratch::<FMT>(tokens, |lanes_ptr, corr_ptr| {
+        prefill_q80_family::<FMT, true>(
             weights, input, cols, tokens, out, pitch, lanes_ptr, corr_ptr,
         );
     });
@@ -2564,7 +2758,7 @@ unsafe fn prefill_q80_family_vnni<const Q5_0: bool>(
 #[cfg(target_arch = "x86_64")]
 #[inline(never)]
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn prefill_q80_family_avx2<const Q5_0: bool>(
+unsafe fn prefill_q80_family_avx2<const FMT: u8>(
     weights: &[u8],
     input: &[Q8_0ActivationBlock],
     cols: usize,
@@ -2572,15 +2766,15 @@ unsafe fn prefill_q80_family_avx2<const Q5_0: bool>(
     out: *mut f32,
     pitch: usize,
 ) {
-    with_q80_prefill_scratch::<Q5_0>(tokens, |lanes_ptr, corr_ptr| {
-        prefill_q80_family::<Q5_0, false>(
+    with_q80_prefill_scratch::<FMT>(tokens, |lanes_ptr, corr_ptr| {
+        prefill_q80_family::<FMT, false>(
             weights, input, cols, tokens, out, pitch, lanes_ptr, corr_ptr,
         );
     });
 }
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn with_q80_prefill_scratch<const Q5_0: bool>(
+unsafe fn with_q80_prefill_scratch<const FMT: u8>(
     tokens: usize,
     f: impl FnOnce(*mut std::arch::x86_64::__m256, *mut f32),
 ) {
@@ -2595,7 +2789,7 @@ unsafe fn with_q80_prefill_scratch<const Q5_0: bool>(
                 lanes_vec.resize(tokens, AlignedVec8([0.0; 8]));
             }
             let mut corr_vec = corr_cell.borrow_mut();
-            if Q5_0 && corr_vec.len() < tokens {
+            if FMT != Q80_FMT_Q8_0 && corr_vec.len() < tokens {
                 corr_vec.resize(tokens, 0.0);
             }
             f(lanes_vec.as_mut_ptr().cast(), corr_vec.as_mut_ptr());
@@ -2607,7 +2801,7 @@ unsafe fn with_q80_prefill_scratch<const Q5_0: bool>(
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,fma,f16c")]
 #[inline]
-unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
+unsafe fn prefill_q80_family<const FMT: u8, const VNNI: bool>(
     weights: &[u8],
     input: &[Q8_0ActivationBlock],
     cols: usize,
@@ -2620,10 +2814,15 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
     use std::arch::x86_64::*;
     const BK: usize = 32;
     let nb = cols.div_ceil(32);
-    let blk_bytes = if Q5_0 { 22 } else { 34 };
+    let blk_bytes = match FMT {
+        Q80_FMT_Q5_0 => 22,
+        Q80_FMT_Q5_1 => 24,
+        _ => 34,
+    };
     let row_bytes = nb * blk_bytes;
     let ones = _mm256_set1_epi16(1);
     let mut dw_buf = [0.0f32; BK];
+    let mut mw_buf = [0.0f32; BK];
     let mut w_buf = [_mm256_setzero_si256(); BK];
     let mut abs_buf = [_mm256_setzero_si256(); BK];
     let _ = VNNI;
@@ -2635,13 +2834,14 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
             } else {
                 std::array::from_fn(|k| *$lanes_ptr.add($t + k))
             };
-            let mut corr = if Q5_0 && !$first {
+            let mut corr = if FMT != Q80_FMT_Q8_0 && !$first {
                 std::array::from_fn(|k| *$corr_ptr.add($t + k))
             } else {
                 [0.0f32; $n]
             };
             for bi in 0..$b_count {
                 let d_w = dw_buf[bi];
+                let m_w = mw_buf[bi];
                 let vw = w_buf[bi];
                 let abs_w = abs_buf[bi];
                 // Block-major layout: consecutive tokens at block `b` are contiguous.
@@ -2649,7 +2849,7 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
                 for k in 0..$n {
                     let a = &*b_base.add(k);
                     let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
-                    let pairs = if Q5_0 {
+                    let pairs = if FMT != Q80_FMT_Q8_0 {
                         _mm256_maddubs_epi16(vw, va)
                     } else {
                         _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(va, vw))
@@ -2661,14 +2861,16 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
                         _mm256_cvtepi32_ps(prod),
                         lanes[k],
                     );
-                    if Q5_0 {
+                    if FMT == Q80_FMT_Q5_0 {
                         corr[k] = (-d_w * a.d).mul_add((a.bsum << 4) as f32, corr[k]);
+                    } else if FMT == Q80_FMT_Q5_1 {
+                        corr[k] = m_w.mul_add(a.d_sum, corr[k]);
                     }
                 }
             }
             for k in 0..$n {
                 lanes_ptr_write!($lanes_ptr, $t + k, lanes[k]);
-                if Q5_0 {
+                if FMT != Q80_FMT_Q8_0 {
                     *$corr_ptr.add($t + k) = corr[k];
                 }
             }
@@ -2684,18 +2886,13 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
     if nb <= BK {
         for (j, row) in weights.chunks_exact(row_bytes).enumerate() {
             for bi in 0..nb {
-                let bp = row.as_ptr().add(bi * blk_bytes);
-                let (d_w, vw) = if Q5_0 {
-                    unpack_q5_0_block(bp)
-                } else {
-                    let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(
-                        std::ptr::read_unaligned(bp.cast::<u16>()),
-                    ))));
-                    (d, _mm256_loadu_si256(bp.add(2).cast()))
-                };
+                let (d_w, m_w, vw) = load_q80_family_block::<FMT>(row.as_ptr().add(bi * blk_bytes));
                 dw_buf[bi] = d_w;
+                if FMT == Q80_FMT_Q5_1 {
+                    mw_buf[bi] = m_w;
+                }
                 w_buf[bi] = vw;
-                if !Q5_0 {
+                if FMT == Q80_FMT_Q8_0 {
                     abs_buf[bi] = _mm256_sign_epi8(vw, vw);
                 }
             }
@@ -2705,13 +2902,14 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
                 let mut corr = [0.0f32; 8];
                 for bi in 0..nb {
                     let d_w = dw_buf[bi];
+                    let m_w = mw_buf[bi];
                     let vw = w_buf[bi];
                     let abs_w = abs_buf[bi];
                     let b_base = input.as_ptr().add(bi * tokens + t);
                     for k in 0..8 {
                         let a = &*b_base.add(k);
                         let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
-                        let pairs = if Q5_0 {
+                        let pairs = if FMT != Q80_FMT_Q8_0 {
                             _mm256_maddubs_epi16(vw, va)
                         } else {
                             _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(va, vw))
@@ -2722,13 +2920,15 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
                             _mm256_cvtepi32_ps(prod),
                             lanes[k],
                         );
-                        if Q5_0 {
+                        if FMT == Q80_FMT_Q5_0 {
                             corr[k] = (-d_w * a.d).mul_add((a.bsum << 4) as f32, corr[k]);
+                        } else if FMT == Q80_FMT_Q5_1 {
+                            corr[k] = m_w.mul_add(a.d_sum, corr[k]);
                         }
                     }
                 }
                 for k in 0..8 {
-                    *out.add((t + k) * pitch + j) = if Q5_0 {
+                    *out.add((t + k) * pitch + j) = if FMT != Q80_FMT_Q8_0 {
                         reduce_k(lanes[k]) + corr[k]
                     } else {
                         reduce_k(lanes[k])
@@ -2741,13 +2941,14 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
                 let mut corr = [0.0f32; 4];
                 for bi in 0..nb {
                     let d_w = dw_buf[bi];
+                    let m_w = mw_buf[bi];
                     let vw = w_buf[bi];
                     let abs_w = abs_buf[bi];
                     let b_base = input.as_ptr().add(bi * tokens + t);
                     for k in 0..4 {
                         let a = &*b_base.add(k);
                         let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
-                        let pairs = if Q5_0 {
+                        let pairs = if FMT != Q80_FMT_Q8_0 {
                             _mm256_maddubs_epi16(vw, va)
                         } else {
                             _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(va, vw))
@@ -2758,13 +2959,15 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
                             _mm256_cvtepi32_ps(prod),
                             lanes[k],
                         );
-                        if Q5_0 {
+                        if FMT == Q80_FMT_Q5_0 {
                             corr[k] = (-d_w * a.d).mul_add((a.bsum << 4) as f32, corr[k]);
+                        } else if FMT == Q80_FMT_Q5_1 {
+                            corr[k] = m_w.mul_add(a.d_sum, corr[k]);
                         }
                     }
                 }
                 for k in 0..4 {
-                    *out.add((t + k) * pitch + j) = if Q5_0 {
+                    *out.add((t + k) * pitch + j) = if FMT != Q80_FMT_Q8_0 {
                         reduce_k(lanes[k]) + corr[k]
                     } else {
                         reduce_k(lanes[k])
@@ -2777,11 +2980,12 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
                 let mut corr = 0.0f32;
                 for bi in 0..nb {
                     let d_w = dw_buf[bi];
+                    let m_w = mw_buf[bi];
                     let vw = w_buf[bi];
                     let abs_w = abs_buf[bi];
                     let a = input.get_unchecked(bi * tokens + t);
                     let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
-                    let pairs = if Q5_0 {
+                    let pairs = if FMT != Q80_FMT_Q8_0 {
                         _mm256_maddubs_epi16(vw, va)
                     } else {
                         _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(va, vw))
@@ -2789,11 +2993,13 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
                     let prod = _mm256_madd_epi16(pairs, ones);
                     lanes =
                         _mm256_fmadd_ps(_mm256_set1_ps(d_w * a.d), _mm256_cvtepi32_ps(prod), lanes);
-                    if Q5_0 {
+                    if FMT == Q80_FMT_Q5_0 {
                         corr = (-d_w * a.d).mul_add((a.bsum << 4) as f32, corr);
+                    } else if FMT == Q80_FMT_Q5_1 {
+                        corr = m_w.mul_add(a.d_sum, corr);
                     }
                 }
-                *out.add(t * pitch + j) = if Q5_0 {
+                *out.add(t * pitch + j) = if FMT != Q80_FMT_Q8_0 {
                     reduce_k(lanes) + corr
                 } else {
                     reduce_k(lanes)
@@ -2813,18 +3019,14 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
             let b_count = (nb - b0).min(BK);
             let first = b0 == 0;
             for bi in 0..b_count {
-                let bp = row.as_ptr().add((b0 + bi) * blk_bytes);
-                let (d_w, vw) = if Q5_0 {
-                    unpack_q5_0_block(bp)
-                } else {
-                    let d = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(i32::from(
-                        std::ptr::read_unaligned(bp.cast::<u16>()),
-                    ))));
-                    (d, _mm256_loadu_si256(bp.add(2).cast()))
-                };
+                let (d_w, m_w, vw) =
+                    load_q80_family_block::<FMT>(row.as_ptr().add((b0 + bi) * blk_bytes));
                 dw_buf[bi] = d_w;
+                if FMT == Q80_FMT_Q5_1 {
+                    mw_buf[bi] = m_w;
+                }
                 w_buf[bi] = vw;
-                if !Q5_0 {
+                if FMT == Q80_FMT_Q8_0 {
                     abs_buf[bi] = _mm256_sign_epi8(vw, vw);
                 }
             }
@@ -2844,7 +3046,7 @@ unsafe fn prefill_q80_family<const Q5_0: bool, const VNNI: bool>(
             b0 += b_count;
         }
         for t in 0..tokens {
-            *out.add(t * pitch + j) = if Q5_0 {
+            *out.add(t * pitch + j) = if FMT != Q80_FMT_Q8_0 {
                 reduce_k(*lanes_ptr.add(t)) + *corr_ptr.add(t)
             } else {
                 reduce_k(*lanes_ptr.add(t))

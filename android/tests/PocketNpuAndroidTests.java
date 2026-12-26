@@ -10,6 +10,11 @@ import com.pocketnpu.engine.OperatingProfile;
 
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -24,9 +29,11 @@ public final class PocketNpuAndroidTests {
         }
         testProfileAndMtpParsing();
         testApiKeyGeneration();
+        testOriginValidation();
         if (!hostOnly) {
             testMultiComponentRoleInferenceAndPersistence();
             testBundleInspectAndTurnTelemetryParsing();
+            testLocalOpenAiServerSecurityAndFraming();
         } else {
             BundleSource mm = BundleSource.fromFilePath("/models/mmproj-F32.gguf", "mmproj-F32.gguf", 200);
             BundleSource mmMistral = BundleSource.fromFilePath("/models/mmproj-Ministral-3-3B-Instruct-2512-F16.gguf", "mmproj-Ministral-3-3B-Instruct-2512-F16.gguf", 400);
@@ -151,5 +158,102 @@ public final class PocketNpuAndroidTests {
         String k2 = LocalOpenAiServer.generateApiKey();
         assert k1.startsWith("pnpu_") && k1.length() >= 48;
         assert !k1.equals(k2);
+    }
+
+    private static void testOriginValidation() {
+        assert LocalOpenAiServer.isLoopbackOrigin("http://localhost:3000");
+        assert LocalOpenAiServer.isLoopbackOrigin("http://127.0.0.1:8080");
+        assert LocalOpenAiServer.isLoopbackOrigin("http://[::1]:5173");
+        assert !LocalOpenAiServer.isLoopbackOrigin("https://evil.example");
+        assert !LocalOpenAiServer.isLoopbackOrigin("http://localhost.evil.example");
+        assert !LocalOpenAiServer.isLoopbackOrigin("null");
+        assert !LocalOpenAiServer.isLoopbackOrigin("");
+        assert !LocalOpenAiServer.isLoopbackOrigin(null);
+    }
+
+    private static String httpRoundTrip(int port, String rawReq) throws Exception {
+        try (Socket sock = new Socket()) {
+            sock.connect(new InetSocketAddress("127.0.0.1", port), 3000);
+            sock.setSoTimeout(5000);
+            sock.getOutputStream().write(rawReq.getBytes(StandardCharsets.UTF_8));
+            sock.getOutputStream().flush();
+            sock.shutdownOutput();
+            ByteArrayOutputStream resp = new ByteArrayOutputStream();
+            InputStream in = sock.getInputStream();
+            byte[] buf = new byte[4096];
+            for (int n; (n = in.read(buf)) != -1; ) {
+                resp.write(buf, 0, n);
+            }
+            return resp.toString(StandardCharsets.UTF_8);
+        }
+    }
+
+    private static void testLocalOpenAiServerSecurityAndFraming() throws Exception {
+        LocalOpenAiServer srv = new LocalOpenAiServer(null);
+        srv.start(false, 0, "test_secret_token_9876", 30);
+        try {
+            int port = srv.snapshot().port;
+            assert port > 0 : "ephemeral port must be assigned";
+
+            String health = httpRoundTrip(port,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            assert health.startsWith("HTTP/1.1 200 OK\r\n") : health;
+            assert health.contains("\"status\":\"idle\"") : health;
+
+            String noAuth = httpRoundTrip(port,
+                "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+            assert noAuth.startsWith("HTTP/1.1 401 Unauthorized\r\n") : noAuth;
+            assert noAuth.contains("WWW-Authenticate: Bearer\r\n") : noAuth;
+
+            String badAuth = httpRoundTrip(port,
+                "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n");
+            assert badAuth.startsWith("HTTP/1.1 401 Unauthorized\r\n") : badAuth;
+
+            String badOrigin = httpRoundTrip(port,
+                "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test_secret_token_9876\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n");
+            assert badOrigin.startsWith("HTTP/1.1 403 Forbidden\r\n") : badOrigin;
+            assert !badOrigin.contains("Access-Control-Allow-Origin") : badOrigin;
+
+            String lookalikeOrigin = httpRoundTrip(port,
+                "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test_secret_token_9876\r\nOrigin: http://localhost.evil.com\r\nConnection: close\r\n\r\n");
+            assert lookalikeOrigin.startsWith("HTTP/1.1 403 Forbidden\r\n") : lookalikeOrigin;
+
+            String okOrigin = httpRoundTrip(port,
+                "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: bearer test_secret_token_9876\r\nOrigin: http://localhost:3000\r\nConnection: close\r\n\r\n");
+            assert okOrigin.startsWith("HTTP/1.1 200 OK\r\n") : okOrigin;
+            assert okOrigin.contains("Access-Control-Allow-Origin: http://localhost:3000\r\n") : okOrigin;
+            assert okOrigin.contains("Vary: Origin\r\n") : okOrigin;
+
+            String optOk = httpRoundTrip(port,
+                "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://127.0.0.1:5173\r\nConnection: close\r\n\r\n");
+            assert optOk.startsWith("HTTP/1.1 204 No Content\r\n") : optOk;
+            assert optOk.contains("Access-Control-Allow-Origin: http://127.0.0.1:5173\r\n") : optOk;
+
+            String optBad = httpRoundTrip(port,
+                "OPTIONS /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://attacker.example\r\nConnection: close\r\n\r\n");
+            assert optBad.startsWith("HTTP/1.1 403 Forbidden\r\n") : optBad;
+
+            String teChunked = httpRoundTrip(port,
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
+            assert teChunked.startsWith("HTTP/1.1 400 Bad Request\r\n") : teChunked;
+
+            String dupLen = httpRoundTrip(port,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}");
+            assert dupLen.startsWith("HTTP/1.1 400 Bad Request\r\n") : dupLen;
+
+            String badLen = httpRoundTrip(port,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: abc\r\n\r\n");
+            assert badLen.startsWith("HTTP/1.1 400 Bad Request\r\n") : badLen;
+
+            String shortBody = httpRoundTrip(port,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test_secret_token_9876\r\nContent-Length: 50\r\n\r\n{}");
+            assert shortBody.startsWith("HTTP/1.1 400 Bad Request\r\n") : shortBody;
+
+            String noModel = httpRoundTrip(port,
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test_secret_token_9876\r\nContent-Length: 2\r\n\r\n{}");
+            assert noModel.startsWith("HTTP/1.1 503 Service Unavailable\r\n") : noModel;
+        } finally {
+            srv.stop();
+        }
     }
 }

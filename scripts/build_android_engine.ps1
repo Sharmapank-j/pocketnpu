@@ -42,7 +42,10 @@ try {
     Copy-Item -LiteralPath "$engineDir\AndroidManifest.xml","$engineDir\proguard.txt" -Destination $aar
     Copy-Item -LiteralPath "$repoRoot\crates\pocketnpu-core\assets\NOTICE.txt","$repoRoot\LICENSE-MIT","$repoRoot\LICENSE-APACHE" -Destination $notices
     Set-Content "$notices\VERSION" -Value $version -Encoding Ascii
-    $output = "$repoRoot\android\build\engine\pocketnpu-engine-$version.aar"
+    $engineOutDir = "$repoRoot\android\build\engine"
+    New-Item -ItemType Directory -Force -Path $engineOutDir | Out-Null
+    Get-ChildItem -LiteralPath $engineOutDir -Filter "pocketnpu-engine-*.aar" -ErrorAction SilentlyContinue | Remove-Item -Force
+    $output = "$engineOutDir\pocketnpu-engine-$version.aar"
     & jar --create --no-manifest --file "$stage\engine.aar" -C $aar .
     if ($LASTEXITCODE) { throw "AAR creation failed" }
     Copy-Item -LiteralPath "$stage\engine.aar" -Destination $output -Force

@@ -755,6 +755,25 @@ impl<'a> TransformerModel<'a> {
         budget - remaining
     }
 
+    /// Return `true` when any layer projection uses packed K-quant formats (`Q2_K..Q6_K`)
+    /// whose bit-unpack ALU benefits from wide heterogeneous core pools during prefill.
+    pub fn uses_k_quant_weights(&self) -> bool {
+        self.layers.iter().any(|l| {
+            [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]
+                .into_iter()
+                .any(|w| {
+                    matches!(
+                        w.quant,
+                        QuantType::Q2_K
+                            | QuantType::Q3_K
+                            | QuantType::Q4_K
+                            | QuantType::Q5_K
+                            | QuantType::Q6_K
+                    )
+                })
+        })
+    }
+
     pub fn config(&self) -> &TransformerConfig {
         &self.config
     }
@@ -820,8 +839,42 @@ impl<'a> TransformerModel<'a> {
         scratch: &mut TransformerScratch,
         pool: Option<&ClusterPool>,
         core_weights: Option<&[u32]>,
+        backend: Option<&mut B>,
+    ) -> Result<(), TransformerError> {
+        self.forward_layer_with_pools(
+            layer_idx,
+            hidden,
+            m_rows,
+            start_pos,
+            kv,
+            scratch,
+            pool,
+            core_weights,
+            None,
+            backend,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_layer_with_pools<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        layer_idx: usize,
+        hidden: &mut [f32],
+        m_rows: usize,
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        fast_pool: Option<&ClusterPool>,
         mut backend: Option<&mut B>,
     ) -> Result<(), TransformerError> {
+        let elem_pool = fast_pool.or(pool);
+        let elem_weights = if fast_pool.is_some() {
+            None
+        } else {
+            core_weights
+        };
         let layer = &self.layers[layer_idx];
         let d = self.config.embed_dim;
         if m_rows == 0 || m_rows > scratch.max_batch {
@@ -932,8 +985,8 @@ impl<'a> TransformerModel<'a> {
             m_rows,
             self.config.n_heads,
             attn_out,
-            pool,
-            core_weights,
+            elem_pool,
+            elem_weights,
         )?;
 
         let proj = &mut scratch.proj[..m_rows * d];
@@ -946,7 +999,7 @@ impl<'a> TransformerModel<'a> {
             core_weights,
             backend.as_deref_mut(),
         )?;
-        add_assign_pool(hidden, proj, pool)?;
+        add_assign_pool(hidden, proj, elem_pool)?;
 
         for m in 0..m_rows {
             rmsnorm_into(
@@ -971,7 +1024,7 @@ impl<'a> TransformerModel<'a> {
             core_weights,
             backend.as_deref_mut(),
         )?;
-        silu_mul_inplace_pool(gate, up, pool, core_weights)?;
+        silu_mul_inplace_pool(gate, up, elem_pool, elem_weights)?;
         layer.w_down.forward_with_scratch(
             gate,
             m_rows,
@@ -981,7 +1034,7 @@ impl<'a> TransformerModel<'a> {
             core_weights,
             backend,
         )?;
-        add_assign_pool(hidden, proj, pool)?;
+        add_assign_pool(hidden, proj, elem_pool)?;
         Ok(())
     }
 
@@ -1053,6 +1106,34 @@ impl<'a> TransformerModel<'a> {
         backend: Option<&mut B>,
         cancelled: impl FnMut() -> bool,
     ) -> Result<bool, TransformerError> {
+        self.forward_tokens_cancellable_with_fast_pool(
+            token_ids,
+            start_pos,
+            kv,
+            scratch,
+            logits_out,
+            pool,
+            core_weights,
+            None,
+            backend,
+            cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_tokens_cancellable_with_fast_pool<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        token_ids: &[usize],
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        logits_out: &mut [f32],
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        fast_pool: Option<&ClusterPool>,
+        backend: Option<&mut B>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, TransformerError> {
         if token_ids.is_empty() {
             return Err(TransformerError::ShapeMismatch {
                 tensor: "token_ids".to_string(),
@@ -1068,6 +1149,7 @@ impl<'a> TransformerModel<'a> {
             logits_out,
             pool,
             core_weights,
+            fast_pool,
             backend,
             cancelled,
         )
@@ -1113,6 +1195,7 @@ impl<'a> TransformerModel<'a> {
             pool,
             None,
             None,
+            None,
             cancelled,
         );
         #[cfg(target_arch = "aarch64")]
@@ -1138,6 +1221,36 @@ impl<'a> TransformerModel<'a> {
         backend: Option<&mut B>,
         cancelled: impl FnMut() -> bool,
     ) -> Result<bool, TransformerError> {
+        self.forward_embeddings_cancellable_with_fast_pool(
+            embeddings,
+            n_tokens,
+            start_pos,
+            kv,
+            scratch,
+            logits_out,
+            pool,
+            core_weights,
+            None,
+            backend,
+            cancelled,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_embeddings_cancellable_with_fast_pool<B: PrefillGemmBackend + ?Sized>(
+        &self,
+        embeddings: &[f32],
+        n_tokens: usize,
+        start_pos: usize,
+        kv: &mut KvCache,
+        scratch: &mut TransformerScratch,
+        logits_out: &mut [f32],
+        pool: Option<&ClusterPool>,
+        core_weights: Option<&[u32]>,
+        fast_pool: Option<&ClusterPool>,
+        backend: Option<&mut B>,
+        cancelled: impl FnMut() -> bool,
+    ) -> Result<bool, TransformerError> {
         let d = self.config.embed_dim;
         if n_tokens == 0 || embeddings.len() != n_tokens.saturating_mul(d) {
             return Err(TransformerError::ShapeMismatch {
@@ -1157,6 +1270,7 @@ impl<'a> TransformerModel<'a> {
             logits_out,
             pool,
             core_weights,
+            fast_pool,
             backend,
             cancelled,
         )
@@ -1172,6 +1286,7 @@ impl<'a> TransformerModel<'a> {
         logits_out: &mut [f32],
         pool: Option<&ClusterPool>,
         core_weights: Option<&[u32]>,
+        fast_pool: Option<&ClusterPool>,
         mut backend: Option<&mut B>,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<bool, TransformerError> {
@@ -1212,7 +1327,7 @@ impl<'a> TransformerModel<'a> {
                     run_res = Ok(false);
                     break;
                 }
-                if let Err(e) = self.forward_layer_with_backend(
+                if let Err(e) = self.forward_layer_with_pools(
                     l,
                     &mut x_chunk[..m_rows * d],
                     m_rows,
@@ -1221,6 +1336,7 @@ impl<'a> TransformerModel<'a> {
                     scratch,
                     pool,
                     core_weights,
+                    fast_pool,
                     backend.as_deref_mut(),
                 ) {
                     run_res = Err(e);
@@ -1254,14 +1370,19 @@ impl<'a> TransformerModel<'a> {
         {
             rmsnorm_into(x, &self.output_norm, self.config.rms_norm_eps, norm)?;
         }
+        let (lm_pool, lm_weights) = if fast_pool.is_some() && rows == 1 {
+            (fast_pool, None)
+        } else {
+            (pool, core_weights)
+        };
         self.lm_head
             .forward_with_scratch::<dyn PrefillGemmBackend>(
                 &scratch.x_norm[..rows * d],
                 rows,
                 &mut logits_out[..rows * self.config.vocab_size],
                 &mut scratch.act_scratch,
-                pool,
-                core_weights,
+                lm_pool,
+                lm_weights,
                 None,
             )?;
         Ok(true)
@@ -1312,7 +1433,7 @@ impl<'a> TransformerModel<'a> {
             let mut x_chunk = std::mem::take(&mut scratch.x);
             let mut run_res = Ok(());
             for l in 0..self.layers.len() {
-                if let Err(e) = self.forward_layer_with_backend(
+                if let Err(e) = self.forward_layer_with_pools(
                     l,
                     &mut x_chunk[..m_rows * d],
                     m_rows,
@@ -1321,6 +1442,7 @@ impl<'a> TransformerModel<'a> {
                     scratch,
                     pool,
                     core_weights,
+                    None,
                     backend.as_deref_mut(),
                 ) {
                     run_res = Err(e);
@@ -2884,5 +3006,239 @@ mod tests {
             "sequential decode vs prefill mismatch: {:?}",
             seq_stats
         );
+    }
+
+    #[test]
+    #[ignore = "requires POCKETNPU_TEST_QWEN25_Q8 pointing to Qwen2.5-0.5B Q8_0 GGUF"]
+    fn diag_qwen25_q8_0_reference_parity() {
+        let Some(model_path_os) = std::env::var_os("POCKETNPU_TEST_QWEN25_Q8") else {
+            return;
+        };
+        let model_path_buf = Path::new(&model_path_os);
+        let Some(model_path) = model_path_buf.to_str() else {
+            return;
+        };
+        if !model_path_buf.exists() {
+            eprintln!("skipping missing model {model_path}");
+            return;
+        }
+        let hw = HardwareProfile::collect();
+        let mapped = MappedGgufFile::open(model_path, &hw.memory, MemoryGatePolicy::Safe).unwrap();
+        let model = TransformerModel::bind(&mapped, None).unwrap();
+        let cfg = model.config().clone();
+        let mut reader = std::io::BufReader::new(fs::File::open(model_path).unwrap());
+        let tok_data = crate::gguf::parse_gguf_tokenizer_reader(&mut reader).unwrap();
+        let tok = crate::tokenizer::Tokenizer::from_gguf_data(&tok_data).unwrap();
+        let prompt_str = "Read the following fictional hospital operations note. At 08:00 each morning, the North Clinic counts supplies in three rooms. Room One has 24 unopened boxes, Room Two has 18, and Room Three has 31. The team moves 7 boxes from Room Three to Room One, then logs every transfer in a shared inventory spreadsheet. No patient records are involved. Summarize the changes in three short points, then give the final total.";
+        let prompt = tok.encode(prompt_str, false);
+        eprintln!(
+            "prompt_tokens={} first5={:?}",
+            prompt.len(),
+            &prompt[..5.min(prompt.len())]
+        );
+
+        let max_ctx = prompt.len() + 16;
+        let mut kv_ref = Fp32RefKv::new(cfg.n_layers, max_ctx, cfg.n_kv_heads, cfg.head_dim);
+        let mut hidden_ref = vec![0.0f32; prompt.len() * cfg.embed_dim];
+        for (m, &t) in prompt.iter().enumerate() {
+            model
+                .lookup_token(
+                    t,
+                    &mut hidden_ref[m * cfg.embed_dim..(m + 1) * cfg.embed_dim],
+                )
+                .unwrap();
+        }
+
+        let pool4 = crate::pool::ClusterPool::for_inference(&[0, 1, 2, 3], false, false);
+        let mut kv_st_f16 = KvCache::new(
+            cfg.n_layers,
+            max_ctx,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            KvCacheDtype::F16,
+        )
+        .unwrap();
+        let mut kv_4t_f16 = KvCache::new(
+            cfg.n_layers,
+            max_ctx,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            KvCacheDtype::F16,
+        )
+        .unwrap();
+        let mut kv_4t_q80 = KvCache::new(
+            cfg.n_layers,
+            max_ctx,
+            cfg.n_kv_heads,
+            cfg.head_dim,
+            KvCacheDtype::Q8_0,
+        )
+        .unwrap();
+        let mut sc_st = TransformerScratch::new(&cfg, prompt.len());
+        let mut sc_4t_f16 = TransformerScratch::new(&cfg, prompt.len());
+        let mut sc_4t_q80 = TransformerScratch::new(&cfg, prompt.len());
+        let mut h_st = hidden_ref.clone();
+        let mut h_4t_f16 = hidden_ref.clone();
+        let mut h_4t_q80 = hidden_ref.clone();
+
+        for l in 0..cfg.n_layers {
+            model
+                .reference_layer_fp32(l, &mut hidden_ref, prompt.len(), 0, &mut kv_ref)
+                .unwrap();
+            model
+                .forward_layer(
+                    l,
+                    &mut h_st,
+                    prompt.len(),
+                    0,
+                    &mut kv_st_f16,
+                    &mut sc_st,
+                    None,
+                    None,
+                )
+                .unwrap();
+            model
+                .forward_layer(
+                    l,
+                    &mut h_4t_f16,
+                    prompt.len(),
+                    0,
+                    &mut kv_4t_f16,
+                    &mut sc_4t_f16,
+                    Some(&pool4),
+                    None,
+                )
+                .unwrap();
+            model
+                .forward_layer(
+                    l,
+                    &mut h_4t_q80,
+                    prompt.len(),
+                    0,
+                    &mut kv_4t_q80,
+                    &mut sc_4t_q80,
+                    Some(&pool4),
+                    None,
+                )
+                .unwrap();
+            let s_st = compute_parity_stats(&hidden_ref, &h_st);
+            let s_4f = compute_parity_stats(&hidden_ref, &h_4t_f16);
+            let s_4q = compute_parity_stats(&hidden_ref, &h_4t_q80);
+            let s_last_4f = compute_parity_stats(
+                &hidden_ref[(prompt.len() - 1) * cfg.embed_dim..],
+                &h_4t_f16[(prompt.len() - 1) * cfg.embed_dim..],
+            );
+            eprintln!(
+                "L{:02}: 1T_F16 cos={:.6} max={:.4} | 4T_F16 cos={:.6} max={:.4} last_max={:.4} | 4T_Q80 cos={:.6} max={:.4}",
+                l, s_st.cosine_similarity, s_st.max_abs_err,
+                s_4f.cosine_similarity, s_4f.max_abs_err, s_last_4f.max_abs_err,
+                s_4q.cosine_similarity, s_4q.max_abs_err
+            );
+        }
+
+        let topk = |logits: &[f32]| -> Vec<(usize, f32)> {
+            let mut v: Vec<(usize, f32)> = logits.iter().copied().enumerate().collect();
+            v.sort_by(|a, b| b.1.total_cmp(&a.1));
+            v.truncate(5);
+            v
+        };
+
+        let last_off = (prompt.len() - 1) * cfg.embed_dim;
+        let l_ref0 = model
+            .reference_project_logits_fp32(&hidden_ref[last_off..])
+            .unwrap();
+        let mut l_st0 = vec![0.0f32; cfg.vocab_size];
+        let mut l_4f0 = vec![0.0f32; cfg.vocab_size];
+        let mut l_4q0 = vec![0.0f32; cfg.vocab_size];
+        let mut norm = vec![0.0f32; cfg.embed_dim];
+        for (h, lout, p) in [
+            (&h_st[last_off..], &mut l_st0, None),
+            (&h_4t_f16[last_off..], &mut l_4f0, Some(&pool4)),
+            (&h_4t_q80[last_off..], &mut l_4q0, Some(&pool4)),
+        ] {
+            rmsnorm_into(h, &model.output_norm, cfg.rms_norm_eps, &mut norm).unwrap();
+            model
+                .lm_head
+                .forward::<dyn PrefillGemmBackend>(&norm, 1, lout, p, None, None)
+                .unwrap();
+        }
+        eprintln!("step 0 ref top5  : {:?}", topk(&l_ref0));
+        eprintln!(
+            "step 0 1T_F16    : {:?} cos={:.6}",
+            topk(&l_st0),
+            compute_parity_stats(&l_ref0, &l_st0).cosine_similarity
+        );
+        eprintln!(
+            "step 0 4T_F16    : {:?} cos={:.6}",
+            topk(&l_4f0),
+            compute_parity_stats(&l_ref0, &l_4f0).cosine_similarity
+        );
+        eprintln!(
+            "step 0 4T_Q80    : {:?} cos={:.6}",
+            topk(&l_4q0),
+            compute_parity_stats(&l_ref0, &l_4q0).cosine_similarity
+        );
+
+        // Step through greedy tokens for FP32 ref vs 4T_F16 vs 1T_F16 vs 4T_Q80 (using fresh KV for clean greedy rollout)
+        let rollout = |label: &str, mode: usize| {
+            let mut kvr = Fp32RefKv::new(cfg.n_layers, max_ctx, cfg.n_kv_heads, cfg.head_dim);
+            let mut kva = KvCache::new(
+                cfg.n_layers,
+                max_ctx,
+                cfg.n_kv_heads,
+                cfg.head_dim,
+                if mode == 3 {
+                    KvCacheDtype::Q8_0
+                } else {
+                    KvCacheDtype::F16
+                },
+            )
+            .unwrap();
+            let mut sc = TransformerScratch::new(&cfg, prompt.len());
+            let mut logits = vec![0.0f32; cfg.vocab_size];
+            let p = if mode >= 2 { Some(&pool4) } else { None };
+            let mut gen = Vec::new();
+            let mut logits0 = if mode == 0 {
+                model
+                    .reference_tokens_logits_fp32(&prompt, 0, &mut kvr)
+                    .unwrap()
+            } else {
+                model
+                    .forward_tokens_logits(&prompt, 0, &mut kva, &mut sc, &mut logits, p, None)
+                    .unwrap();
+                logits.clone()
+            };
+            for step in 0..8 {
+                let top = topk(&logits0);
+                let next_tok = top[0].0;
+                gen.push(next_tok);
+                if step < 6 {
+                    eprintln!("{label} step {step} top3: {:?}", &top[..3]);
+                }
+                if mode == 0 {
+                    logits0 = model
+                        .reference_tokens_logits_fp32(&[next_tok], prompt.len() + step, &mut kvr)
+                        .unwrap();
+                } else {
+                    model
+                        .forward_tokens_logits(
+                            &[next_tok],
+                            prompt.len() + step,
+                            &mut kva,
+                            &mut sc,
+                            &mut logits,
+                            p,
+                            None,
+                        )
+                        .unwrap();
+                    logits0.copy_from_slice(&logits);
+                }
+            }
+            eprintln!("{label} gen={gen:?} text={:?}", tok.decode(&gen, false));
+        };
+        rollout("REF_FP32", 0);
+        rollout("1T_F16  ", 1);
+        rollout("4T_F16  ", 2);
+        rollout("4T_Q80  ", 3);
     }
 }

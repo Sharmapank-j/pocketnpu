@@ -65,8 +65,24 @@ impl HcMixWeights {
             } else {
                 // Convert both to F32 row-major cleanly if quant types differ.
                 let mut f32_all = vec![0.0f32; down_rows * hc_dim];
-                let d_rb = d_loc.quant_type.tensor_nbytes(hc_dim as u64).unwrap() as usize;
-                let i_rb = i_loc.quant_type.tensor_nbytes(hc_dim as u64).unwrap() as usize;
+                let d_rb = d_loc
+                    .quant_type
+                    .tensor_nbytes(hc_dim as u64)
+                    .ok_or_else(|| {
+                        OutOfCoreError::MissingTensor(format!(
+                            "{down_only} (unsupported quant {:?})",
+                            d_loc.quant_type
+                        ))
+                    })? as usize;
+                let i_rb = i_loc
+                    .quant_type
+                    .tensor_nbytes(hc_dim as u64)
+                    .ok_or_else(|| {
+                        OutOfCoreError::MissingTensor(format!(
+                            "{inj_only} (unsupported quant {:?})",
+                            i_loc.quant_type
+                        ))
+                    })? as usize;
                 for r in 0..low_rank {
                     dequantize_row_to_f32(
                         d_loc.quant_type,
