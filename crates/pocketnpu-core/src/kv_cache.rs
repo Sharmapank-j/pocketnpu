@@ -73,6 +73,9 @@ pub struct KvCache {
     slot_bytes: usize,
     k_buf: Vec<u8>,
     v_buf: Vec<u8>,
+    k_scales: Vec<f32>,
+    k_mu: Vec<f32>,
+    k_head_scaled: Vec<u8>,
     seq_len: usize,
 }
 
@@ -138,6 +141,19 @@ impl KvCache {
         if let Some((mem, policy)) = gate {
             MappedGgufFile::check_budget(total as u64, mem, policy)?;
         }
+        let scale_len = if dtype == KvCacheDtype::Q8_0 {
+            n_layers
+                .checked_mul(n_kv_heads)
+                .and_then(|n| n.checked_mul(head_dim))
+                .ok_or_else(overflow)?
+        } else {
+            0
+        };
+        let flag_len = if dtype == KvCacheDtype::Q8_0 {
+            n_layers.checked_mul(n_kv_heads).ok_or_else(overflow)?
+        } else {
+            0
+        };
         Ok(Self {
             n_layers,
             max_seq_len,
@@ -147,6 +163,9 @@ impl KvCache {
             slot_bytes,
             k_buf: vec![0u8; buffer_bytes],
             v_buf: vec![0u8; buffer_bytes],
+            k_scales: vec![1.0f32; scale_len],
+            k_mu: vec![0.0f32; scale_len],
+            k_head_scaled: vec![0u8; flag_len],
             seq_len: 0,
         })
     }
@@ -183,6 +202,11 @@ impl KvCache {
     /// Reset active sequence length to 0 without freeing or reallocating backing buffers.
     pub fn reset(&mut self) {
         self.seq_len = 0;
+        if !self.k_scales.is_empty() {
+            self.k_scales.fill(1.0);
+            self.k_mu.fill(0.0);
+            self.k_head_scaled.fill(0);
+        }
     }
 
     /// Advance committed token count after all layers complete for `tokens_added`.
@@ -253,6 +277,30 @@ impl KvCache {
             )));
         }
 
+        if self.dtype == KvCacheDtype::Q8_0 && start_pos == 0 {
+            let head_base = layer * self.n_kv_heads;
+            for kvh in 0..self.n_kv_heads {
+                let hi = head_base + kvh;
+                let s_off = hi * self.head_dim;
+                self.k_head_scaled[hi] = u8::from(calibrate_head_scales(
+                    k,
+                    seq_count,
+                    stride,
+                    kvh * self.head_dim,
+                    self.head_dim,
+                    &mut self.k_scales[s_off..s_off + self.head_dim],
+                    &mut self.k_mu[s_off..s_off + self.head_dim],
+                ));
+            }
+        }
+
+        let mut scaled_stack = [0.0f32; MAX_STACK_HEAD_DIM];
+        let mut scaled_heap =
+            if self.dtype == KvCacheDtype::Q8_0 && self.head_dim > MAX_STACK_HEAD_DIM {
+                vec![0.0f32; self.head_dim]
+            } else {
+                Vec::new()
+            };
         for t in 0..seq_count {
             let pos = start_pos + t;
             let row_base = t * stride;
@@ -261,34 +309,79 @@ impl KvCache {
                 let k_head = &k[src_start..src_start + self.head_dim];
                 let v_head = &v[src_start..src_start + self.head_dim];
                 let off = self.slot_offset(layer, kvh, pos);
-                encode_kv_slot(
-                    self.dtype,
-                    k_head,
-                    &mut self.k_buf[off..off + self.slot_bytes],
-                );
-                encode_kv_slot(
-                    self.dtype,
-                    v_head,
-                    &mut self.v_buf[off..off + self.slot_bytes],
-                );
+                if self.dtype == KvCacheDtype::Q8_0 {
+                    let hi = layer * self.n_kv_heads + kvh;
+                    if self.k_head_scaled[hi] != 0 {
+                        let s_off = hi * self.head_dim;
+                        let tmp: &mut [f32] = if self.head_dim <= MAX_STACK_HEAD_DIM {
+                            &mut scaled_stack[..self.head_dim]
+                        } else {
+                            &mut scaled_heap[..self.head_dim]
+                        };
+                        shift_scale_div_into(
+                            k_head,
+                            &self.k_mu[s_off..s_off + self.head_dim],
+                            &self.k_scales[s_off..s_off + self.head_dim],
+                            tmp,
+                        );
+                        encode_kv_slot(
+                            self.dtype,
+                            tmp,
+                            &mut self.k_buf[off..off + self.slot_bytes],
+                        );
+                    } else {
+                        encode_kv_slot(
+                            self.dtype,
+                            k_head,
+                            &mut self.k_buf[off..off + self.slot_bytes],
+                        );
+                    }
+                    encode_kv_slot(
+                        self.dtype,
+                        v_head,
+                        &mut self.v_buf[off..off + self.slot_bytes],
+                    );
+                } else {
+                    encode_kv_slot(
+                        self.dtype,
+                        k_head,
+                        &mut self.k_buf[off..off + self.slot_bytes],
+                    );
+                    encode_kv_slot(
+                        self.dtype,
+                        v_head,
+                        &mut self.v_buf[off..off + self.slot_bytes],
+                    );
+                }
             }
         }
         Ok(())
     }
 
-    /// Compute the dot product of the first head of the query and one key.
-    /// Panics on an invalid cache coordinate or a short query.
     #[inline]
-    pub fn dot_k(&self, layer: usize, kv_head: usize, pos: usize, q_head: &[f32]) -> f32 {
+    fn k_scales_for(&self, layer: usize, kv_head: usize) -> Option<(&[f32], &[f32])> {
+        if self.dtype != KvCacheDtype::Q8_0 {
+            return None;
+        }
+        let hi = layer * self.n_kv_heads + kv_head;
+        (self.k_head_scaled[hi] != 0).then(|| {
+            let s_off = hi * self.head_dim;
+            (
+                &self.k_scales[s_off..s_off + self.head_dim],
+                &self.k_mu[s_off..s_off + self.head_dim],
+            )
+        })
+    }
+
+    #[inline]
+    fn dot_k_raw(&self, layer: usize, kv_head: usize, pos: usize, q_head: &[f32]) -> f32 {
         let off = self.slot_offset(layer, kv_head, pos);
         let slot = &self.k_buf[off..off + self.slot_bytes];
         dot_kv_slot(self.dtype, slot, &q_head[..self.head_dim], self.head_dim)
     }
 
-    /// Accumulate `weight * V[layer, kv_head, pos]` into `acc[0..head_dim]`.
-    /// Panics on an invalid cache coordinate or a short accumulator.
     #[inline]
-    pub fn accum_v(&self, layer: usize, kv_head: usize, pos: usize, weight: f32, acc: &mut [f32]) {
+    fn accum_v_raw(&self, layer: usize, kv_head: usize, pos: usize, weight: f32, acc: &mut [f32]) {
         let off = self.slot_offset(layer, kv_head, pos);
         let slot = &self.v_buf[off..off + self.slot_bytes];
         accum_kv_slot(
@@ -300,6 +393,32 @@ impl KvCache {
         );
     }
 
+    /// Compute the dot product of the first head of the query and one key.
+    /// Panics on an invalid cache coordinate or a short query.
+    #[inline]
+    pub fn dot_k(&self, layer: usize, kv_head: usize, pos: usize, q_head: &[f32]) -> f32 {
+        if let Some((scales, mu)) = self.k_scales_for(layer, kv_head) {
+            let bias = f32_dot_row(&q_head[..self.head_dim], mu);
+            if self.head_dim <= MAX_STACK_HEAD_DIM {
+                let mut q_scaled = [0.0f32; MAX_STACK_HEAD_DIM];
+                let q_slice = &mut q_scaled[..self.head_dim];
+                scale_mul_into(&q_head[..self.head_dim], scales, q_slice);
+                return self.dot_k_raw(layer, kv_head, pos, q_slice) + bias;
+            }
+            let mut q_scaled = vec![0.0f32; self.head_dim];
+            scale_mul_into(&q_head[..self.head_dim], scales, &mut q_scaled);
+            return self.dot_k_raw(layer, kv_head, pos, &q_scaled) + bias;
+        }
+        self.dot_k_raw(layer, kv_head, pos, q_head)
+    }
+
+    /// Accumulate `weight * V[layer, kv_head, pos]` into `acc[0..head_dim]`.
+    /// Panics on an invalid cache coordinate or a short accumulator.
+    #[inline]
+    pub fn accum_v(&self, layer: usize, kv_head: usize, pos: usize, weight: f32, acc: &mut [f32]) {
+        self.accum_v_raw(layer, kv_head, pos, weight, acc);
+    }
+
     /// Read and dequantize one cached K vector into `out[0..head_dim]`.
     pub fn read_k_f32(&self, layer: usize, kv_head: usize, pos: usize, out: &mut [f32]) {
         let off = self.slot_offset(layer, kv_head, pos);
@@ -308,6 +427,9 @@ impl KvCache {
             &self.k_buf[off..off + self.slot_bytes],
             &mut out[..self.head_dim],
         );
+        if let Some((scales, mu)) = self.k_scales_for(layer, kv_head) {
+            scale_mul_add_inplace(&mut out[..self.head_dim], scales, mu);
+        }
     }
 
     /// Read and dequantize one cached V vector into `out[0..head_dim]`.
@@ -318,6 +440,125 @@ impl KvCache {
             &self.v_buf[off..off + self.slot_bytes],
             &mut out[..self.head_dim],
         );
+    }
+}
+
+/// Calibrate per-channel SmoothQuant-style KV scales and DC bias `mu_out`
+/// for constant-bias outlier channels when a head exhibits extreme channel imbalance.
+/// Returns `false` (leaving `scales_out` = 1.0, `mu_out` = 0.0) when balanced.
+fn calibrate_head_scales(
+    data: &[f32],
+    seq_count: usize,
+    stride: usize,
+    head_off: usize,
+    head_dim: usize,
+    scales_out: &mut [f32],
+    mu_out: &mut [f32],
+) -> bool {
+    let mut mins_stack = [f32::INFINITY; MAX_STACK_HEAD_DIM];
+    let mut maxs_stack = [f32::NEG_INFINITY; MAX_STACK_HEAD_DIM];
+    let mut mins_heap = if head_dim > MAX_STACK_HEAD_DIM {
+        vec![f32::INFINITY; head_dim]
+    } else {
+        Vec::new()
+    };
+    let mut maxs_heap = if head_dim > MAX_STACK_HEAD_DIM {
+        vec![f32::NEG_INFINITY; head_dim]
+    } else {
+        Vec::new()
+    };
+    let mins: &mut [f32] = if head_dim <= MAX_STACK_HEAD_DIM {
+        &mut mins_stack[..head_dim]
+    } else {
+        &mut mins_heap
+    };
+    let maxs: &mut [f32] = if head_dim <= MAX_STACK_HEAD_DIM {
+        &mut maxs_stack[..head_dim]
+    } else {
+        &mut maxs_heap
+    };
+    for t in 0..seq_count {
+        let row = &data[t * stride + head_off..t * stride + head_off + head_dim];
+        for ((mn, mx), &v) in mins.iter_mut().zip(maxs.iter_mut()).zip(row.iter()) {
+            if v < *mn {
+                *mn = v;
+            }
+            if v > *mx {
+                *mx = v;
+            }
+        }
+    }
+    for ((sc, &mn), &mx) in scales_out.iter_mut().zip(mins.iter()).zip(maxs.iter()) {
+        *sc = mn.abs().max(mx.abs());
+    }
+    let mut stack_sorted = [0.0f32; MAX_STACK_HEAD_DIM];
+    let mut heap_sorted = if head_dim > MAX_STACK_HEAD_DIM {
+        scales_out.to_vec()
+    } else {
+        Vec::new()
+    };
+    let sorted: &mut [f32] = if head_dim <= MAX_STACK_HEAD_DIM {
+        let s = &mut stack_sorted[..head_dim];
+        s.copy_from_slice(scales_out);
+        s
+    } else {
+        &mut heap_sorted
+    };
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let med = sorted[head_dim / 2];
+    let p75 = sorted[(head_dim * 3 / 4).min(head_dim - 1)];
+    let global_max = sorted[head_dim - 1];
+    if global_max == 0.0 || global_max <= 3.0 * p75 {
+        scales_out.fill(1.0);
+        mu_out.fill(0.0);
+        return false;
+    }
+    let floor = if med > 0.0 {
+        med * if seq_count >= 2 { 0.1 } else { 0.25 }
+    } else {
+        (global_max * 0.05).max(1e-6)
+    };
+    mu_out.fill(0.0);
+    for d in 0..head_dim {
+        if seq_count >= 4 {
+            let mid = 0.5 * (mins[d] + maxs[d]);
+            let span = maxs[d] - mins[d];
+            if mid.abs() > 2.0 * med && span < 0.5 * mid.abs() {
+                mu_out[d] = mid;
+                scales_out[d] = span.max(floor);
+                continue;
+            }
+        }
+        if scales_out[d] < floor {
+            scales_out[d] = floor;
+        }
+    }
+    true
+}
+
+#[inline]
+fn shift_scale_div_into(src: &[f32], mu: &[f32], scales: &[f32], dst: &mut [f32]) {
+    for (((d, &v), &m), &s) in dst
+        .iter_mut()
+        .zip(src.iter())
+        .zip(mu.iter())
+        .zip(scales.iter())
+    {
+        *d = (v - m) / s;
+    }
+}
+
+#[inline]
+fn scale_mul_into(src: &[f32], scales: &[f32], dst: &mut [f32]) {
+    for ((d, &v), &s) in dst.iter_mut().zip(src.iter()).zip(scales.iter()) {
+        *d = v * s;
+    }
+}
+
+#[inline]
+fn scale_mul_add_inplace(buf: &mut [f32], scales: &[f32], mu: &[f32]) {
+    for ((v, &s), &m) in buf.iter_mut().zip(scales.iter()).zip(mu.iter()) {
+        *v = *v * s + m;
     }
 }
 
@@ -343,18 +584,20 @@ fn encode_kv_slot(dtype: KvCacheDtype, src: &[f32], dst: &mut [u8]) {
                     }
                 }
                 let d = amax / 127.0f32;
-                let id = if d > 0.0 { 1.0f32 / d } else { 0.0 };
+                let d_bits = f32_to_f16(d);
+                let d_q = f16_to_f32(d_bits);
+                let id = if d_q > 0.0 { 1.0f32 / d_q } else { 0.0 };
                 let out_blk = &mut dst[b * 34..(b + 1) * 34];
-                let d_bits = f32_to_f16(d).to_le_bytes();
-                out_blk[0] = d_bits[0];
-                out_blk[1] = d_bits[1];
+                let d_bytes = d_bits.to_le_bytes();
+                out_blk[0] = d_bytes[0];
+                out_blk[1] = d_bytes[1];
                 for j in 0..32 {
                     let v = if start + j < src.len() {
                         src[start + j]
                     } else {
                         0.0
                     };
-                    let q = (v * id).round().clamp(-127.0, 127.0) as i8;
+                    let q = (v * id).round_ties_even().clamp(-127.0, 127.0) as i8;
                     out_blk[2 + j] = q as u8;
                 }
             }
@@ -1072,6 +1315,33 @@ pub(crate) fn tiled_gqa_attention_weighted(
     pool: Option<&ClusterPool>,
     core_weights: Option<&[u32]>,
 ) -> Result<(), KvCacheError> {
+    attention_with_fresh_kv(
+        kv,
+        layer,
+        q,
+        start_pos,
+        m_rows,
+        n_heads,
+        out,
+        pool,
+        core_weights,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_with_fresh_kv(
+    kv: &KvCache,
+    layer: usize,
+    q: &[f32],
+    start_pos: usize,
+    m_rows: usize,
+    n_heads: usize,
+    out: &mut [f32],
+    pool: Option<&ClusterPool>,
+    core_weights: Option<&[u32]>,
+    fresh: Option<(&[f32], &[f32])>,
+) -> Result<(), KvCacheError> {
     let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::Attn);
     if m_rows == 0 {
         return Ok(());
@@ -1108,6 +1378,14 @@ pub(crate) fn tiled_gqa_attention_weighted(
         )));
     }
 
+    // The current batch is still available before compression. Previous
+    // positions always use the serialized cache, including resumed turns.
+    if let Some((keys, values)) = fresh {
+        let n = m_rows * n_kv_heads * head_dim;
+        if kv.dtype != KvCacheDtype::Q8_0 || keys.len() != n || values.len() != n {
+            return Err(KvCacheError::InvalidShape("invalid fresh KV batch".into()));
+        }
+    }
     let group_size = n_heads / n_kv_heads;
     let attn_scale = 1.0f32 / (head_dim as f32).sqrt();
     let total_heads = m_rows * n_heads;
@@ -1179,11 +1457,35 @@ pub(crate) fn tiled_gqa_attention_weighted(
                 }
                 t_start = causal_limit;
             }
-            while t_start < causal_limit {
-                let tile_len = (causal_limit - t_start).min(KV_TILE);
+            let mut q_scaled_stack = [0.0f32; MAX_STACK_HEAD_DIM];
+            let mut q_scaled_heap = if head_dim > MAX_STACK_HEAD_DIM {
+                vec![0.0f32; head_dim]
+            } else {
+                Vec::new()
+            };
+            let (q_cached, q_dot_mu): (&[f32], f32) =
+                if let Some((scales, mu)) = kv.k_scales_for(layer, kvh) {
+                    let dst: &mut [f32] = if head_dim <= MAX_STACK_HEAD_DIM {
+                        &mut q_scaled_stack[..head_dim]
+                    } else {
+                        &mut q_scaled_heap
+                    };
+                    scale_mul_into(q_vec, scales, dst);
+                    (dst, f32_dot_row(q_vec, mu))
+                } else {
+                    (q_vec, 0.0)
+                };
+            let cached_end = if fresh.is_some() {
+                start_pos.min(causal_limit)
+            } else {
+                causal_limit
+            };
+            while t_start < cached_end {
+                let tile_len = (cached_end - t_start).min(KV_TILE);
                 let mut tile_max = f32::NEG_INFINITY;
                 for (offset, slot) in scores[..tile_len].iter_mut().enumerate() {
-                    let s = kv.dot_k(layer, kvh, t_start + offset, q_vec) * attn_scale;
+                    let pos = t_start + offset;
+                    let s = (kv.dot_k_raw(layer, kvh, pos, q_cached) + q_dot_mu) * attn_scale;
                     *slot = s;
                     if s > tile_max {
                         tile_max = s;
@@ -1204,7 +1506,57 @@ pub(crate) fn tiled_gqa_attention_weighted(
                 for (offset, &s) in scores[..tile_len].iter().enumerate() {
                     let p = (s - new_m).exp();
                     tile_l += p;
-                    kv.accum_v(layer, kvh, t_start + offset, p, acc);
+                    kv.accum_v_raw(layer, kvh, t_start + offset, p, acc);
+                }
+                running_l = running_l * alpha + tile_l;
+                running_m = new_m;
+                t_start += tile_len;
+            }
+            while t_start < causal_limit {
+                let tile_len = (causal_limit - t_start).min(KV_TILE);
+                let mut tile_max = f32::NEG_INFINITY;
+                for (offset, slot) in scores[..tile_len].iter_mut().enumerate() {
+                    let pos = t_start + offset;
+                    let dot = if let Some((keys, _)) = fresh.filter(|_| pos >= start_pos) {
+                        let index = ((pos - start_pos) * n_kv_heads + kvh) * head_dim;
+                        keys[index..index + head_dim]
+                            .iter()
+                            .zip(q_vec)
+                            .map(|(a, b)| a * b)
+                            .sum()
+                    } else {
+                        kv.dot_k(layer, kvh, pos, q_vec)
+                    };
+                    let s = dot * attn_scale;
+                    *slot = s;
+                    if s > tile_max {
+                        tile_max = s;
+                    }
+                }
+                let new_m = running_m.max(tile_max);
+                let alpha = if running_l > 0.0 {
+                    (running_m - new_m).exp()
+                } else {
+                    0.0
+                };
+                if alpha != 1.0 {
+                    for a in acc.iter_mut() {
+                        *a *= alpha;
+                    }
+                }
+                let mut tile_l = 0.0f32;
+                for (offset, &s) in scores[..tile_len].iter().enumerate() {
+                    let p = (s - new_m).exp();
+                    tile_l += p;
+                    let pos = t_start + offset;
+                    if let Some((_, values)) = fresh.filter(|_| pos >= start_pos) {
+                        let index = ((pos - start_pos) * n_kv_heads + kvh) * head_dim;
+                        for (a, v) in acc.iter_mut().zip(&values[index..index + head_dim]) {
+                            *a += p * v;
+                        }
+                    } else {
+                        kv.accum_v(layer, kvh, pos, p, acc);
+                    }
                 }
                 running_l = running_l * alpha + tile_l;
                 running_m = new_m;
@@ -1523,6 +1875,54 @@ mod tests {
     use crate::ops::softmax_inplace;
 
     #[test]
+    fn fresh_attention_keeps_cached_prefix_and_causal_group_boundaries() {
+        let mut kv = KvCache::new(1, 68, 2, 2, KvCacheDtype::Q8_0).unwrap();
+        let zeros = vec![0.0; 68 * 4];
+        // The prefix ends just before a tile boundary. Values in the
+        // compressed suffix intentionally differ from the live projection.
+        kv.append_kv(0, 0, 68, &zeros, &zeros).unwrap();
+        let keys = [0.0; 12];
+        let vals = [1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11., 12.];
+        let mut out = [0.; 24];
+        let q = [0.; 24];
+        attention_with_fresh_kv(
+            &kv,
+            0,
+            &q,
+            63,
+            3,
+            4,
+            &mut out,
+            None,
+            None,
+            Some((&keys, &vals)),
+        )
+        .unwrap();
+        for m in 0..3 {
+            for h in 0..4 {
+                for d in 0..2 {
+                    let want = (0..=m).map(|t| vals[4 * t + 2 * (h / 2) + d]).sum::<f32>()
+                        / (64 + m) as f32;
+                    assert!((out[8 * m + 2 * h + d] - want).abs() < 1e-6);
+                }
+            }
+        }
+        assert!(attention_with_fresh_kv(
+            &kv,
+            0,
+            &q,
+            63,
+            3,
+            4,
+            &mut out,
+            None,
+            None,
+            Some((&keys[..11], &vals))
+        )
+        .is_err());
+    }
+
+    #[test]
     fn cache_shape_is_checked_before_budget_and_allocation() {
         let mut mem = pocketnpu_hw::memory::parse_meminfo("");
         mem.safe_model_budget_kib = 2;
@@ -1766,5 +2166,118 @@ mod tests {
                 decode_stats.cosine_similarity
             );
         }
+    }
+
+    #[test]
+    fn q8_0_outlier_keys_preserve_attention_and_dot_parity() {
+        let n_layers = 1;
+        let seq_len = 140;
+        let n_heads = 8;
+        let n_kv_heads = 2;
+        let head_dim = 64;
+
+        let mut k_seq = vec![0.0f32; seq_len * n_kv_heads * head_dim];
+        let mut v_seq = vec![0.0f32; seq_len * n_kv_heads * head_dim];
+        for t in 0..seq_len {
+            for h in 0..n_kv_heads {
+                let base = (t * n_kv_heads + h) * head_dim;
+                for d in 0..head_dim {
+                    k_seq[base + d] = ((((t * 31 + h * 17 + d * 13) % 41) as f32) - 20.0) * 0.08;
+                    v_seq[base + d] = ((((t * 19 + h * 23 + d * 7) % 37) as f32) - 18.0) * 0.07;
+                }
+                // Inject Qwen-style near-constant DC outlier channels and one oscillatory outlier channel.
+                k_seq[base + 29] = 112.0 + ((t % 11) as f32 - 5.0) * 0.18;
+                k_seq[base + 31] = -121.0 + ((t % 7) as f32 - 3.0) * 0.15;
+                k_seq[base + 62] = -130.0 + ((t % 9) as f32 - 4.0) * 0.12;
+                k_seq[base + 63] = if t % 2 == 0 { 68.0 } else { -68.0 };
+            }
+        }
+        let q_seq: Vec<f32> = (0..seq_len * n_heads * head_dim)
+            .map(|i| {
+                let d = i % head_dim;
+                let base = (((i * 29) % 43) as f32 - 21.0) * 0.05;
+                if matches!(d, 29 | 31 | 62 | 63) {
+                    base * 0.04
+                } else {
+                    base
+                }
+            })
+            .collect();
+
+        let ref_prefill = naive_causal_attention_ref(
+            &q_seq, &k_seq, &v_seq, seq_len, 0, n_heads, n_kv_heads, head_dim,
+        );
+        let mut cache =
+            KvCache::new(n_layers, 256, n_kv_heads, head_dim, KvCacheDtype::Q8_0).unwrap();
+        let prefix = 97;
+        cache
+            .append_kv(
+                0,
+                0,
+                prefix,
+                &k_seq[..prefix * n_kv_heads * head_dim],
+                &v_seq[..prefix * n_kv_heads * head_dim],
+            )
+            .unwrap();
+        for t in prefix..seq_len {
+            let off = t * n_kv_heads * head_dim;
+            cache
+                .append_kv(
+                    0,
+                    t,
+                    1,
+                    &k_seq[off..off + n_kv_heads * head_dim],
+                    &v_seq[off..off + n_kv_heads * head_dim],
+                )
+                .unwrap();
+        }
+        assert_ne!(
+            cache.k_head_scaled[0], 0,
+            "expected outlier key calibration"
+        );
+
+        // Verify raw key reconstruction and direct dot_k parity.
+        let mut rec_k = vec![0.0f32; head_dim];
+        cache.read_k_f32(0, 0, seq_len - 1, &mut rec_k);
+        let orig_off = (seq_len - 1) * n_kv_heads * head_dim;
+        assert!(
+            compute_parity_stats(&k_seq[orig_off..orig_off + head_dim], &rec_k).cosine_similarity
+                > 0.99999
+        );
+        let q_last = &q_seq[(seq_len - 1) * n_heads * head_dim..][..head_dim];
+        let dot_ref: f32 = q_last
+            .iter()
+            .zip(&k_seq[orig_off..orig_off + head_dim])
+            .map(|(a, b)| a * b)
+            .sum();
+        assert!((cache.dot_k(0, 0, seq_len - 1, q_last) - dot_ref).abs() < 0.15);
+
+        let mut out_decode = vec![0.0f32; n_heads * head_dim];
+        tiled_gqa_attention(
+            &cache,
+            0,
+            &q_seq[(seq_len - 1) * n_heads * head_dim..],
+            seq_len - 1,
+            1,
+            n_heads,
+            &mut out_decode,
+            None,
+        )
+        .unwrap();
+        let decode_stats = compute_parity_stats(
+            &ref_prefill[(seq_len - 1) * n_heads * head_dim..],
+            &out_decode,
+        );
+        assert!(
+            decode_stats.cosine_similarity > 0.99999,
+            "outlier decode Q8_0 cosine={}",
+            decode_stats.cosine_similarity
+        );
+
+        // Resetting clears scaling metadata for subsequent balanced inputs.
+        cache.reset();
+        let balanced = vec![0.5f32; 8 * n_kv_heads * head_dim];
+        cache.append_kv(0, 0, 8, &balanced, &balanced).unwrap();
+        assert_eq!(cache.k_head_scaled[0], 0);
     }
 }

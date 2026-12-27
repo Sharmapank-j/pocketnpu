@@ -15,7 +15,7 @@ use crate::kernels::{
     quantize_row_to_gguf_q5_k, quantize_row_to_gguf_q6_k, quantize_row_to_gguf_q8_0,
     quantized_gemm_batch_shared, ActivationScratch, FusedProjection, KernelError,
 };
-use crate::kv_cache::{tiled_gqa_attention_weighted, KvCache, KvCacheError};
+use crate::kv_cache::{KvCache, KvCacheError};
 use crate::loader::{LoaderError, MappedGgufFile, MemoryGatePolicy};
 use crate::memory::KvCacheDtype;
 use crate::ops::{
@@ -127,6 +127,7 @@ struct PackedWeightView<'a> {
 pub(crate) struct DecodeTiles(Vec<Option<crate::kernels::stripes::Stripes>>);
 
 struct LinearWeight<'a> {
+    precise_q8: bool,
     #[cfg(target_arch = "aarch64")]
     stripes: std::sync::OnceLock<crate::kernels::stripes::Stripes>,
     quant: QuantType,
@@ -181,12 +182,104 @@ impl<'a> LinearWeight<'a> {
         Ok(Self {
             #[cfg(target_arch = "aarch64")]
             stripes: Default::default(),
+            precise_q8: false,
             quant: view.quant_type,
             raw_bytes: view.bytes,
             rows: expected_rows,
             cols: expected_cols,
             packed,
         })
+    }
+
+    fn forward_q8_f32(
+        &self,
+        x: &[f32],
+        tokens: usize,
+        out: &mut [f32],
+        pool: Option<&ClusterPool>,
+    ) -> Result<(), TransformerError> {
+        let cols = self.cols;
+        let rows = self.rows;
+        let row_bytes = cols.div_ceil(32).saturating_mul(34);
+        if self.quant != QuantType::Q8_0
+            || cols == 0
+            || rows == 0
+            || !cols.is_multiple_of(32)
+            || x.len() / cols < tokens
+            || out.len() / rows < tokens
+            || self.raw_bytes.len() / row_bytes < rows
+        {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "Q8_0 projection".into(),
+                expected: format!("{rows} x {cols}"),
+                actual: format!("{} bytes", self.raw_bytes.len()),
+            });
+        }
+        let addr = out.as_mut_ptr() as usize;
+        let job = |_: usize, range: std::ops::Range<usize>| {
+            // Decode consumes each weight once. Keep the promoted values
+            // in registers instead of writing and rereading a full row.
+            if tokens == 1 {
+                for r in range {
+                    let row = &self.raw_bytes[r * row_bytes..(r + 1) * row_bytes];
+                    let mut acc = [0f32; 16];
+                    for (raw, act) in row.as_chunks::<34>().0.iter().zip(x.as_chunks::<32>().0) {
+                        let scale =
+                            crate::kernels::f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+                        for part in 0..2 {
+                            for (i, lane) in acc.iter_mut().enumerate() {
+                                let j = 16 * part + i;
+                                *lane += (scale * (raw[j + 2] as i8 as f32)) * act[j];
+                            }
+                        }
+                    }
+                    // SAFETY: disjoint rows, with one checked output per row.
+                    unsafe {
+                        (addr as *mut f32).add(r).write(acc.iter().sum());
+                    }
+                }
+                return;
+            }
+            let mut decoded = vec![0.0f32; cols];
+            for r in range {
+                let row = &self.raw_bytes[r * row_bytes..(r + 1) * row_bytes];
+                for (raw, dst) in row
+                    .as_chunks::<34>()
+                    .0
+                    .iter()
+                    .zip(decoded.as_chunks_mut::<32>().0)
+                {
+                    let scale = crate::kernels::f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+                    for i in 0..32 {
+                        dst[i] = scale * (raw[2 + i] as i8 as f32);
+                    }
+                }
+                for (m, act) in x.chunks_exact(cols).take(tokens).enumerate() {
+                    let mut acc = [0.0f32; 16];
+                    for (w, a) in decoded
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .zip(act.as_chunks::<16>().0)
+                    {
+                        for i in 0..16 {
+                            acc[i] += w[i] * a[i];
+                        }
+                    }
+                    // SAFETY: each synchronous worker owns disjoint output
+                    // columns in every row. Capacity was checked above.
+                    unsafe {
+                        (addr as *mut f32).add(m * rows + r).write(acc.iter().sum());
+                    }
+                }
+            }
+        };
+        if let Some(p) = pool {
+            p.execute_dynamic_aligned(rows, 8, job);
+        } else {
+            job(0, 0..rows);
+        }
+        Ok(())
     }
 
     fn as_fused<'s>(&'s self, out_m: &'s mut [f32]) -> FusedProjection<'s> {
@@ -272,6 +365,9 @@ impl<'a> LinearWeight<'a> {
                     return Ok(());
                 }
             }
+        }
+        if self.precise_q8 {
+            return self.forward_q8_f32(act_m, m_rows, out_m, pool);
         }
         let mut fused = [self.as_fused(out_m)];
         quantized_gemm_batch_shared(
@@ -376,6 +472,12 @@ fn forward_pair_or_triple<B: PrefillGemmBackend + ?Sized>(
                 }
             }
         }
+    }
+    if !weights.is_empty() && weights.len() == outs.len() && weights.iter().all(|w| w.precise_q8) {
+        for (w, o) in weights.iter().zip(outs) {
+            w.forward_q8_f32(act_m, m_rows, o, pool)?;
+        }
+        return Ok(());
     }
     match (weights, outs) {
         ([w0], [o0]) => {
@@ -679,13 +781,38 @@ impl<'a> TransformerModel<'a> {
         } else {
             "token_embd.weight"
         };
-        let lm_head = LinearWeight::bind(
+        let mut lm_head = LinearWeight::bind(
             gguf,
             active_pack,
             lm_name,
             config.vocab_size,
             config.embed_dim,
         )?;
+        // A dense Q8 model already quantizes the weights. Avoid quantizing
+        // activations a second time in its precision path.
+        if config.arch == "qwen2"
+            && lm_head.quant == QuantType::Q8_0
+            && layers.iter().all(|l| {
+                [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]
+                    .iter()
+                    .all(|w| w.quant == QuantType::Q8_0)
+            })
+        {
+            for l in &mut layers {
+                for w in [
+                    &mut l.wq,
+                    &mut l.wk,
+                    &mut l.wv,
+                    &mut l.wo,
+                    &mut l.w_gate,
+                    &mut l.w_up,
+                    &mut l.w_down,
+                ] {
+                    w.precise_q8 = true;
+                }
+            }
+            lm_head.precise_q8 = true;
+        }
         if lm_head.packed.is_some() {
             packed_count += 1;
         }
@@ -1027,7 +1154,7 @@ impl<'a> TransformerModel<'a> {
 
         kv.append_kv(layer_idx, start_pos, m_rows, k, v)?;
         let attn_out = &mut scratch.attn_out[..q_len];
-        tiled_gqa_attention_weighted(
+        crate::kv_cache::attention_with_fresh_kv(
             kv,
             layer_idx,
             q,
@@ -1037,6 +1164,7 @@ impl<'a> TransformerModel<'a> {
             attn_out,
             elem_pool,
             elem_weights,
+            (layer.wq.precise_q8 && kv.dtype() == KvCacheDtype::Q8_0).then_some((k, v)),
         )?;
 
         let proj = &mut scratch.proj[..m_rows * d];
@@ -3059,19 +3187,44 @@ mod tests {
     }
 
     #[test]
+    fn dense_q8_projection_keeps_fractional_activations_and_checks_geometry() {
+        let weights = (0..7 * 64)
+            .map(|i| ((i * 127 % 83) as f32 - 41.) / 64.)
+            .collect::<Vec<_>>();
+        let bytes = quantize_row_to_gguf_q8_0(&weights);
+        let mut w = LinearWeight {
+            #[cfg(target_arch = "aarch64")]
+            stripes: Default::default(),
+            precise_q8: true,
+            quant: QuantType::Q8_0,
+            raw_bytes: &bytes,
+            rows: 7,
+            cols: 64,
+            packed: None,
+        };
+        let x = (0..64 * 3)
+            .map(|i| ((i * 17 % 93) as f32 - 46.) / 47.)
+            .collect::<Vec<_>>();
+        let pool = ClusterPool::new(&[0, 1]);
+        for n in [1, 3] {
+            let expected = dequant_linear_ref(&w, &x, n).unwrap();
+            let mut out = vec![f32::NAN; 7 * n];
+            w.forward_q8_f32(&x, n, &mut out, Some(&pool)).unwrap();
+            for (a, b) in out.iter().zip(expected) {
+                assert!((a - b).abs() < 1e-5);
+            }
+        }
+        assert!(w.forward_q8_f32(&x, 3, &mut [0.; 20], None).is_err());
+        w.raw_bytes = &bytes[..bytes.len() - 1];
+        assert!(w.forward_q8_f32(&x, 1, &mut [0.; 7], None).is_err());
+    }
+
+    #[test]
     #[ignore = "requires POCKETNPU_TEST_QWEN25_Q8 pointing to Qwen2.5-0.5B Q8_0 GGUF"]
     fn diag_qwen25_q8_0_reference_parity() {
-        let Some(model_path_os) = std::env::var_os("POCKETNPU_TEST_QWEN25_Q8") else {
-            return;
-        };
-        let model_path_buf = Path::new(&model_path_os);
-        let Some(model_path) = model_path_buf.to_str() else {
-            return;
-        };
-        if !model_path_buf.exists() {
-            eprintln!("skipping missing model {model_path}");
-            return;
-        }
+        let path =
+            std::env::var("POCKETNPU_TEST_QWEN25_Q8").expect("provide a Qwen2.5-0.5B Q8_0 GGUF");
+        let model_path = path.as_str();
         let hw = HardwareProfile::collect();
         let mapped = MappedGgufFile::open(model_path, &hw.memory, MemoryGatePolicy::Safe).unwrap();
         let model = TransformerModel::bind(&mapped, None).unwrap();
@@ -3079,6 +3232,10 @@ mod tests {
         let mut reader = std::io::BufReader::new(fs::File::open(model_path).unwrap());
         let tok_data = crate::gguf::parse_gguf_tokenizer_reader(&mut reader).unwrap();
         let tok = crate::tokenizer::Tokenizer::from_gguf_data(&tok_data).unwrap();
+        assert!(
+            model.lm_head.precise_q8,
+            "expected a dense Qwen2 Q8_0 checkpoint"
+        );
         let prompt_str = "Read the following fictional hospital operations note. At 08:00 each morning, the North Clinic counts supplies in three rooms. Room One has 24 unopened boxes, Room Two has 18, and Room Three has 31. The team moves 7 boxes from Room Three to Room One, then logs every transfer in a shared inventory spreadsheet. No patient records are involved. Summarize the changes in three short points, then give the final total.";
         let prompt = tok.encode(prompt_str, false);
         eprintln!(
@@ -3229,6 +3386,96 @@ mod tests {
             compute_parity_stats(&l_ref0, &l_4q0).cosine_similarity
         );
 
+        // Phase 1 fixed-prefix per-layer parity check at decode positions +1..+3 (token pos 97..99)
+        {
+            let fixed_prefix = [715usize, 16, 13];
+            let mut h_r = vec![0.0f32; cfg.embed_dim];
+            let mut h_f = vec![0.0f32; cfg.embed_dim];
+            let mut h_q = vec![0.0f32; cfg.embed_dim];
+            for (step_idx, &tok_id) in fixed_prefix.iter().enumerate() {
+                let pos = prompt.len() + step_idx;
+                model.lookup_token(tok_id, &mut h_r).unwrap();
+                h_f.copy_from_slice(&h_r);
+                h_q.copy_from_slice(&h_r);
+                for l in 0..cfg.n_layers {
+                    model
+                        .reference_layer_fp32(l, &mut h_r, 1, pos, &mut kv_ref)
+                        .unwrap();
+                    model
+                        .forward_layer(
+                            l,
+                            &mut h_f,
+                            1,
+                            pos,
+                            &mut kv_4t_f16,
+                            &mut sc_4t_f16,
+                            Some(&pool4),
+                            None,
+                        )
+                        .unwrap();
+                    model
+                        .forward_layer(
+                            l,
+                            &mut h_q,
+                            1,
+                            pos,
+                            &mut kv_4t_q80,
+                            &mut sc_4t_q80,
+                            Some(&pool4),
+                            None,
+                        )
+                        .unwrap();
+                    if step_idx == 2 && (l == 0 || l == cfg.n_layers - 1) {
+                        let sf = compute_parity_stats(&h_r, &h_f);
+                        let sq = compute_parity_stats(&h_r, &h_q);
+                        eprintln!(
+                            "fixed step3 L{l:02}: F16 cos={:.6} max={:.4} | Q80 cos={:.6} max={:.4}",
+                            sf.cosine_similarity, sf.max_abs_err, sq.cosine_similarity, sq.max_abs_err
+                        );
+                        assert!(
+                            sf.cosine_similarity > 0.99999,
+                            "F16 L{l:02} cos={}",
+                            sf.cosine_similarity
+                        );
+                        assert!(
+                            sq.cosine_similarity > 0.9999,
+                            "Q80 L{l:02} cos={}",
+                            sq.cosine_similarity
+                        );
+                    }
+                }
+                kv_4t_f16.set_seq_len(pos + 1).unwrap();
+                kv_4t_q80.set_seq_len(pos + 1).unwrap();
+                let l_ref_s = model.reference_project_logits_fp32(&h_r).unwrap();
+                let mut l_f_s = vec![0.0f32; cfg.vocab_size];
+                let mut l_q_s = vec![0.0f32; cfg.vocab_size];
+                let mut norm_s = vec![0.0f32; cfg.embed_dim];
+                for (h, lout) in [(&h_f, &mut l_f_s), (&h_q, &mut l_q_s)] {
+                    rmsnorm_into(h, &model.output_norm, cfg.rms_norm_eps, &mut norm_s).unwrap();
+                    model
+                        .lm_head
+                        .forward::<dyn PrefillGemmBackend>(
+                            &norm_s,
+                            1,
+                            lout,
+                            Some(&pool4),
+                            None,
+                            None,
+                        )
+                        .unwrap();
+                }
+                let q_cos = compute_parity_stats(&l_ref_s, &l_q_s).cosine_similarity;
+                eprintln!(
+                    "fixed step {} (pos={pos}): ref={:?} | F16={:?} | Q80={:?} (q_cos={q_cos:.6})",
+                    step_idx + 1,
+                    &topk(&l_ref_s)[..3],
+                    &topk(&l_f_s)[..3],
+                    &topk(&l_q_s)[..3],
+                );
+                assert!(q_cos > 0.9999, "step {} logit q_cos={q_cos}", step_idx + 1);
+            }
+        }
+
         // Step through greedy tokens for FP32 ref vs 4T_F16 vs 1T_F16 vs 4T_Q80 (using fresh KV for clean greedy rollout)
         let rollout = |label: &str, mode: usize| {
             let mut kvr = Fp32RefKv::new(cfg.n_layers, max_ctx, cfg.n_kv_heads, cfg.head_dim);
@@ -3285,10 +3532,14 @@ mod tests {
                 }
             }
             eprintln!("{label} gen={gen:?} text={:?}", tok.decode(&gen, false));
+            gen
         };
-        rollout("REF_FP32", 0);
-        rollout("1T_F16  ", 1);
-        rollout("4T_F16  ", 2);
-        rollout("4T_Q80  ", 3);
+        let expected = rollout("REF_FP32", 0);
+        let single = rollout("1T_F16  ", 1);
+        let multi = rollout("4T_F16  ", 2);
+        let quantized = rollout("4T_Q80  ", 3);
+        assert_eq!(single, expected, "single-thread F16 divergence");
+        assert_eq!(multi, expected, "four-thread F16 divergence");
+        assert_eq!(quantized, expected, "four-thread Q8 divergence");
     }
 }
