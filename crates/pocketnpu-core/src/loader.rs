@@ -189,8 +189,20 @@ impl MappingBacking {
     }
 }
 
+/// Identifies a live mapping without scanning its weights. The token survives
+/// the mapping if a caller keeps a session, so its address cannot be recycled.
+#[derive(Clone)]
+pub(crate) struct MappingKey(std::sync::Arc<()>);
+
+impl PartialEq for MappingKey {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// OOM-gated, zero-copy memory-mapped GGUF model file.
 pub struct MappedGgufFile {
+    pub(crate) session_key: MappingKey,
     fingerprint: std::sync::OnceLock<u64>,
     meta: GgufModelMeta,
     tensor_index: BTreeMap<String, usize>,
@@ -228,6 +240,25 @@ impl MappedGgufFile {
         mem: &MemoryProfile,
         policy: MemoryGatePolicy,
     ) -> Result<Self, LoaderError> {
+        Self::open_selected(path, mem, policy, false).map(|m| m.expect("all architectures allowed"))
+    }
+
+    /// Inspect and open a single dense file in one pass. Hybrid models
+    /// return None before the memory gate so bundle streaming can handle them.
+    pub fn open_dense(
+        path: &str,
+        mem: &MemoryProfile,
+        policy: MemoryGatePolicy,
+    ) -> Result<Option<Self>, LoaderError> {
+        Self::open_selected(path, mem, policy, true)
+    }
+
+    fn open_selected(
+        path: &str,
+        mem: &MemoryProfile,
+        policy: MemoryGatePolicy,
+        dense: bool,
+    ) -> Result<Option<Self>, LoaderError> {
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
         if file_len == 0 {
@@ -238,6 +269,12 @@ impl MappedGgufFile {
             let mut reader = BufReader::new(&file);
             parse_gguf_reader(&mut reader)?
         };
+        if dense {
+            if meta.is_hybrid_moe_arch() {
+                return Ok(None);
+            }
+            meta.validate_llm_support()?;
+        }
         validate_tensor_bounds(&meta, file_len)?;
 
         let gated_bytes = meta.exact_weights_bytes.unwrap_or(file_len);
@@ -248,7 +285,7 @@ impl MappedGgufFile {
         if (file_len / 1024) <= (mem.safe_model_budget_kib / 2).max(1) {
             backing.advise_willneed_all();
         }
-        Ok(Self::from_parts(meta, backing))
+        Ok(Some(Self::from_parts(meta, backing)))
     }
 
     /// Memory-map an already-open Unix/Android file descriptor without closing `raw_fd`.
@@ -288,12 +325,13 @@ impl MappedGgufFile {
         Self {
             meta,
             tensor_index,
+            session_key: MappingKey(std::sync::Arc::new(())),
             fingerprint: Default::default(),
             backing,
         }
     }
 
-    /// Hash the complete immutable GGUF once when a sidecar or persistent session needs it.
+    /// Hash the complete immutable GGUF once when a sidecar needs it.
     pub fn content_fingerprint(&self) -> u64 {
         *self
             .fingerprint

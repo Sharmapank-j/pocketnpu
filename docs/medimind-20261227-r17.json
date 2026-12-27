@@ -1,0 +1,1975 @@
+{
+  "candidate": "R17",
+  "baseline": "e8797ff81b0d29c5c2d235b6a3fc2bf6babe978a",
+  "model": "MediMind v2 Q5_K_M",
+  "artifacts_sha256": {
+    "apk": "fa76dd1c52cfcfa2f5db2eb09f1f72b8ae6074bb30070509e16d3c04ec0a2cd9",
+    "aar": "9a5f7fa789e76c4553cb2cb7c3886b5381c7fcf4dcb1ecfc8b1a3ae4550bfc58",
+    "jni": "3d957e7bc5c1dd1ac60a9944688e8a7c24f5750785d1fc1ecb8cd0ca932ec41e"
+  },
+  "measurements": {
+    "win_sustained_224": {
+      "started": "2026-12-27T12:26:18.229693+00:00",
+      "platform": "windows",
+      "sha256": {
+        "model": "c9d54f3d91224aa2390cc9cb1ac4a9a76c63b7717841128fed689fe33248a84e",
+        "baseline": "974e7e8684ecd955625719e3bb5d86d04c1ca29c3ce31f57dea301bf05f4d76a",
+        "candidate": "d2990a565dd58adff5938d5839148fc9f6c44a9e95ca38168ec50b83bbf7d166",
+        "reference": "1bf799cdb8be627b95f495ba955d5f7af555ca573bd0c04611c03a72b791af2b"
+      },
+      "case": "sustained_224",
+      "candidate_lookahead": 0,
+      "rounds_requested": 3,
+      "reference_threads": 6,
+      "cpu_mask": "555",
+      "batch_mask": null,
+      "reference_warmup": true,
+      "groups": [
+        {
+          "order": [
+            "baseline",
+            "candidate",
+            "llama.cpp"
+          ],
+          "runs": {
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 9.262764200102538,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 112.54189371993725,
+              "decode_tps": 26.030889176009595,
+              "limit_samples": 11,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 9.114389199996367,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 103.1985354063855,
+              "decode_tps": 26.317487833096404,
+              "limit_samples": 11,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 10.088358499808237,
+              "prompt_tokens": 5,
+              "decode_steps": 220,
+              "prefill_ms": 62.23,
+              "decode_ms": 9081.57,
+              "prefill_tps": 80.34,
+              "decode_tps": 24.22,
+              "limit_samples": 12,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 224
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "candidate",
+            "llama.cpp",
+            "baseline"
+          ],
+          "runs": {
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 9.308540900005028,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 110.58937501520604,
+              "decode_tps": 25.634215245495092,
+              "limit_samples": 11,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 11.275653199991211,
+              "prompt_tokens": 5,
+              "decode_steps": 220,
+              "prefill_ms": 68.68,
+              "decode_ms": 9556.57,
+              "prefill_tps": 72.8,
+              "decode_tps": 23.02,
+              "limit_samples": 13,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 224
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 10.004878000123426,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 114.66049028825647,
+              "decode_tps": 23.88994112617204,
+              "limit_samples": 11,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "llama.cpp",
+            "baseline",
+            "candidate"
+          ],
+          "runs": {
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 9.755969799822196,
+              "prompt_tokens": 5,
+              "decode_steps": 220,
+              "prefill_ms": 60.99,
+              "decode_ms": 8668.83,
+              "prefill_tps": 81.98,
+              "decode_tps": 25.38,
+              "limit_samples": 11,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 224
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 9.411908500129357,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 119.26342906211238,
+              "decode_tps": 25.51725653768061,
+              "limit_samples": 11,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 12.407922799931839,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 35.231190595808755,
+              "decode_tps": 20.67988914338626,
+              "limit_samples": 14,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        }
+      ],
+      "rest_seconds": 0,
+      "sample_cpu6": false,
+      "summary": {
+        "prefill_tps": {
+          "medians": {
+            "baseline": 114.66049028825647,
+            "candidate": 103.1985354063855,
+            "llama.cpp": 80.34
+          },
+          "differences_pct": {
+            "baseline": -9.99642933067495,
+            "llama.cpp": 28.452247207350624
+          }
+        },
+        "decode_tps": {
+          "medians": {
+            "baseline": 25.51725653768061,
+            "candidate": 25.634215245495092,
+            "llama.cpp": 24.22
+          },
+          "differences_pct": {
+            "baseline": 0.45835142050547617,
+            "llama.cpp": 5.839038998741097
+          }
+        }
+      }
+    },
+    "win_inventory_16": {
+      "started": "2026-12-27T12:27:55.665289+00:00",
+      "platform": "windows",
+      "sha256": {
+        "model": "c9d54f3d91224aa2390cc9cb1ac4a9a76c63b7717841128fed689fe33248a84e",
+        "baseline": "974e7e8684ecd955625719e3bb5d86d04c1ca29c3ce31f57dea301bf05f4d76a",
+        "candidate": "d2990a565dd58adff5938d5839148fc9f6c44a9e95ca38168ec50b83bbf7d166",
+        "reference": "1bf799cdb8be627b95f495ba955d5f7af555ca573bd0c04611c03a72b791af2b"
+      },
+      "case": "inventory_16",
+      "candidate_lookahead": 0,
+      "rounds_requested": 3,
+      "reference_threads": 6,
+      "cpu_mask": "555",
+      "batch_mask": "fff",
+      "reference_warmup": true,
+      "groups": [
+        {
+          "order": [
+            "baseline",
+            "candidate",
+            "llama.cpp"
+          ],
+          "runs": {
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 2.053452600026503,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 192.66632516395012,
+              "decode_tps": 23.880528581171827,
+              "limit_samples": 4,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 2.0331464000046253,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 174.84773826339062,
+              "decode_tps": 23.59258437887803,
+              "limit_samples": 4,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 2.9058188998606056,
+              "prompt_tokens": 97,
+              "decode_steps": 15,
+              "prefill_ms": 974.17,
+              "decode_ms": 821.66,
+              "prefill_tps": 99.57,
+              "decode_tps": 18.26,
+              "limit_samples": 4,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 16
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "candidate",
+            "llama.cpp",
+            "baseline"
+          ],
+          "runs": {
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 1.8227685000747442,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 179.76158795085877,
+              "decode_tps": 25.78427159432746,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 2.5189346000552177,
+              "prompt_tokens": 97,
+              "decode_steps": 15,
+              "prefill_ms": 721.79,
+              "decode_ms": 755.27,
+              "prefill_tps": 134.39,
+              "decode_tps": 19.86,
+              "limit_samples": 4,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 16
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 2.1806602999567986,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 153.41908669459528,
+              "decode_tps": 21.048091099505974,
+              "limit_samples": 4,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "llama.cpp",
+            "baseline",
+            "candidate"
+          ],
+          "runs": {
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 2.4355023000389338,
+              "prompt_tokens": 97,
+              "decode_steps": 15,
+              "prefill_ms": 661.64,
+              "decode_ms": 695.44,
+              "prefill_tps": 146.61,
+              "decode_tps": 21.57,
+              "limit_samples": 4,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 16
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 1.9618829998653382,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 200.35266199493833,
+              "decode_tps": 24.59498213174548,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 2.0523651000112295,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 171.9255197379359,
+              "decode_tps": 20.967449293019545,
+              "limit_samples": 4,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        }
+      ],
+      "rest_seconds": 0,
+      "sample_cpu6": false,
+      "summary": {
+        "prefill_tps": {
+          "medians": {
+            "baseline": 192.66632516395012,
+            "candidate": 174.84773826339062,
+            "llama.cpp": 134.39
+          },
+          "differences_pct": {
+            "baseline": -9.248417898351825,
+            "llama.cpp": 30.104723761731258
+          }
+        },
+        "decode_tps": {
+          "medians": {
+            "baseline": 23.880528581171827,
+            "candidate": 23.59258437887803,
+            "llama.cpp": 19.86
+          },
+          "differences_pct": {
+            "baseline": -1.2057698024357077,
+            "llama.cpp": 18.794483277331466
+          }
+        }
+      }
+    },
+    "poco_sustained_224": {
+      "started": "2026-12-27T12:26:06.658662+00:00",
+      "platform": "android",
+      "case": "sustained_224",
+      "sha256": {
+        "model": "c9d54f3d91224aa2390cc9cb1ac4a9a76c63b7717841128fed689fe33248a84e",
+        "baseline": "031e46c6cdbb89cbced50508e624258115d6da0ebc9a74f215df82a0bff7eaf6",
+        "candidate": "b7fb533dbce4aa034f44c8609b2ceca24e497521398362a93c7ecab297e20539",
+        "reference": "dadf6f1e0bff4b72621878cd1a966addb843cb7952cd9a4fc83f0ed4341ad296"
+      },
+      "groups": [
+        {
+          "order": [
+            "baseline",
+            "candidate",
+            "llama.cpp"
+          ],
+          "runs": {
+            "baseline": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 247,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 248,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 201,
+              "stop": "eos",
+              "stripe_bytes": 1015145472,
+              "stripe_setup_ms": 442.822031,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 634.432499,
+              "prefill_ms": 190.77171900000002,
+              "prefill_tps": 26.209335567186454,
+              "decode_ms": 16910.020566,
+              "decode_tps": 11.886443260993962,
+              "pair": 1,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 249,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 252,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 201,
+              "stop": "eos",
+              "stripe_bytes": 1015145472,
+              "stripe_setup_ms": 447.469947,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 639.819948,
+              "prefill_ms": 191.34036500000002,
+              "prefill_tps": 26.13144382786141,
+              "decode_ms": 17704.348534,
+              "decode_tps": 11.35314296450915,
+              "pair": 1,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 254,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 256,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "prompt_tokens": 5,
+              "decode_steps": 201,
+              "prefill_ms": 214.93,
+              "decode_ms": 17882.14,
+              "prefill_tps": 23.26,
+              "decode_tps": 11.24,
+              "pair": 1,
+              "requested_output": 224
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "candidate",
+            "llama.cpp",
+            "baseline"
+          ],
+          "runs": {
+            "candidate": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 257,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 260,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 201,
+              "stop": "eos",
+              "stripe_bytes": 1015145472,
+              "stripe_setup_ms": 447.233541,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 638.554843,
+              "prefill_ms": 191.007604,
+              "prefill_tps": 26.176968326349982,
+              "decode_ms": 16871.574108,
+              "decode_tps": 11.913529746148093,
+              "pair": 2,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 262,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 264,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "prompt_tokens": 5,
+              "decode_steps": 201,
+              "prefill_ms": 239.33,
+              "decode_ms": 17793.46,
+              "prefill_tps": 20.89,
+              "decode_tps": 11.3,
+              "pair": 2,
+              "requested_output": 224
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 265,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 267,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 201,
+              "stop": "eos",
+              "stripe_bytes": 1015145472,
+              "stripe_setup_ms": 444.893021,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 635.8651560000001,
+              "prefill_ms": 190.66218700000002,
+              "prefill_tps": 26.22439235945615,
+              "decode_ms": 16837.804109,
+              "decode_tps": 11.937423591509964,
+              "pair": 2,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "llama.cpp",
+            "baseline",
+            "candidate"
+          ],
+          "runs": {
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 269,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 271,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "prompt_tokens": 5,
+              "decode_steps": 201,
+              "prefill_ms": 220.22,
+              "decode_ms": 17887.6,
+              "prefill_tps": 22.7,
+              "decode_tps": 11.24,
+              "pair": 3,
+              "requested_output": 224
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 273,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 274,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 201,
+              "stop": "eos",
+              "stripe_bytes": 1015145472,
+              "stripe_setup_ms": 442.95338499999997,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 633.9934900000001,
+              "prefill_ms": 190.723646,
+              "prefill_tps": 26.21594178206933,
+              "decode_ms": 16807.774577,
+              "decode_tps": 11.958751533653437,
+              "pair": 3,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 276,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 278,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 201,
+              "stop": "eos",
+              "stripe_bytes": 1015145472,
+              "stripe_setup_ms": 438.94572900000003,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 630.174896,
+              "prefill_ms": 190.906094,
+              "prefill_tps": 26.190887337519985,
+              "decode_ms": 16871.997962,
+              "decode_tps": 11.913230457513256,
+              "pair": 3,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "a8dc023cd5130678a6a83344a310b28be63f3c26c732211b2552db1efff92f20"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        }
+      ],
+      "rounds_requested": 3,
+      "candidate_lookahead": 0,
+      "reference_threads": 2,
+      "cpu_mask": "c0",
+      "batch_mask": null,
+      "reference_warmup": false,
+      "sample_cpu6": true,
+      "rest_seconds": 15,
+      "summary": {
+        "prefill_tps": {
+          "medians": {
+            "baseline": 26.21594178206933,
+            "candidate": 26.176968326349982,
+            "llama.cpp": 22.7
+          },
+          "differences_pct": {
+            "baseline": -0.14866319144026807,
+            "llama.cpp": 15.317041085242211
+          }
+        },
+        "decode_tps": {
+          "medians": {
+            "baseline": 11.937423591509964,
+            "candidate": 11.913230457513256,
+            "llama.cpp": 11.24
+          },
+          "differences_pct": {
+            "baseline": -0.20266629403947745,
+            "llama.cpp": 5.989594817733601
+          }
+        }
+      }
+    },
+    "poco_inventory_16": {
+      "started": "2026-12-27T12:31:25.949326+00:00",
+      "platform": "android",
+      "case": "inventory_16",
+      "sha256": {
+        "model": "c9d54f3d91224aa2390cc9cb1ac4a9a76c63b7717841128fed689fe33248a84e",
+        "baseline": "031e46c6cdbb89cbced50508e624258115d6da0ebc9a74f215df82a0bff7eaf6",
+        "candidate": "b7fb533dbce4aa034f44c8609b2ceca24e497521398362a93c7ecab297e20539",
+        "reference": "dadf6f1e0bff4b72621878cd1a966addb843cb7952cd9a4fc83f0ed4341ad296"
+      },
+      "groups": [
+        {
+          "order": [
+            "baseline",
+            "candidate",
+            "llama.cpp"
+          ],
+          "runs": {
+            "baseline": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 278,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 279,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "stripe_bytes": 0,
+              "stripe_setup_ms": 0.0,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 2580.735937,
+              "prefill_ms": 2578.2608840000003,
+              "prefill_tps": 37.622259485824785,
+              "decode_ms": 1351.380416,
+              "decode_tps": 11.099761268110607,
+              "pair": 1,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 279,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 279,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "stripe_bytes": 0,
+              "stripe_setup_ms": 0.0,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 2594.350259,
+              "prefill_ms": 2591.632812,
+              "prefill_tps": 37.42814165296191,
+              "decode_ms": 1348.2241139999999,
+              "decode_tps": 11.125746709496994,
+              "pair": 1,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 280,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 280,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "prompt_tokens": 97,
+              "decode_steps": 15,
+              "prefill_ms": 3086.29,
+              "decode_ms": 1332.64,
+              "prefill_tps": 31.43,
+              "decode_tps": 11.26,
+              "pair": 1,
+              "requested_output": 16
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "candidate",
+            "llama.cpp",
+            "baseline"
+          ],
+          "runs": {
+            "candidate": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 281,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 281,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "stripe_bytes": 0,
+              "stripe_setup_ms": 0.0,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 2577.843696,
+              "prefill_ms": 2576.4465090000003,
+              "prefill_tps": 37.64875368503138,
+              "decode_ms": 1355.3320310000001,
+              "decode_tps": 11.067398731019882,
+              "pair": 2,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 282,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 282,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "prompt_tokens": 97,
+              "decode_steps": 15,
+              "prefill_ms": 3064.63,
+              "decode_ms": 1335.66,
+              "prefill_tps": 31.65,
+              "decode_tps": 11.23,
+              "pair": 2,
+              "requested_output": 16
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 283,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 283,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "stripe_bytes": 0,
+              "stripe_setup_ms": 0.0,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 2574.122707,
+              "prefill_ms": 2572.603333,
+              "prefill_tps": 37.70499662957562,
+              "decode_ms": 1345.9135410000001,
+              "decode_tps": 11.144846636177798,
+              "pair": 2,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "llama.cpp",
+            "baseline",
+            "candidate"
+          ],
+          "runs": {
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 284,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 284,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "prompt_tokens": 97,
+              "decode_steps": 15,
+              "prefill_ms": 3213.68,
+              "decode_ms": 1336.33,
+              "prefill_tps": 30.18,
+              "decode_tps": 11.22,
+              "pair": 3,
+              "requested_output": 16
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 284,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 284,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "stripe_bytes": 0,
+              "stripe_setup_ms": 0.0,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 2673.303645,
+              "prefill_ms": 2671.008541,
+              "prefill_tps": 36.31587039541406,
+              "decode_ms": 1361.4553119999998,
+              "decode_tps": 11.017622001830349,
+              "pair": 3,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "cpu6_cap_samples_khz": [
+                2208000,
+                2208000,
+                2208000,
+                2208000,
+                2208000
+              ],
+              "before": {
+                "battery_deci_c": 285,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "after": {
+                "battery_deci_c": 285,
+                "cpu6_cap_khz": 2208000,
+                "android_thermal_status": 0
+              },
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "stripe_bytes": 0,
+              "stripe_setup_ms": 0.0,
+              "thermal_regime": "normal",
+              "thermal_throttle_events": 0,
+              "ttft_ms": 2538.806927,
+              "prefill_ms": 2535.555364,
+              "prefill_tps": 38.25591875342699,
+              "decode_ms": 1350.009531,
+              "decode_tps": 11.111032667220481,
+              "pair": 3,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        }
+      ],
+      "rounds_requested": 3,
+      "candidate_lookahead": 0,
+      "reference_threads": 2,
+      "cpu_mask": "c0",
+      "batch_mask": null,
+      "reference_warmup": false,
+      "sample_cpu6": true,
+      "rest_seconds": 3,
+      "summary": {
+        "prefill_tps": {
+          "medians": {
+            "baseline": 37.622259485824785,
+            "candidate": 37.64875368503138,
+            "llama.cpp": 31.43
+          },
+          "differences_pct": {
+            "baseline": 0.07042160563635047,
+            "llama.cpp": 19.78604417763723
+          }
+        },
+        "decode_tps": {
+          "medians": {
+            "baseline": 11.099761268110607,
+            "candidate": 11.111032667220481,
+            "llama.cpp": 11.23
+          },
+          "differences_pct": {
+            "baseline": 0.10154632012002729,
+            "llama.cpp": -1.0593707282236742
+          }
+        }
+      }
+    }
+  },
+  "windows_repeat": {
+    "sustained_224": {
+      "started": "2026-12-27T12:28:44.173836+00:00",
+      "platform": "windows",
+      "sha256": {
+        "model": "c9d54f3d91224aa2390cc9cb1ac4a9a76c63b7717841128fed689fe33248a84e",
+        "baseline": "974e7e8684ecd955625719e3bb5d86d04c1ca29c3ce31f57dea301bf05f4d76a",
+        "candidate": "d2990a565dd58adff5938d5839148fc9f6c44a9e95ca38168ec50b83bbf7d166",
+        "reference": "1bf799cdb8be627b95f495ba955d5f7af555ca573bd0c04611c03a72b791af2b"
+      },
+      "case": "sustained_224",
+      "candidate_lookahead": 0,
+      "rounds_requested": 3,
+      "reference_threads": 6,
+      "cpu_mask": "555",
+      "batch_mask": null,
+      "reference_warmup": true,
+      "groups": [
+        {
+          "order": [
+            "baseline",
+            "candidate",
+            "llama.cpp"
+          ],
+          "runs": {
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 8.775256700115278,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 122.66838075284039,
+              "decode_tps": 27.65051801423079,
+              "limit_samples": 10,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 8.734896899899468,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 134.2332329268751,
+              "decode_tps": 27.58708622411513,
+              "limit_samples": 10,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 9.135478399926797,
+              "prompt_tokens": 5,
+              "decode_steps": 220,
+              "prefill_ms": 56.37,
+              "decode_ms": 7961.61,
+              "prefill_tps": 88.7,
+              "decode_tps": 27.63,
+              "limit_samples": 11,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 224
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "candidate",
+            "llama.cpp",
+            "baseline"
+          ],
+          "runs": {
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 8.250256299972534,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 125.37864350338022,
+              "decode_tps": 29.316710758333357,
+              "limit_samples": 10,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 8.941901300102472,
+              "prompt_tokens": 5,
+              "decode_steps": 220,
+              "prefill_ms": 60.88,
+              "decode_ms": 7882.14,
+              "prefill_tps": 82.14,
+              "decode_tps": 27.91,
+              "limit_samples": 10,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 224
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 8.23147529992275,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 137.35471305226898,
+              "decode_tps": 29.597500098277155,
+              "limit_samples": 10,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "llama.cpp",
+            "baseline",
+            "candidate"
+          ],
+          "runs": {
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 8.773222000105307,
+              "prompt_tokens": 5,
+              "decode_steps": 220,
+              "prefill_ms": 67.59,
+              "decode_ms": 7716.92,
+              "prefill_tps": 73.98,
+              "decode_tps": 28.51,
+              "limit_samples": 10,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 224
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 8.321585200028494,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 133.7960894078988,
+              "decode_tps": 29.191909817804532,
+              "limit_samples": 10,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 8.155563700012863,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 5,
+              "generated_tokens": 220,
+              "stop": "eos",
+              "prefill_tps": 135.30188556707728,
+              "decode_tps": 29.67268639602686,
+              "limit_samples": 10,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 224,
+              "token_ids_le_u32_sha256": "1226657c96ddccdbe4dcc0f9179d3f7736c24a8e549017e675542aaae68e0a3b"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        }
+      ],
+      "rest_seconds": 0,
+      "sample_cpu6": false,
+      "summary": {
+        "prefill_tps": {
+          "medians": {
+            "baseline": 133.7960894078988,
+            "candidate": 134.2332329268751,
+            "llama.cpp": 82.14
+          },
+          "differences_pct": {
+            "baseline": 0.3267236889440195,
+            "llama.cpp": 63.420054695489526
+          }
+        },
+        "decode_tps": {
+          "medians": {
+            "baseline": 29.191909817804532,
+            "candidate": 29.316710758333357,
+            "llama.cpp": 27.91
+          },
+          "differences_pct": {
+            "baseline": 0.4275189300999571,
+            "llama.cpp": 5.04016753254517
+          }
+        }
+      }
+    },
+    "inventory_16": {
+      "started": "2026-12-27T12:30:05.908917+00:00",
+      "platform": "windows",
+      "sha256": {
+        "model": "c9d54f3d91224aa2390cc9cb1ac4a9a76c63b7717841128fed689fe33248a84e",
+        "baseline": "974e7e8684ecd955625719e3bb5d86d04c1ca29c3ce31f57dea301bf05f4d76a",
+        "candidate": "d2990a565dd58adff5938d5839148fc9f6c44a9e95ca38168ec50b83bbf7d166",
+        "reference": "1bf799cdb8be627b95f495ba955d5f7af555ca573bd0c04611c03a72b791af2b"
+      },
+      "case": "inventory_16",
+      "candidate_lookahead": 0,
+      "rounds_requested": 3,
+      "reference_threads": 6,
+      "cpu_mask": "555",
+      "batch_mask": "fff",
+      "reference_warmup": true,
+      "groups": [
+        {
+          "order": [
+            "baseline",
+            "candidate",
+            "llama.cpp"
+          ],
+          "runs": {
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 1.6071907998993993,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 243.99293175115238,
+              "decode_tps": 30.53136792740862,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 1.5965014998801053,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 241.30289633130042,
+              "decode_tps": 30.345827114967594,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 1.8535354998894036,
+              "prompt_tokens": 97,
+              "decode_steps": 15,
+              "prefill_ms": 370.04,
+              "decode_ms": 538.59,
+              "prefill_tps": 262.14,
+              "decode_tps": 27.85,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 1,
+              "requested_output": 16
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "candidate",
+            "llama.cpp",
+            "baseline"
+          ],
+          "runs": {
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 1.5676281999330968,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 242.97367718366954,
+              "decode_tps": 30.171330919760955,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 1.8745187998283654,
+              "prompt_tokens": 97,
+              "decode_steps": 15,
+              "prefill_ms": 376.19,
+              "decode_ms": 534.14,
+              "prefill_tps": 257.85,
+              "decode_tps": 28.08,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 16
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 1.6359449999872595,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 241.52165615134496,
+              "decode_tps": 29.7656136518598,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 2,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        },
+        {
+          "order": [
+            "llama.cpp",
+            "baseline",
+            "candidate"
+          ],
+          "runs": {
+            "llama.cpp": {
+              "engine": "llama.cpp",
+              "wall_s": 1.8864219998940825,
+              "prompt_tokens": 97,
+              "decode_steps": 15,
+              "prefill_ms": 396.07,
+              "decode_ms": 535.56,
+              "prefill_tps": 244.91,
+              "decode_tps": 28.01,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 16
+            },
+            "baseline": {
+              "engine": "PocketNPU",
+              "wall_s": 1.5978908999823034,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 246.3581534516682,
+              "decode_tps": 30.974277308161845,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            },
+            "candidate": {
+              "engine": "PocketNPU",
+              "wall_s": 1.616575499996543,
+              "lookup_drafted": 0,
+              "lookup_accepted": 0,
+              "prompt_tokens": 97,
+              "generated_tokens": 16,
+              "stop": "max_tokens",
+              "prefill_tps": 246.14503880717606,
+              "decode_tps": 29.563529956429267,
+              "limit_samples": 3,
+              "min_performance_limit_pct": 100,
+              "performance_limit_flags": [
+                0
+              ],
+              "pair": 3,
+              "requested_output": 16,
+              "token_ids_le_u32_sha256": "71c111fb65cb7a2c97beac24b5e91ea4653b739857fbfa91d1ef5fb280500297"
+            }
+          },
+          "same_pocketnpu_ids": true,
+          "same_text": true,
+          "same_decode_work": true,
+          "accepted": true
+        }
+      ],
+      "rest_seconds": 0,
+      "sample_cpu6": false,
+      "summary": {
+        "prefill_tps": {
+          "medians": {
+            "baseline": 243.99293175115238,
+            "candidate": 242.97367718366954,
+            "llama.cpp": 257.85
+          },
+          "differences_pct": {
+            "baseline": -0.4177393829270404,
+            "llama.cpp": -5.769370880872793
+          }
+        },
+        "decode_tps": {
+          "medians": {
+            "baseline": 30.53136792740862,
+            "candidate": 30.171330919760955,
+            "llama.cpp": 28.01
+          },
+          "differences_pct": {
+            "baseline": -1.1792364118885512,
+            "llama.cpp": 7.716283183723505
+          }
+        }
+      }
+    }
+  },
+  "windows_combined": {
+    "sustained_224": {
+      "prefill_tps": {
+        "medians": {
+          "baseline": 120.96590490747639,
+          "candidate": 117.98400925929313,
+          "llama.cpp": 81.16
+        },
+        "differences_pct": {
+          "baseline": -2.4650711706443507,
+          "llama.cpp": 45.372115893658375
+        }
+      },
+      "decode_tps": {
+        "medians": {
+          "baseline": 26.840703595120193,
+          "candidate": 26.952287028605767,
+          "llama.cpp": 26.505
+        },
+        "differences_pct": {
+          "baseline": 0.41572469622539465,
+          "llama.cpp": 1.6875571726306937
+        }
+      }
+    },
+    "inventory_16": {
+      "prefill_tps": {
+        "medians": {
+          "baseline": 220.93715907314163,
+          "candidate": 210.5322421410796,
+          "llama.cpp": 195.76
+        },
+        "differences_pct": {
+          "baseline": -4.709446331125077,
+          "llama.cpp": 7.546098355680231
+        }
+      },
+      "decode_tps": {
+        "medians": {
+          "baseline": 27.18029789180264,
+          "candidate": 27.673900775378364,
+          "llama.cpp": 24.71
+        },
+        "differences_pct": {
+          "baseline": 1.8160319123087687,
+          "llama.cpp": 11.994742109989321
+        }
+      }
+    }
+  },
+  "poco_session_test": {
+    "stripe_bytes": 673935360,
+    "cold_setup_ms": 1845.219,
+    "warm_setup_ms": 0.2,
+    "warm_reused_tokens": 4
+  }
+}

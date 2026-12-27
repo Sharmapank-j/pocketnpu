@@ -147,7 +147,7 @@ pub struct GenerationResult {
 
 /// Persistent prompt + KV cache session reused across consecutive multi-turn requests.
 pub struct PrefixKvState {
-    model_fingerprint: Option<u64>,
+    model_key: Option<crate::loader::MappingKey>,
     arch: String,
     n_layers: usize,
     n_kv_heads: usize,
@@ -157,6 +157,8 @@ pub struct PrefixKvState {
     kv: KvCache,
     scratch: TransformerScratch,
     cached_token_ids: Vec<usize>,
+    #[cfg(target_arch = "aarch64")]
+    tiles: Option<crate::transformer::DecodeTiles>,
 }
 
 impl PrefixKvState {
@@ -169,16 +171,20 @@ impl PrefixKvState {
     pub fn reset(&mut self) {
         self.kv.reset();
         self.cached_token_ids.clear();
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.tiles = None;
+        }
     }
 
     fn matches(
         &self,
-        model_fingerprint: Option<u64>,
+        model_key: Option<&crate::loader::MappingKey>,
         cfg: &TransformerConfig,
         kv_dtype: KvCacheDtype,
         min_seq_cap: usize,
     ) -> bool {
-        self.model_fingerprint == model_fingerprint
+        self.model_key.as_ref() == model_key
             && self.arch == cfg.arch
             && self.n_layers == cfg.n_layers
             && self.n_kv_heads == cfg.n_kv_heads
@@ -191,6 +197,49 @@ impl PrefixKvState {
 
 fn common_prefix_len(a: &[usize], b: &[usize]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+// Validate the complete request before looking up text or allocating the
+// contiguous image/text matrix. Some projectors include extra separator
+// tokens, so use the reported embedding count for sizing.
+fn multimodal_prompt_shape(
+    images: &[crate::vision_vlm::EncodedImageTokens],
+    text_tokens: usize,
+    markers_per_image: usize,
+    d: usize,
+    capacity: usize,
+) -> Result<(usize, usize), RunnerError> {
+    let mut tokens = text_tokens;
+    for enc in images {
+        if enc.n_tokens == 0
+            || d == 0
+            || enc.embed_dim != d
+            || enc.n_tokens.checked_mul(d) != Some(enc.embeddings.len())
+        {
+            return Err(RunnerError::Transformer(TransformerError::ShapeMismatch {
+                tensor: "encoded_image.embeddings".to_string(),
+                expected: format!("{} x {d}", enc.n_tokens),
+                actual: format!("len={} (embed_dim={})", enc.embeddings.len(), enc.embed_dim),
+            }));
+        }
+        tokens = tokens
+            .saturating_add(markers_per_image)
+            .saturating_add(enc.n_tokens);
+    }
+    if tokens > capacity {
+        return Err(RunnerError::ContextLimit {
+            prompt_tokens: tokens,
+            capacity,
+        });
+    }
+    let elements = tokens
+        .checked_mul(d)
+        .ok_or_else(|| TransformerError::ShapeMismatch {
+            tensor: "multimodal.embeddings".into(),
+            expected: "representable embedding count".into(),
+            actual: format!("{tokens} x {d}"),
+        })?;
+    Ok((tokens, elements))
 }
 
 /// Run end-to-end prompt prefill + streaming token generation using `ClusterExecutionPlan`
@@ -289,8 +338,8 @@ where
     F: FnMut(&str),
     C: FnMut() -> bool,
 {
-    let runtime = InferenceRuntime::new(mapped, pack, tok_data, plan, hw)?;
-    let fingerprint = session.as_ref().map(|_| mapped.content_fingerprint());
+    let mut runtime = InferenceRuntime::new(mapped, pack, tok_data, plan, hw)?;
+    let model_key = session.as_ref().map(|_| mapped.session_key.clone());
     runtime.run_with_vision(
         config,
         &[],
@@ -299,7 +348,7 @@ where
         &[],
         &[],
         session,
-        fingerprint,
+        model_key,
         prefill_backend,
         on_piece,
         cancelled,
@@ -330,8 +379,8 @@ where
     F: FnMut(&str),
     C: FnMut() -> bool,
 {
-    let runtime = InferenceRuntime::new(mapped, pack, tok_data, plan, hw)?;
-    let fingerprint = session.as_ref().map(|_| mapped.content_fingerprint());
+    let mut runtime = InferenceRuntime::new(mapped, pack, tok_data, plan, hw)?;
+    let model_key = session.as_ref().map(|_| mapped.session_key.clone());
     runtime.run_with_vision(
         config,
         prefix_tokens,
@@ -340,7 +389,7 @@ where
         after_image_tokens,
         suffix_tokens,
         session,
-        fingerprint,
+        model_key,
         prefill_backend,
         on_piece,
         cancelled,
@@ -361,7 +410,7 @@ pub struct InferenceRuntime<'a> {
     trim_chat: bool,
     lookahead: usize,
     #[cfg(target_arch = "aarch64")]
-    stripe_bytes: std::sync::OnceLock<usize>,
+    stripe_bytes: usize,
     #[cfg(target_arch = "aarch64")]
     mapped_bytes: usize,
 }
@@ -525,7 +574,7 @@ impl<'a> InferenceRuntime<'a> {
 
     #[allow(clippy::too_many_arguments)]
     fn run_with_vision<F: FnMut(&str), C: FnMut() -> bool>(
-        &self,
+        &mut self,
         config: &GenerationConfig,
         vision_prefix: &[usize],
         before_image_tokens: &[usize],
@@ -533,7 +582,7 @@ impl<'a> InferenceRuntime<'a> {
         after_image_tokens: &[usize],
         vision_suffix: &[usize],
         session: Option<&mut Option<PrefixKvState>>,
-        model_fp: Option<u64>,
+        model_key: Option<crate::loader::MappingKey>,
         mut prefill_backend: Option<&mut dyn PrefillGemmBackend>,
         mut on_piece: F,
         mut cancelled: C,
@@ -558,13 +607,20 @@ impl<'a> InferenceRuntime<'a> {
         let mut mm_embeddings: Option<Vec<f32>> = None;
         let mut prompt_ids = if !encoded_images.is_empty() {
             let d = cfg.embed_dim;
-            let n_img_toks: usize = encoded_images.iter().map(|e| e.n_tokens).sum();
-            let total_toks = vision_prefix.len()
-                + encoded_images.len() * (before_image_tokens.len() + after_image_tokens.len())
-                + n_img_toks
-                + vision_suffix.len();
-            let mut ids = Vec::with_capacity(total_toks);
-            let mut embs = Vec::with_capacity(total_toks * d);
+            let (total_toks, elements) = multimodal_prompt_shape(
+                encoded_images,
+                vision_prefix.len().saturating_add(vision_suffix.len()),
+                before_image_tokens
+                    .len()
+                    .saturating_add(after_image_tokens.len()),
+                d,
+                seq_cap,
+            )?;
+            let mut ids = Vec::new();
+            let mut embs = Vec::new();
+            let reserve_error = |e| LoaderError::Io(std::io::Error::other(e));
+            ids.try_reserve_exact(total_toks).map_err(reserve_error)?;
+            embs.try_reserve_exact(elements).map_err(reserve_error)?;
             let push_tok = |ids: &mut Vec<usize>,
                             embs: &mut Vec<f32>,
                             tid: usize|
@@ -579,17 +635,6 @@ impl<'a> InferenceRuntime<'a> {
                 push_tok(&mut ids, &mut embs, tid)?;
             }
             for (img_idx, enc) in encoded_images.iter().enumerate() {
-                if enc.embed_dim != d || enc.embeddings.len() != enc.n_tokens * d {
-                    return Err(RunnerError::Transformer(TransformerError::ShapeMismatch {
-                        tensor: "encoded_image.embeddings".to_string(),
-                        expected: format!("{} x {d}", enc.n_tokens),
-                        actual: format!(
-                            "len={} (embed_dim={})",
-                            enc.embeddings.len(),
-                            enc.embed_dim
-                        ),
-                    }));
-                }
                 for &tid in before_image_tokens {
                     push_tok(&mut ids, &mut embs, tid)?;
                 }
@@ -676,7 +721,7 @@ impl<'a> InferenceRuntime<'a> {
         };
         if slot
             .as_ref()
-            .is_none_or(|s| !s.matches(model_fp, cfg, config.kv_dtype, seq_cap))
+            .is_none_or(|s| !s.matches(model_key.as_ref(), cfg, config.kv_dtype, seq_cap))
         {
             let kv = KvCache::new_checked(
                 cfg.n_layers,
@@ -700,7 +745,7 @@ impl<'a> InferenceRuntime<'a> {
                 prompt_ids.len().clamp(1, max_prefill_batch)
             };
             *slot = Some(PrefixKvState {
-                model_fingerprint: model_fp,
+                model_key,
                 arch: cfg.arch.clone(),
                 n_layers: cfg.n_layers,
                 n_kv_heads: cfg.n_kv_heads,
@@ -710,6 +755,8 @@ impl<'a> InferenceRuntime<'a> {
                 kv,
                 scratch: TransformerScratch::new(cfg, batch_cap),
                 cached_token_ids: Vec::new(),
+                #[cfg(target_arch = "aarch64")]
+                tiles: None,
             });
         }
         let state = slot.as_mut().expect("prefix session initialized");
@@ -773,49 +820,57 @@ impl<'a> InferenceRuntime<'a> {
         };
         let prefill_affinity = DecodeAffinity::bind(primary_core);
         #[cfg(target_arch = "aarch64")]
-        let (stripe_bytes, stripe_setup_ms, setup_cancelled) =
-            if let Some(&bytes) = self.stripe_bytes.get() {
-                (bytes, 0.0, false)
-            } else if config
+        let saved_tiles = state.tiles.take();
+        #[cfg(target_arch = "aarch64")]
+        let (stripe_bytes, stripe_setup_ms, setup_cancelled) = if self.stripe_bytes != 0 {
+            (self.stripe_bytes, 0.0, false)
+        } else if (saved_tiles.is_some()
+            || config
                 .max_tokens
                 .min(seq_cap.saturating_sub(prompt_ids.len()))
-                >= 128
-                && mm_embeddings.is_none()
-                && decode_pool
-                    .as_ref()
-                    .is_some_and(|p| p.narrow_k_quant_decode)
-                && hw.cpu.isa.dotprod
-                && std::arch::is_aarch64_feature_detected!("dotprod")
-                && thermal_ctrl.last_decision().pause_ms == 0
-                && std::env::var("POCKETNPU_ARM_STRIPES").as_deref() != Ok("0")
-            {
-                let start = Instant::now();
-                let available = pocketnpu_hw::memory::probe_memory().safe_model_budget_kib;
-                // Preserve the hardware memory reserve, existing model, KV and
-                // scratch allocations and another 128 MiB for application use.
-                let bytes = (available as usize)
-                    .saturating_mul(1024)
-                    .saturating_sub(self.mapped_bytes)
-                    .saturating_sub(state.kv.allocated_bytes())
-                    .saturating_sub(state.scratch.allocated_bytes())
-                    .saturating_sub(128 * 1024 * 1024)
-                    .min(1024 * 1024 * 1024);
-                let mut interrupted = false;
-                let built = *self.stripe_bytes.get_or_init(|| {
-                    model.prepare_stripes(
-                        bytes,
-                        decode_pool.as_ref().expect("checked decode pool"),
-                        || {
-                            interrupted |= cancelled();
-                            interrupted
-                        },
-                    )
-                });
-
-                (built, start.elapsed().as_secs_f64() * 1000., interrupted)
-            } else {
-                (0, 0.0, false)
+                >= 128)
+            && mm_embeddings.is_none()
+            && decode_pool
+                .as_ref()
+                .is_some_and(|p| p.narrow_k_quant_decode)
+            && hw.cpu.isa.dotprod
+            && std::arch::is_aarch64_feature_detected!("dotprod")
+            && thermal_ctrl.last_decision().pause_ms == 0
+            && std::env::var("POCKETNPU_ARM_STRIPES").as_deref() != Ok("0")
+        {
+            let start = Instant::now();
+            let available = pocketnpu_hw::memory::probe_memory().safe_model_budget_kib;
+            // Preserve the hardware memory reserve, existing model, KV and
+            // scratch allocations and another 128 MiB for application use.
+            let bytes = (available as usize)
+                .saturating_mul(1024)
+                .saturating_sub(self.mapped_bytes)
+                .saturating_sub(state.kv.allocated_bytes())
+                .saturating_sub(state.scratch.allocated_bytes())
+                .saturating_sub(128 * 1024 * 1024)
+                .min(1024 * 1024 * 1024);
+            let mut interrupted = false;
+            let built = match saved_tiles {
+                // The live free-memory estimate already accounts for
+                // cached pages. Release them if the reserve is exhausted.
+                Some(tiles) if bytes > 0 && model.packed_tensors_bound() == 0 => {
+                    model.restore_tiles(tiles)
+                }
+                Some(_) => 0,
+                None => model.prepare_stripes(
+                    bytes,
+                    decode_pool.as_ref().expect("checked decode pool"),
+                    || {
+                        interrupted |= cancelled();
+                        interrupted
+                    },
+                ),
             };
+            self.stripe_bytes = built;
+            (built, start.elapsed().as_secs_f64() * 1000., interrupted)
+        } else {
+            (0, 0.0, false)
+        };
         #[cfg(not(target_arch = "aarch64"))]
         let (stripe_bytes, stripe_setup_ms, setup_cancelled) = (0, 0.0, false);
         let t_start = Instant::now();
@@ -1052,7 +1107,7 @@ impl<'a> InferenceRuntime<'a> {
             TokenizerKind::SentencePieceBpe => "sentencepiece",
         };
 
-        Ok(GenerationResult {
+        let result = GenerationResult {
             arch: cfg.arch.clone(),
             tokenizer_kind: kind_str.to_string(),
             used_pack: model.packed_tensors_bound() > 0,
@@ -1075,7 +1130,16 @@ impl<'a> InferenceRuntime<'a> {
             lookup_accepted: lookup.accepted,
             stripe_bytes,
             stripe_setup_ms,
-        })
+        };
+        // Prepared runtimes retain their own model. The external session
+        // API reconstructs it on every call, so move the tiles into its KV
+        // state until the next turn, reset, model change or memory trim.
+        #[cfg(target_arch = "aarch64")]
+        if state.model_key.is_some() && stripe_bytes > 0 && model.packed_tensors_bound() == 0 {
+            state.tiles = Some(self.model.take_tiles());
+            self.stripe_bytes = 0;
+        }
+        Ok(result)
     }
 }
 
@@ -1159,6 +1223,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn multimodal_prompt_validates_all_images_and_counts_wrappers_before_allocating() {
+        let mut images = vec![
+            crate::vision_vlm::EncodedImageTokens {
+                grid_w: 2,
+                grid_h: 1,
+                n_tokens: 2,
+                embed_dim: 3,
+                embeddings: vec![1.; 6],
+            };
+            2
+        ];
+        assert_eq!(
+            multimodal_prompt_shape(&images, 3, 2, 3, 11).unwrap(),
+            (11, 33)
+        );
+        assert!(matches!(
+            multimodal_prompt_shape(&images, 3, 2, 3, 10),
+            Err(RunnerError::ContextLimit {
+                prompt_tokens: 11,
+                capacity: 10
+            })
+        ));
+        assert!(matches!(
+            multimodal_prompt_shape(&images, 3, usize::MAX, 3, 10),
+            Err(RunnerError::ContextLimit { .. })
+        ));
+        for (n, dim, len) in [(usize::MAX, 3, 0), (2, 4, 6), (2, 3, 5), (0, 3, 0)] {
+            images[1].n_tokens = n;
+            images[1].embed_dim = dim;
+            images[1].embeddings.resize(len, 0.);
+            assert!(matches!(
+                multimodal_prompt_shape(&images, 3, 2, 3, 11),
+                Err(RunnerError::Transformer(
+                    TransformerError::ShapeMismatch { .. }
+                ))
+            ));
+        }
+    }
+
+    #[test]
     fn synthetic_streaming_generation_is_deterministic_and_pack_consistent() {
         let hw = HardwareProfile::collect();
         let cfg = GenerationConfig {
@@ -1190,6 +1294,80 @@ mod tests {
         assert!(r_pack.used_pack);
         assert_eq!(r_pack.text, streamed_pack);
         assert_eq!(r_pack.generated_token_ids, r_raw.generated_token_ids);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    #[ignore = "requires a local K-quant model on a two-big-core DOTPROD device"]
+    fn arm_session_retries_cancelled_packing_and_reuses_tiles() {
+        let hw = HardwareProfile::collect();
+        let path = std::env::var("POCKETNPU_TEST_MODEL").unwrap();
+        let mapped = MappedGgufFile::open(&path, &hw.memory, MemoryGatePolicy::Safe).unwrap();
+        let tok = mapped.tokenizer_data().unwrap();
+        let plan = ClusterExecutionPlan::from_hardware(&hw);
+        let config = GenerationConfig {
+            prompt: "The capital of France is".to_string(),
+            raw_prompt: true,
+            max_tokens: 128,
+            context_len: 256,
+            kv_dtype: KvCacheDtype::F16,
+            sampling: SamplingParams::greedy(),
+            ..GenerationConfig::default()
+        };
+        let mut session = None;
+        let mut step = 0;
+        let cancelled = generate_from_mapped_with_session_cancellable(
+            &mapped,
+            None,
+            &tok,
+            &plan,
+            &hw,
+            &config,
+            Some(&mut session),
+            None,
+            |_| {},
+            || {
+                step += 1;
+                step >= 3
+            },
+        )
+        .unwrap();
+        assert_eq!(cancelled.stop_reason, "cancelled");
+        assert_eq!(cancelled.stripe_bytes, 0);
+        assert!(session.as_ref().unwrap().tiles.is_none());
+        let mut run = || {
+            let emitted = std::cell::Cell::new(0);
+            generate_from_mapped_with_session_cancellable(
+                &mapped,
+                None,
+                &tok,
+                &plan,
+                &hw,
+                &config,
+                Some(&mut session),
+                None,
+                |_| emitted.set(emitted.get() + 1),
+                || emitted.get() >= 6,
+            )
+            .unwrap()
+        };
+        let cold = run();
+        let warm = run();
+        assert!(cold.stripe_bytes > 0 && cold.generated_tokens > 0);
+        assert_eq!(cold.stripe_bytes, warm.stripe_bytes);
+        assert_eq!(cold.generated_token_ids, warm.generated_token_ids);
+        assert!(warm.reused_prompt_tokens > 0);
+        let state = session.as_mut().unwrap();
+        assert!(state.tiles.is_some());
+        eprintln!(
+            "session tiles={} cold_setup_ms={:.3} warm_setup_ms={:.3} warm_reused_tokens={}",
+            cold.stripe_bytes,
+            cold.stripe_setup_ms,
+            warm.stripe_setup_ms,
+            warm.reused_prompt_tokens
+        );
+        state.reset();
+        assert!(state.tiles.is_none());
     }
 
     #[test]
@@ -1275,6 +1453,27 @@ mod tests {
 
         assert_eq!(r2_cached.generated_token_ids, r2_fresh.generated_token_ids);
         assert_eq!(r2_cached.text, r2_fresh.text);
+        assert!(r2_cached.reused_prompt_tokens > 0);
+        let reopened = MappedGgufFile::open_dense(&path_str, &hw.memory, MemoryGatePolicy::Safe)
+            .expect("valid dense file")
+            .expect("dense mapping");
+        let new_mapping = generate_from_mapped_with_session(
+            &reopened,
+            None,
+            &tok_data,
+            &plan,
+            &hw,
+            &turn2,
+            Some(&mut session),
+            None,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(new_mapping.reused_prompt_tokens, 0);
+        assert_eq!(
+            new_mapping.generated_token_ids,
+            r2_fresh.generated_token_ids
+        );
         let mut runtime = InferenceRuntime::new(&mapped, None, &tok_data, &plan, &hw).unwrap();
         assert_eq!(
             runtime

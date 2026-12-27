@@ -85,20 +85,7 @@ impl KvCache {
         head_dim: usize,
         dtype: KvCacheDtype,
     ) -> Result<Self, KvCacheError> {
-        let total_half_bytes =
-            validate_and_total_bytes(n_layers, max_seq_len, n_kv_heads, head_dim, dtype)?;
-        let slot_bytes = slot_nbytes(head_dim, dtype);
-        Ok(Self {
-            n_layers,
-            max_seq_len,
-            n_kv_heads,
-            head_dim,
-            dtype,
-            slot_bytes,
-            k_buf: vec![0u8; total_half_bytes],
-            v_buf: vec![0u8; total_half_bytes],
-            seq_len: 0,
-        })
+        Self::allocate(n_layers, max_seq_len, n_kv_heads, head_dim, dtype, None)
     }
 
     /// Allocate a fixed-capacity KV cache after checking total footprint against `MemoryGatePolicy`.
@@ -111,11 +98,57 @@ impl KvCache {
         mem: &MemoryProfile,
         policy: MemoryGatePolicy,
     ) -> Result<Self, KvCacheError> {
-        let half_bytes =
-            validate_and_total_bytes(n_layers, max_seq_len, n_kv_heads, head_dim, dtype)?;
-        let total_bytes = (half_bytes as u64).saturating_mul(2);
-        MappedGgufFile::check_budget(total_bytes, mem, policy)?;
-        Self::new(n_layers, max_seq_len, n_kv_heads, head_dim, dtype)
+        Self::allocate(
+            n_layers,
+            max_seq_len,
+            n_kv_heads,
+            head_dim,
+            dtype,
+            Some((mem, policy)),
+        )
+    }
+
+    fn allocate(
+        n_layers: usize,
+        max_seq_len: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        dtype: KvCacheDtype,
+        gate: Option<(&MemoryProfile, MemoryGatePolicy)>,
+    ) -> Result<Self, KvCacheError> {
+        if n_layers == 0 || max_seq_len == 0 || n_kv_heads == 0 || head_dim == 0 {
+            return Err(KvCacheError::InvalidShape(
+                "n_layers, max_seq_len, n_kv_heads, and head_dim must all be > 0".to_string(),
+            ));
+        }
+        let overflow = || KvCacheError::InvalidShape("KV cache byte size overflow".to_string());
+        let slot_bytes = match dtype {
+            KvCacheDtype::F16 => head_dim.checked_mul(2),
+            KvCacheDtype::Q8_0 => head_dim.div_ceil(32).checked_mul(34),
+        }
+        .ok_or_else(overflow)?;
+        let buffer_bytes = n_layers
+            .checked_mul(n_kv_heads)
+            .and_then(|n| n.checked_mul(max_seq_len))
+            .and_then(|n| n.checked_mul(slot_bytes))
+            .ok_or_else(overflow)?;
+        // The combined size must fit usize, so each equal-sized buffer also
+        // fits the isize::MAX per-allocation limit. Validate before either Vec.
+        let total = buffer_bytes.checked_mul(2).ok_or_else(overflow)?;
+        if let Some((mem, policy)) = gate {
+            MappedGgufFile::check_budget(total as u64, mem, policy)?;
+        }
+        Ok(Self {
+            n_layers,
+            max_seq_len,
+            n_kv_heads,
+            head_dim,
+            dtype,
+            slot_bytes,
+            k_buf: vec![0u8; buffer_bytes],
+            v_buf: vec![0u8; buffer_bytes],
+            seq_len: 0,
+        })
     }
 
     pub fn n_layers(&self) -> usize {
@@ -179,6 +212,11 @@ impl KvCache {
 
     #[inline]
     fn slot_offset(&self, layer: usize, kv_head: usize, pos: usize) -> usize {
+        // A flattened offset alone would let an invalid position alias the next head.
+        assert!(
+            layer < self.n_layers && kv_head < self.n_kv_heads && pos < self.max_seq_len,
+            "KV slot index out of bounds"
+        );
         ((layer * self.n_kv_heads + kv_head) * self.max_seq_len + pos) * self.slot_bytes
     }
 
@@ -238,20 +276,28 @@ impl KvCache {
         Ok(())
     }
 
-    /// Compute scaled dot product `dot(q_head, K[layer, kv_head, pos])`.
+    /// Compute the dot product of the first head of the query and one key.
+    /// Panics on an invalid cache coordinate or a short query.
     #[inline]
     pub fn dot_k(&self, layer: usize, kv_head: usize, pos: usize, q_head: &[f32]) -> f32 {
         let off = self.slot_offset(layer, kv_head, pos);
         let slot = &self.k_buf[off..off + self.slot_bytes];
-        dot_kv_slot(self.dtype, slot, q_head, self.head_dim)
+        dot_kv_slot(self.dtype, slot, &q_head[..self.head_dim], self.head_dim)
     }
 
     /// Accumulate `weight * V[layer, kv_head, pos]` into `acc[0..head_dim]`.
+    /// Panics on an invalid cache coordinate or a short accumulator.
     #[inline]
     pub fn accum_v(&self, layer: usize, kv_head: usize, pos: usize, weight: f32, acc: &mut [f32]) {
         let off = self.slot_offset(layer, kv_head, pos);
         let slot = &self.v_buf[off..off + self.slot_bytes];
-        accum_kv_slot(self.dtype, slot, weight, acc, self.head_dim);
+        accum_kv_slot(
+            self.dtype,
+            slot,
+            weight,
+            &mut acc[..self.head_dim],
+            self.head_dim,
+        );
     }
 
     /// Read and dequantize one cached K vector into `out[0..head_dim]`.
@@ -273,33 +319,6 @@ impl KvCache {
             &mut out[..self.head_dim],
         );
     }
-}
-
-fn slot_nbytes(head_dim: usize, dtype: KvCacheDtype) -> usize {
-    match dtype {
-        KvCacheDtype::F16 => head_dim * 2,
-        KvCacheDtype::Q8_0 => head_dim.div_ceil(32) * 34,
-    }
-}
-
-fn validate_and_total_bytes(
-    n_layers: usize,
-    max_seq_len: usize,
-    n_kv_heads: usize,
-    head_dim: usize,
-    dtype: KvCacheDtype,
-) -> Result<usize, KvCacheError> {
-    if n_layers == 0 || max_seq_len == 0 || n_kv_heads == 0 || head_dim == 0 {
-        return Err(KvCacheError::InvalidShape(
-            "n_layers, max_seq_len, n_kv_heads, and head_dim must all be > 0".to_string(),
-        ));
-    }
-    let slot_bytes = slot_nbytes(head_dim, dtype);
-    n_layers
-        .checked_mul(n_kv_heads)
-        .and_then(|v| v.checked_mul(max_seq_len))
-        .and_then(|v| v.checked_mul(slot_bytes))
-        .ok_or_else(|| KvCacheError::InvalidShape("KV cache byte size overflow".to_string()))
 }
 
 fn encode_kv_slot(dtype: KvCacheDtype, src: &[f32], dst: &mut [u8]) {
@@ -767,6 +786,8 @@ fn accum_kv_slot(dtype: KvCacheDtype, slot: &[u8], weight: f32, acc: &mut [f32],
 
 #[inline]
 fn accum_weighted_f32(acc: &mut [f32], v: &[f32], weight: f32) {
+    // Both scalar and NEON paths must consume exactly one decoded head.
+    assert_eq!(acc.len(), v.len());
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("neon") {
@@ -1075,8 +1096,10 @@ pub(crate) fn tiled_gqa_attention_weighted(
         });
     }
     let head_dim = kv.head_dim;
-    let q_stride = n_heads * head_dim;
-    let expected = m_rows * q_stride;
+    // Validate the full matrix before deriving any worker or SIMD offsets.
+    let overflow = || KvCacheError::InvalidShape("attention dimensions overflow".to_string());
+    let q_stride = n_heads.checked_mul(head_dim).ok_or_else(overflow)?;
+    let expected = m_rows.checked_mul(q_stride).ok_or_else(overflow)?;
     if q.len() != expected || out.len() != expected {
         return Err(KvCacheError::InvalidShape(format!(
             "expected q/out len {expected}, got q={} out={}",
@@ -1498,6 +1521,92 @@ mod tests {
     use super::*;
     use crate::kernels::compute_parity_stats;
     use crate::ops::softmax_inplace;
+
+    #[test]
+    fn cache_shape_is_checked_before_budget_and_allocation() {
+        let mut mem = pocketnpu_hw::memory::parse_meminfo("");
+        mem.safe_model_budget_kib = 2;
+        mem.available_kib = 16;
+        for dtype in [KvCacheDtype::F16, KvCacheDtype::Q8_0] {
+            for (layers, positions, heads, width) in [
+                (1, 1, 1, usize::MAX),
+                (usize::MAX, 2, 1, 1),
+                (1, 2, usize::MAX, 1),
+                (1, usize::MAX / 2, 1, 1),
+            ] {
+                assert!(matches!(
+                    KvCache::new(layers, positions, heads, width, dtype),
+                    Err(KvCacheError::InvalidShape(_))
+                ));
+                assert!(matches!(
+                    KvCache::new_checked(
+                        layers,
+                        positions,
+                        heads,
+                        width,
+                        dtype,
+                        &mem,
+                        MemoryGatePolicy::Safe
+                    ),
+                    Err(KvCacheError::InvalidShape(_))
+                ));
+            }
+        }
+        // Two 34-byte Q8 blocks per 33-element head. Each buffer alone
+        // fits 2 KiB. The combined 2176 bytes need 3 KiB.
+        let allocate =
+            |policy| KvCache::new_checked(1, 16, 1, 33, KvCacheDtype::Q8_0, &mem, policy);
+        assert!(matches!(
+            allocate(MemoryGatePolicy::Safe),
+            Err(KvCacheError::MemoryGate(LoaderError::ExceedsMemoryBudget {
+                requested_kib: 3,
+                ..
+            }))
+        ));
+        assert_eq!(
+            allocate(MemoryGatePolicy::Unchecked)
+                .unwrap()
+                .allocated_bytes(),
+            2176
+        );
+    }
+
+    #[test]
+    fn attention_rejects_wrapping_strides_and_matrices() {
+        let cache = KvCache::new(1, 2, 1, 8, KvCacheDtype::F16).unwrap();
+        for (rows, heads) in [(1, usize::MAX / 8 + 1), (2, usize::MAX / 16 + 1)] {
+            assert!(matches!(
+                tiled_gqa_attention(&cache, 0, &[], 0, rows, heads, &mut [], None),
+                Err(KvCacheError::InvalidShape(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn single_head_operations_ignore_padding() {
+        for width in [33, 64, 257] {
+            for dtype in [KvCacheDtype::F16, KvCacheDtype::Q8_0] {
+                let mut kv = KvCache::new(1, 1, 1, width, dtype).unwrap();
+                let row = vec![1.0; width];
+                kv.append_kv(0, 0, 1, &row, &row).unwrap();
+                let mut padded = row.clone();
+                padded.extend_from_slice(&[73.0; 16]);
+                assert_eq!(kv.dot_k(0, 0, 0, &padded), kv.dot_k(0, 0, 0, &row));
+                let mut expected = row;
+                kv.accum_v(0, 0, 0, 0.5, &mut expected);
+                kv.accum_v(0, 0, 0, 0.5, &mut padded);
+                assert_eq!(&padded[..width], expected.as_slice());
+                assert_eq!(&padded[width..], &[73.0; 16]);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "KV slot index out of bounds")]
+    fn kv_coordinates_cannot_alias_the_next_head() {
+        let kv = KvCache::new(1, 1, 2, 4, KvCacheDtype::F16).unwrap();
+        kv.dot_k(0, 0, 1, &[1.0; 4]);
+    }
 
     #[cfg(target_arch = "aarch64")]
     #[test]

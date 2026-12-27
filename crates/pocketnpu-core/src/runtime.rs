@@ -22,7 +22,7 @@ use crate::hybrid_moe::{HybridMoeModel, HybridMoeState};
 use crate::loader::{LoaderError, MappedGgufFile, MemoryGatePolicy};
 use crate::memory::KvCacheDtype;
 use crate::mtp::{
-    evaluate_mtp_policy, generate_speculative_greedy_at_pos, MtpController, MtpDraftModel,
+    evaluate_mtp_policy, generate_speculative_greedy_until, MtpController, MtpDraftModel,
     MtpPolicy, MtpState,
 };
 use crate::pack::MappedPnpuPack;
@@ -898,12 +898,18 @@ impl BundleInferenceSession {
                 let mut rng = SimpleRng::new(sampling.seed);
 
                 // Greedy speculative verification path when MTP is active and no multimodal offset shift exists.
-                let use_mtp_spec = sampling.temperature <= 0.0
+                let use_mtp_spec = max_tokens > 0
+                    && sampling.temperature <= 0.0
+                    // Draft verification uses the raw argmax. Repetition penalties
+                    // depend on prior output, so use the ordinary sampler for them.
+                    && (sampling.repeat_penalty <= 1.0 || sampling.repeat_last_n == 0)
                     && encoded_images.is_empty()
                     && mtp.is_some()
                     && mtp_controller.active_draft_k() > 0;
 
-                if use_mtp_spec {
+                if use_mtp_spec && cancelled() {
+                    stop_reason = "cancelled";
+                } else if use_mtp_spec {
                     let first_tok = argmax_slice(&logits);
                     if first_token_ms.is_none() {
                         first_token_ms = Some(t_start.elapsed().as_secs_f64() * 1000.0);
@@ -920,26 +926,37 @@ impl BundleInferenceSession {
                             &mut generated_text,
                             &mut on_piece,
                         );
-                        if max_tokens <= 1 || state.seq_len >= state.kv.max_seq_len() {
+                        if cancelled() {
+                            stop_reason = "cancelled";
+                        } else if max_tokens <= 1 {
                             stop_reason = "length";
+                        } else if state.seq_len >= state.kv.max_seq_len() {
+                            stop_reason = "context_limit";
                         } else if let Some((mtp_m, mtp_s)) = mtp.as_mut() {
-                            let mrope_base = *next_mrope_pos;
-                            cached_tokens.push(first_tok);
-                            *next_mrope_pos += 1;
-                            let spec = generate_speculative_greedy_at_pos(
+                            let before = state.seq_len;
+                            let result = generate_speculative_greedy_until(
                                 model,
                                 state,
                                 &[first_tok],
-                                mrope_base,
-                                max_tokens.saturating_sub(1),
-                                tokenizer.eos_token_id(),
+                                *next_mrope_pos,
+                                max_tokens - 1,
+                                |id| is_generation_stop(tokenizer, id),
                                 Some((mtp_m, mtp_s)),
                                 mtp_controller,
                                 thermal.last_decision().regime,
                                 Some(decode_pool),
                                 None,
                                 &mut cancelled,
-                            )?;
+                            );
+                            // An interrupted forward may have changed recurrent
+                            // state without committing the corresponding KV row.
+                            if !result.as_ref().is_ok_and(|s| !s.cancelled) {
+                                state.reset();
+                                mtp_s.reset();
+                                cached_tokens.clear();
+                                *next_mrope_pos = 0;
+                            }
+                            let spec = result?;
                             if spec.cancelled {
                                 stop_reason = "cancelled";
                             }
@@ -957,8 +974,17 @@ impl BundleInferenceSession {
                                     &mut generated_text,
                                     &mut on_piece,
                                 );
-                                cached_tokens.push(tid);
-                                *next_mrope_pos += 1;
+                            }
+                            if !spec.cancelled {
+                                // The first token is committed by the prompt
+                                // forward. At capacity the final emitted token
+                                // has no KV row, so it must not enter the cache.
+                                let committed = state.seq_len - before;
+                                cached_tokens.extend_from_slice(&generated_ids[..committed]);
+                                *next_mrope_pos += committed;
+                                if generated_ids.len() < max_tokens && stop_reason == "length" {
+                                    stop_reason = "context_limit";
+                                }
                             }
                         }
                     }
@@ -1033,7 +1059,6 @@ impl BundleInferenceSession {
                 }
                 let decode_ms = t_dec_start.elapsed().as_secs_f64() * 1000.0;
                 let ttft_ms = first_token_ms.unwrap_or_default();
-                let prompt_toks = cached_tokens.len().max(prompt_token_count);
 
                 Ok(finish_hybrid_report(
                     model,
@@ -1041,7 +1066,7 @@ impl BundleInferenceSession {
                     mtp.as_ref().map(|_| mtp_controller.clone()),
                     schedule_snap,
                     bundle_report,
-                    prompt_toks,
+                    prompt_token_count,
                     reused_prompt_tokens,
                     generated_ids,
                     generated_text,
@@ -1535,6 +1560,15 @@ mod tests {
     }
 
     fn write_tiny_qwen4_test_gguf(path: &Path, with_embedded_mtp: bool, eos_token_id: u32) {
+        write_qwen4_fixture(path, with_embedded_mtp, eos_token_id, false);
+    }
+
+    fn write_qwen4_fixture(
+        path: &Path,
+        with_embedded_mtp: bool,
+        eos_token_id: u32,
+        tied_logits: bool,
+    ) {
         let n_embd = 16usize;
         let hc = 2usize;
         let hc_dim = hc * n_embd;
@@ -1591,7 +1625,11 @@ mod tests {
             RawT {
                 name: "output.weight".into(),
                 dims: vec![n_embd as u64, vocab as u64],
-                bytes: f32_bytes(vocab * n_embd, 4),
+                bytes: if tied_logits {
+                    vec![0; vocab * n_embd * 4]
+                } else {
+                    f32_bytes(vocab * n_embd, 4)
+                },
             },
         ];
         let push_layer = |dst: &mut Vec<RawT>, il: usize, seed_off: usize| {
@@ -1862,6 +1900,63 @@ mod tests {
         assert!(rep.tensor_store.is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mtp_cache_only_tracks_committed_tokens_at_capacity_and_cancellation() {
+        let tmp = crate::transformer::TempFileGuard::path_only(None, "qwen4_mtp_cache.gguf");
+        // All-zero output weights ensure the winner is always token 0 ("h"),
+        // never a stop or a platform-specific near tie.
+        write_qwen4_fixture(&tmp.path, true, 10, true);
+        let cfg = BundleSessionConfig {
+            spec: BundleInputSpec {
+                model_inputs: vec![tmp.path.to_string_lossy().into_owned()],
+                discover_siblings: false,
+                ..Default::default()
+            },
+            profile: OperatingProfile::Balanced,
+            mtp_policy: MtpPolicy::ForceEnable,
+            context_len_override: Some(64),
+            ..Default::default()
+        };
+        let mut session =
+            BundleInferenceSession::open(cfg, HardwareProfile::collect(), None).unwrap();
+        let run = |session: &mut BundleInferenceSession, prompt: &str, n, interrupt| {
+            let seen = std::cell::Cell::new(false);
+            let report = session
+                .generate_turn(
+                    &[],
+                    Some(prompt),
+                    &[],
+                    n,
+                    &SamplingParams::greedy(),
+                    false,
+                    None,
+                    |_| seen.set(true),
+                    || interrupt && seen.get(),
+                )
+                .unwrap();
+            assert!(report.mtp_disabled_reason.is_none());
+            assert_eq!(report.generation.prompt_tokens, prompt.len());
+            assert_eq!(seen.get(), n > 0);
+            let SessionEngine::Hybrid(h) = &session.engine else {
+                panic!("expected hybrid engine")
+            };
+            assert_eq!(h.cached_tokens.len(), h.state.seq_len);
+            assert_eq!(h.next_mrope_pos, h.state.seq_len);
+            assert_eq!(h.state.kv.seq_len(), h.state.seq_len);
+            (report.generation, h.state.seq_len, h.state.kv.max_seq_len())
+        };
+        let (zero, committed, capacity) = run(&mut session, "h", 0, false);
+        assert_eq!(zero.generated_tokens, 0);
+        assert_eq!(committed, 1);
+        let (cancelled, committed, _) = run(&mut session, "hh", 4, true);
+        assert_eq!(cancelled.stop_reason, "cancelled");
+        assert_eq!(committed, 2);
+        let (full, committed, _) = run(&mut session, &"h".repeat(capacity - 1), 4, false);
+        assert_eq!(full.stop_reason, "context_limit");
+        assert_eq!(full.generated_token_ids, [0, 0]);
+        assert_eq!(committed, capacity);
     }
 
     #[test]

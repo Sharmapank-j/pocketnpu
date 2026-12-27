@@ -124,22 +124,18 @@ pub(crate) fn project<const N: usize>(
     }
     let ptrs: [usize; N] = std::array::from_fn(|i| outputs[i].as_mut_ptr() as usize);
     let q5 = mats.iter().any(|m| matches!(m.data, Payload::Q5(_)));
-    let q6 = mats.iter().any(|m| matches!(m.data, Payload::Q6(_)));
     let quantize = crate::stage_profile::guard(crate::stage_profile::Stage::Q8Quant);
     let input = &input[..blocks * 256];
-    if q6 {
-        scratch
-            .q8_k
-            .resize_with(blocks, Q8_KActivationBlock::default);
-        quantize_row_q8_k_into(input, &mut scratch.q8_k);
-    }
+    // Centered Q6_K needs no activation sums. A mixed projection shares
+    // a single set of quantized codes with the Q5_K projection.
     if q5 {
-        prepare_q5(input, &mut scratch.q5_decode);
+        prepare_k_decode::<true>(input, &mut scratch.k_decode);
+    } else {
+        prepare_k_decode::<false>(input, &mut scratch.k_decode);
     }
     drop(quantize);
     crate::stage_profile::record_workers_meta(pool.worker_count());
-    let act5 = &scratch.q5_decode;
-    let act6 = &scratch.q8_k;
+    let act = &scratch.k_decode[..blocks];
     let worker = |_: usize, range: std::ops::Range<usize>| {
         let _worker = crate::stage_profile::guard(crate::stage_profile::Stage::GemmWorkerCpu);
         // The synchronous pool assigns disjoint whole four-row tiles. Every
@@ -149,20 +145,12 @@ pub(crate) fn project<const N: usize>(
                 std::slice::from_raw_parts_mut((ptr as *mut [f32; 4]).add(range.start), range.len())
             };
             let src = range.start * blocks..range.end * blocks;
-            match &mat.data {
-                Payload::Q5(v) => {
-                    let strip = &v[src];
-                    for (tile, out) in dst.iter_mut().enumerate() {
-                        // The activation slice limits arithmetic to one tile.
-                        // Remaining blocks allow a bounded next-tile prefetch.
-                        *out = unsafe { stripe_dot_q5(&strip[tile * blocks..], &act5[..blocks]) };
-                    }
-                }
-                Payload::Q6(v) => {
-                    let strip = &v[src];
-                    for (tile, out) in dst.iter_mut().enumerate() {
-                        *out = unsafe { stripe_dot_q6(&strip[tile * blocks..], &act6[..blocks]) };
-                    }
+            // SAFETY: DOTPROD was checked above. Each worker owns a validated
+            // strip of complete tiles and one output vector for every tile.
+            unsafe {
+                match &mat.data {
+                    Payload::Q5(v) => stripe_dot_q5(&v[src], act, dst),
+                    Payload::Q6(v) => stripe_dot_q6(&v[src], act, dst),
                 }
             }
         }
@@ -175,6 +163,13 @@ pub(crate) fn project<const N: usize>(
         pool.execute_weighted(rows / 4, &[], worker);
     }
     true
+}
+
+// Look across adjacent four-row tiles, but never outside this worker's
+// strip. A two-block tail still has one usable prefetch target.
+#[inline(always)]
+fn ahead<T>(strip: &[T], i: usize) -> Option<&T> {
+    strip.get(i + 2).or_else(|| strip.get(i + 1))
 }
 
 // A tile holds four Q5_K rows for one 256-column block. Consecutive
@@ -276,88 +271,91 @@ fn stripe_q5_reference(rows: [&[u8]; 4], dst: &mut [u8; Q5_STRIPE]) {
 }
 
 #[target_feature(enable = "dotprod")]
-unsafe fn stripe_dot_q5(weights: &[[u8; Q5_STRIPE]], act: &[Q5DecodeBlock]) -> [f32; 4] {
+unsafe fn stripe_dot_q5(strip: &[[u8; Q5_STRIPE]], act: &[KDecodeBlock], dst: &mut [[f32; 4]]) {
     use core::arch::aarch64::*;
-    let mut y = vdupq_n_f32(0.0);
-    let z = vdupq_n_s32(0);
-    let mask = vdupq_n_u8(31);
-    for (i, (w, a)) in weights.iter().zip(act).enumerate() {
-        let p = w.as_ptr();
-        let d: float32x4_t;
-        let dm: float32x4_t;
-        let fp16 = vld1q_u16(p.cast());
-        core::arch::asm!(
-            "fcvtl {d:v}.4s, {h:v}.4h",
-            "fcvtl2 {m:v}.4s, {h:v}.8h",
-            d=out(vreg) d, m=out(vreg) dm, h=in(vreg) fp16, options(pure, nomem, nostack)
-        );
-        let scale = vmulq_n_f32(d, a.d);
-        let mut offset = z;
-        let a0 = vld1q_u8(p.add(16));
-        let a1 = vld1q_u8(p.add(32));
-        let m0 = vld1q_u8(p.add(48));
-        let m1 = vshrq_n_u8::<2>(vsriq_n_u8::<2>(m0, vsriq_n_u8::<2>(a1, a0)));
-        let six = vdupq_n_u8(63);
-        let sc0 = vandq_u8(a0, six);
-        let sc1 = vandq_u8(a1, six);
-        let m0 = vandq_u8(m0, six);
-        let groups = |x, y| {
-            [
-                vget_low_u8(x),
-                vget_high_u8(x),
-                vget_low_u8(y),
-                vget_high_u8(y),
-            ]
-        };
-        let scales = groups(sc0, sc1);
-        let mins = groups(m0, m1);
-        let dot = |g: usize| {
-            let base = p.add(64 + g * 80);
-            let ptr = a.qs.as_ptr().add(32 * g);
-            let x = vld1q_s8(ptr);
-            let xx = vld1q_s8(ptr.add(16));
-            let q0 = vld1q_u8(base);
-            let q1 = vld1q_u8(base.add(16));
-            let q2 = vld1q_u8(base.add(32));
-            let q3 = vld1q_u8(base.add(48));
-            let h = vld1q_u8(base.add(64));
-            let lo = |q| vreinterpretq_s8_u8(vandq_u8(q, mask));
-            let mut s0 = vdotq_laneq_s32::<0>(z, lo(q0), x);
-            let mut s1 = vdotq_laneq_s32::<1>(z, lo(q1), x);
-            s0 = vdotq_laneq_s32::<2>(s0, lo(q2), x);
-            s1 = vdotq_laneq_s32::<3>(s1, lo(q3), x);
-            s0 = vdotq_laneq_s32::<0>(s0, lo(vsriq_n_u8::<5>(vshlq_n_u8::<3>(h), q0)), xx);
-            s1 = vdotq_laneq_s32::<1>(s1, lo(vsriq_n_u8::<5>(vshlq_n_u8::<1>(h), q1)), xx);
-            s0 = vdotq_laneq_s32::<2>(s0, lo(vsriq_n_u8::<5>(vshrq_n_u8::<1>(h), q2)), xx);
-            s1 = vdotq_laneq_s32::<3>(s1, lo(vsriq_n_u8::<5>(vshrq_n_u8::<3>(h), q3)), xx);
-            vaddq_s32(s0, s1)
-        };
-        for j in 0..4 {
-            if let Some(future) = weights.get(i + 1) {
-                // One hint per 64-byte interval, including the tail.
-                let next = future.as_ptr().add(j * 192);
-                prefetch_l1(next);
-                prefetch_l1(next.add(64));
-                if j < 3 {
-                    prefetch_l1(next.add(128));
-                }
-            }
-            let s = vmovl_u8(scales[j]);
-            let m = vreinterpretq_s16_u16(vmovl_u8(mins[j]));
-            offset = vmlal_n_s16(offset, vget_low_s16(m), a.sums[2 * j]);
-            offset = vmlal_n_s16(offset, vget_high_s16(m), a.sums[2 * j + 1]);
-            let v = vmulq_s32(
-                dot(2 * j),
-                vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(s))),
+    // Enter the target-feature kernel once per strip. Keep constants live
+    // across tiles and store the four result lanes in one vector write.
+    for (tile, out) in dst.iter_mut().enumerate() {
+        let weights = &strip[tile * act.len()..];
+        let mut y = vdupq_n_f32(0.0);
+        let z = vdupq_n_s32(0);
+        let mask = vdupq_n_u8(31);
+        for (i, (w, a)) in weights.iter().zip(act).enumerate() {
+            let p = w.as_ptr();
+            let d: float32x4_t;
+            let dm: float32x4_t;
+            let fp16 = vld1q_u16(p.cast());
+            core::arch::asm!(
+                "fcvtl {d:v}.4s, {h:v}.4h",
+                "fcvtl2 {m:v}.4s, {h:v}.8h",
+                d=out(vreg) d, m=out(vreg) dm, h=in(vreg) fp16, options(pure, nomem, nostack)
             );
-            let pair = vmlaq_s32(v, dot(2 * j + 1), vreinterpretq_s32_u32(vmovl_high_u16(s)));
-            y = vfmaq_f32(y, scale, vcvtq_f32_s32(pair));
+            let scale = vmulq_n_f32(d, a.d);
+            let mut offset = z;
+            let a0 = vld1q_u8(p.add(16));
+            let a1 = vld1q_u8(p.add(32));
+            let m0 = vld1q_u8(p.add(48));
+            let m1 = vshrq_n_u8::<2>(vsriq_n_u8::<2>(m0, vsriq_n_u8::<2>(a1, a0)));
+            let six = vdupq_n_u8(63);
+            let sc0 = vandq_u8(a0, six);
+            let sc1 = vandq_u8(a1, six);
+            let m0 = vandq_u8(m0, six);
+            let groups = |x, y| {
+                [
+                    vget_low_u8(x),
+                    vget_high_u8(x),
+                    vget_low_u8(y),
+                    vget_high_u8(y),
+                ]
+            };
+            let scales = groups(sc0, sc1);
+            let mins = groups(m0, m1);
+            let dot = |g: usize| {
+                let base = p.add(64 + g * 80);
+                let ptr = a.qs.as_ptr().add(32 * g);
+                let x = vld1q_s8(ptr);
+                let xx = vld1q_s8(ptr.add(16));
+                let q0 = vld1q_u8(base);
+                let q1 = vld1q_u8(base.add(16));
+                let q2 = vld1q_u8(base.add(32));
+                let q3 = vld1q_u8(base.add(48));
+                let h = vld1q_u8(base.add(64));
+                let lo = |q| vreinterpretq_s8_u8(vandq_u8(q, mask));
+                let mut s0 = vdotq_laneq_s32::<0>(z, lo(q0), x);
+                let mut s1 = vdotq_laneq_s32::<1>(z, lo(q1), x);
+                s0 = vdotq_laneq_s32::<2>(s0, lo(q2), x);
+                s1 = vdotq_laneq_s32::<3>(s1, lo(q3), x);
+                s0 = vdotq_laneq_s32::<0>(s0, lo(vsriq_n_u8::<5>(vshlq_n_u8::<3>(h), q0)), xx);
+                s1 = vdotq_laneq_s32::<1>(s1, lo(vsriq_n_u8::<5>(vshlq_n_u8::<1>(h), q1)), xx);
+                s0 = vdotq_laneq_s32::<2>(s0, lo(vsriq_n_u8::<5>(vshrq_n_u8::<1>(h), q2)), xx);
+                s1 = vdotq_laneq_s32::<3>(s1, lo(vsriq_n_u8::<5>(vshrq_n_u8::<3>(h), q3)), xx);
+                vaddq_s32(s0, s1)
+            };
+            for j in 0..4 {
+                if let Some(future) = ahead(weights, i) {
+                    // One hint per 64-byte interval, including the tail.
+                    let next = future.as_ptr().add(j * 192);
+                    prefetch_l1(next);
+                    prefetch_l1(next.add(64));
+                    if j < 3 {
+                        prefetch_l1(next.add(128));
+                    }
+                }
+                let s = vmovl_u8(scales[j]);
+                let m = vreinterpretq_s16_u16(vmovl_u8(mins[j]));
+                offset = vmlal_n_s16(offset, vget_low_s16(m), a.sums[2 * j]);
+                offset = vmlal_n_s16(offset, vget_high_s16(m), a.sums[2 * j + 1]);
+                let v = vmulq_s32(
+                    dot(2 * j),
+                    vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(s))),
+                );
+                let pair = vmlaq_s32(v, dot(2 * j + 1), vreinterpretq_s32_u32(vmovl_high_u16(s)));
+                y = vfmaq_f32(y, scale, vcvtq_f32_s32(pair));
+            }
+            y = vfmsq_f32(y, vmulq_n_f32(dm, a.d), vcvtq_f32_s32(offset));
         }
-        y = vfmsq_f32(y, vmulq_n_f32(dm, a.d), vcvtq_f32_s32(offset));
+        vst1q_f32(out.as_mut_ptr(), y);
     }
-    let mut out = [0.; 4];
-    vst1q_f32(out.as_mut_ptr(), y);
-    out
 }
 
 const Q6_STRIPE: usize = 848;
@@ -418,54 +416,109 @@ fn stripe_q6(rows: [&[u8]; 4], dst: &mut [u8; Q6_STRIPE]) {
 }
 
 #[target_feature(enable = "dotprod")]
-unsafe fn stripe_dot_q6(weights: &[[u8; Q6_STRIPE]], act: &[Q8_KActivationBlock]) -> [f32; 4] {
+unsafe fn stripe_dot_q6(strip: &[[u8; Q6_STRIPE]], act: &[KDecodeBlock], dst: &mut [[f32; 4]]) {
     use core::arch::aarch64::*;
-    let mut y = vdupq_n_f32(0.);
-    let z = vdupq_n_s32(0);
-    let signed = |q| vshrq_n_s8::<2>(vreinterpretq_s8_u8(q));
-    for (i, (w, a)) in weights.iter().zip(act).enumerate() {
-        let p = w.as_ptr();
-        let d = vmulq_n_f32(vld1q_f32(p.cast()), a.d);
-        let mut even = z;
-        let mut odd = z;
-        for pair in 0..8 {
-            if let Some(next) = weights.get(i + 1) {
-                // 848 bytes span fourteen 64-byte intervals.
-                let offset = pair * 128;
-                if offset < Q6_STRIPE {
-                    prefetch_l1(next.as_ptr().add(offset));
-                    prefetch_l1(next.as_ptr().add(offset + 64));
+    // Enter the target-feature kernel once per strip. Keep constants live
+    // across tiles and store the four result lanes in one vector write.
+    for (tile, out) in dst.iter_mut().enumerate() {
+        let weights = &strip[tile * act.len()..];
+        let mut y = vdupq_n_f32(0.);
+        let z = vdupq_n_s32(0);
+        let signed = |q| vshrq_n_s8::<2>(vreinterpretq_s8_u8(q));
+        for (i, (w, a)) in weights.iter().zip(act).enumerate() {
+            let p = w.as_ptr();
+            let d = vmulq_n_f32(vld1q_f32(p.cast()), a.d);
+            let mut even = z;
+            let mut odd = z;
+            for pair in 0..8 {
+                if let Some(next) = ahead(weights, i) {
+                    // 848 bytes span fourteen 64-byte intervals.
+                    let offset = pair * 128;
+                    if offset < Q6_STRIPE {
+                        prefetch_l1(next.as_ptr().add(offset));
+                        prefetch_l1(next.as_ptr().add(offset + 64));
+                    }
                 }
+                let dot = |g: usize| {
+                    let base = p.add(80 + 48 * g);
+                    let x = vld1q_s8(a.qs.as_ptr().add(16 * g));
+                    let q0 = vld1q_u8(base);
+                    let q1 = vld1q_u8(base.add(16));
+                    let h = vld1q_u8(base.add(32));
+                    let q2 = vsliq_n_u8::<6>(vshrq_n_u8::<2>(h), q0);
+                    let q3 = vsliq_n_u8::<6>(vshlq_n_u8::<2>(h), q1);
+                    let s0 = vdotq_laneq_s32::<0>(z, signed(q0), x);
+                    let s1 = vdotq_laneq_s32::<1>(z, signed(q1), x);
+                    let s0 = vdotq_laneq_s32::<2>(s0, signed(q2), x);
+                    let s1 = vdotq_laneq_s32::<3>(s1, signed(q3), x);
+                    vaddq_s32(s0, s1)
+                };
+                let sc = vmovl_s8(vld1_s8(p.add(16 + pair * 8).cast()));
+                even = vmlaq_s32(even, dot(pair * 2), vmovl_s16(vget_low_s16(sc)));
+                odd = vmlaq_s32(odd, dot(pair * 2 + 1), vmovl_high_s16(sc));
             }
-            let dot = |g: usize| {
-                let base = p.add(80 + 48 * g);
-                let x = vld1q_s8(a.qs.as_ptr().add(16 * g));
-                let q0 = vld1q_u8(base);
-                let q1 = vld1q_u8(base.add(16));
-                let h = vld1q_u8(base.add(32));
-                let q2 = vsliq_n_u8::<6>(vshrq_n_u8::<2>(h), q0);
-                let q3 = vsliq_n_u8::<6>(vshlq_n_u8::<2>(h), q1);
-                let s0 = vdotq_laneq_s32::<0>(z, signed(q0), x);
-                let s1 = vdotq_laneq_s32::<1>(z, signed(q1), x);
-                let s0 = vdotq_laneq_s32::<2>(s0, signed(q2), x);
-                let s1 = vdotq_laneq_s32::<3>(s1, signed(q3), x);
-                vaddq_s32(s0, s1)
-            };
-            let sc = vmovl_s8(vld1_s8(p.add(16 + pair * 8).cast()));
-            even = vmlaq_s32(even, dot(pair * 2), vmovl_s16(vget_low_s16(sc)));
-            odd = vmlaq_s32(odd, dot(pair * 2 + 1), vmovl_high_s16(sc));
+            let total = vaddq_s32(even, odd);
+            // Keep block rounding identical to single-row decode.
+            y = vaddq_f32(y, vmulq_f32(d, vcvtq_f32_s32(total)));
         }
-        let total = vaddq_s32(even, odd);
-        // Keep block rounding identical to single-row decode.
-        y = vaddq_f32(y, vmulq_f32(d, vcvtq_f32_s32(total)));
+        vst1q_f32(out.as_mut_ptr(), y);
     }
-    let mut out = [0.; 4];
-    vst1q_f32(out.as_mut_ptr(), y);
-    out
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_decode_reuses_storage_and_matches_q8_codes_and_scales() {
+        if !std::arch::is_aarch64_feature_detected!("neon") {
+            return;
+        }
+        let mut compact = Vec::new();
+        for n in [35, 6, 1, 35] {
+            let values: Vec<_> = (0..n * 256)
+                .map(|i| match i / 256 {
+                    0 => 0.0,
+                    1 => f32::from_bits(1),
+                    2 => {
+                        if i % 2 == 0 {
+                            -127.0
+                        } else {
+                            1.5
+                        }
+                    }
+                    _ => ((i * 97) % 211) as f32 / 5. - 19.,
+                })
+                .collect();
+            let mut reference = vec![Q8_KActivationBlock::default(); n];
+            quantize_row_q8_k_into(&values, &mut reference);
+            prepare_k_decode::<true>(&values, &mut compact);
+            assert_eq!(compact.len(), 35);
+            for (a, b) in compact.iter_mut().zip(&reference) {
+                assert_eq!(a.qs, b.qs);
+                assert_eq!(a.d.to_bits(), b.d.to_bits());
+                assert_eq!(a.sums, KDecodeBlock::from(b).sums);
+                a.sums.fill(42);
+                a.qs.fill(-128);
+                a.d = f32::NAN;
+            }
+            prepare_k_decode::<false>(&values, &mut compact);
+            for (a, b) in compact.iter().zip(&reference) {
+                assert_eq!(a.qs, b.qs);
+                assert_eq!(a.d.to_bits(), b.d.to_bits());
+                assert_eq!(a.sums, [42; 8]);
+            }
+        }
+    }
+
+    #[test]
+    fn stripe_prefetch_stays_inside_each_worker_strip() {
+        let strip = [0, 1, 2, 3];
+        assert_eq!(ahead(&strip, 0), Some(&2));
+        assert_eq!(ahead(&strip, 1), Some(&3));
+        assert_eq!(ahead(&strip, 2), Some(&3));
+        assert_eq!(ahead(&strip, 3), None);
+        assert_eq!(ahead(&strip[..1], 0), None);
+    }
 
     #[test]
     fn neon_packing_matches_every_byte_of_q5_reference() {

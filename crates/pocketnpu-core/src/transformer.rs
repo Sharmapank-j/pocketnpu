@@ -121,6 +121,11 @@ struct PackedWeightView<'a> {
     payload: &'a [u8],
 }
 
+// Owned tiles are movable across turns of the same mapped model. Never
+// retain a pointer into the mapping or clone a matrix-sized allocation.
+#[cfg(target_arch = "aarch64")]
+pub(crate) struct DecodeTiles(Vec<Option<crate::kernels::stripes::Stripes>>);
+
 struct LinearWeight<'a> {
     #[cfg(target_arch = "aarch64")]
     stripes: std::sync::OnceLock<crate::kernels::stripes::Stripes>,
@@ -696,6 +701,36 @@ impl<'a> TransformerModel<'a> {
         })
     }
 
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn take_tiles(&mut self) -> DecodeTiles {
+        let mut tiles = Vec::with_capacity(self.layers.len() * 3 + 1);
+        for l in &mut self.layers {
+            tiles.push(l.w_gate.stripes.take());
+            tiles.push(l.w_up.stripes.take());
+            tiles.push(l.w_down.stripes.take());
+        }
+        tiles.push(self.lm_head.stripes.take());
+        DecodeTiles(tiles)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn restore_tiles(&self, tiles: DecodeTiles) -> usize {
+        let weights = self
+            .layers
+            .iter()
+            .flat_map(|l| [&l.w_gate, &l.w_up, &l.w_down])
+            .chain([&self.lm_head]);
+        assert_eq!(tiles.0.len(), self.layers.len() * 3 + 1);
+        let mut bytes = 0;
+        for (w, tile) in weights.zip(tiles.0) {
+            if let Some(tile) = tile {
+                bytes += tile.bytes();
+                assert!(w.stripes.set(tile).is_ok());
+            }
+        }
+        bytes
+    }
+
     /// Build optional read-only decode tiles once, leaving the GGUF mapping
     /// intact for prompt prefill. Install a gate/up pair only if both fit.
     #[cfg(target_arch = "aarch64")]
@@ -712,12 +747,18 @@ impl<'a> TransformerModel<'a> {
             }
             Stripes::prepare(w.quant, w.raw_bytes, w.rows, w.cols, limit, workers)
         };
+        // Install only after all work finishes. A cancelled setup can be
+        // retried without stranding partially initialized OnceLocks.
+        let mut pending = Vec::new();
         let mut remaining = budget;
         if budget == 0 || pool.worker_count() != 2 {
             return 0;
         }
         for layer in &self.layers {
-            if cancel() || remaining == 0 {
+            if cancel() {
+                return 0;
+            }
+            if remaining == 0 {
                 break;
             }
             let gate = &layer.w_gate;
@@ -738,19 +779,28 @@ impl<'a> TransformerModel<'a> {
                 continue;
             };
             remaining -= g.bytes() + u.bytes();
-            let _ = gate.stripes.set(g);
-            let _ = up.stripes.set(u);
+            pending.push((gate, g));
+            pending.push((up, u));
         }
         for w in self.layers.iter().map(|l| &l.w_down).chain([&self.lm_head]) {
-            if cancel() || remaining == 0 {
+            if cancel() {
+                return 0;
+            }
+            if remaining == 0 {
                 break;
             }
             // Gate and up already use the two workers as a pair. Split each
             // standalone down or vocabulary matrix across the same pool.
             if let Some(m) = build(w, remaining, Some(pool)) {
                 remaining -= m.bytes();
-                let _ = w.stripes.set(m);
+                pending.push((w, m));
             }
+        }
+        if cancel() {
+            return 0;
+        }
+        for (w, tile) in pending {
+            assert!(w.stripes.set(tile).is_ok());
         }
         budget - remaining
     }

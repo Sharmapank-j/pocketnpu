@@ -1,5 +1,11 @@
 # MediMind upgrade comparison
 
+## R17 · 27 December 2026
+
+R17 led llama.cpp in sustained CPU decoding by 1.7% on Windows and 6.0% on the POCO. The 97-token prefill gain over llama.cpp was 7.5% on Windows and 19.8% on the POCO. Against e8797ff, Windows prefill fell 4.7% and sustained decode changed by less than 0.5% on both platforms. The POCO retained its full CPU 6 ceiling across 219 samples with breaks between runs.
+
+See the [method, regressions and checks](../MEDIMIND-20261227-r17.md) and [per-run measurements](../medimind-20261227-r17.json).
+
 ## R16 · 22 December 2026
 
 R16 led llama.cpp by 7.8% on Windows and 5.6% on the POCO for sustained CPU decoding. Both fell short of the 20–30% target. Windows reported no performance limits in the samples. The POCO lowered its CPU ceiling during both the main comparison and a repeat with longer breaks. Compared with R15, Windows prefill improved by 8.9% on a 97-token prompt. Long-request weight preparation on the POCO fell from 619 to 486 ms.

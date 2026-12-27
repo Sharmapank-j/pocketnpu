@@ -379,15 +379,15 @@ impl BundleWeight {
     }
 }
 
-fn validate_mat_location(
+pub(crate) fn validate_mat_location(
     name: &str,
     loc: &TensorLocation,
     expected_rows: usize,
     expected_cols: usize,
 ) -> Result<(usize, usize, usize), OutOfCoreError> {
-    let cols = loc.dims.first().copied().unwrap_or(0) as usize;
-    let rows = loc.dims.get(1).copied().unwrap_or(1) as usize;
-    if rows != expected_rows || cols != expected_cols {
+    let cols = loc.dims.first().copied().unwrap_or(0);
+    let rows = loc.dims.get(1).copied().unwrap_or(1);
+    if rows != expected_rows as u64 || cols != expected_cols as u64 {
         return Err(OutOfCoreError::InvalidShape(format!(
             "tensor '{name}' dims {:?}, expected [cols={}, rows={}]",
             loc.dims, expected_cols, expected_rows
@@ -395,18 +395,20 @@ fn validate_mat_location(
     }
     let row_bytes = loc
         .quant_type
-        .tensor_nbytes(cols as u64)
-        .ok_or(KernelError::UnsupportedQuant(loc.quant_type))? as usize;
-    let expected_bytes = (rows as u64)
-        .checked_mul(row_bytes as u64)
+        .tensor_nbytes(cols)
+        .ok_or(KernelError::UnsupportedQuant(loc.quant_type))?;
+    let expected_bytes = rows
+        .checked_mul(row_bytes)
         .ok_or_else(|| OutOfCoreError::InvalidShape(format!("byte overflow for '{name}'")))?;
+    let row_bytes = usize::try_from(row_bytes)
+        .map_err(|_| OutOfCoreError::InvalidShape(format!("row overflow for '{name}'")))?;
     if loc.byte_size < expected_bytes {
         return Err(OutOfCoreError::InvalidShape(format!(
             "tensor '{name}' truncated: byte_size={} < expected={}",
             loc.byte_size, expected_bytes
         )));
     }
-    Ok((rows, cols, row_bytes))
+    Ok((expected_rows, expected_cols, row_bytes))
 }
 
 /// Read and dequantize any small tensor (1D norm/bias or 2D conv kernel) into contiguous FP32.

@@ -6,7 +6,7 @@
 
 PocketNPU is an independent Rust inference engine with portable CPU paths and specialized ARM64 and x86-64 kernels. Try the Android chat app, run the CLI, or integrate the engine through the [Android SDK](android/engine), [C API](include/pocketnpu.h) or [Python bindings](python/pocketnpu.py).
 
-[Release v0.1.1](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.1) Â· [Development benchmarks](docs/MEDIMIND-20261222-r16.md) Â· [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) Â· [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
+[Release v0.1.1](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.1) Â· [Development benchmarks](docs/MEDIMIND-20261227-r17.md) Â· [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) Â· [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
 
 ## Android app
 
@@ -54,18 +54,16 @@ Dense chat uses classifier labels for photos. The experimental hybrid pipeline s
 
 ## Engine measurements
 
-The [R16 development comparison](docs/MEDIMIND-20261222-r16.md) tested MediMind v2 Q5_K_M on CPU. Rates are median tokens per second across three rotating rounds. The downloads above remain at v0.1.1.
+The [R17 development comparison](docs/MEDIMIND-20261227-r17.md) tested MediMind v2 Q5_K_M on CPU. Rates are median tokens per second across six rotating Windows rounds and three POCO rounds per workload. The downloads above remain at v0.1.1.
 
-| Workload | PocketNPU R16 | llama.cpp | Relative speed |
+| Workload | PocketNPU R17 | llama.cpp | Relative speed |
 | --- | ---: | ---: | ---: |
-| Windows decode, 220 tokens | 27.40 | 25.41 | +7.8% |
-| POCO decode, 201 tokens | 11.89 | 11.26 | +5.6% |
-| Windows prefill, 97 tokens | 307.87 | 305.13 | +0.9% |
-| POCO prefill, 97 tokens | 36.29 | 31.83 | +14.0% |
+| Windows decode, 220 tokens | 26.95 | 26.50 | +1.7% |
+| POCO decode, 201 tokens | 11.91 | 11.24 | +6.0% |
+| Windows prefill, 97 tokens | 210.53 | 195.76 | +7.5% |
+| POCO prefill, 97 tokens | 37.65 | 31.43 | +19.8% |
 
-R16 led llama.cpp by 7.8% on Windows and 5.6% on the POCO for sustained CPU decoding. Both fell short of the 20–30% target. Windows reported no performance limits in the samples. The POCO lowered its CPU ceiling during both the main comparison and a repeat with longer breaks. Text and decode steps matched llama.cpp within each platform. Long continuations differed across platforms.
-
-In a separate two-pair POCO check after cooling, all 76 samples showed the full CPU ceiling. R16 led by 4.5% at 11.77 versus 11.26 tokens/s.
+The sustained leads fell short of the 20–30% goal. Both changed by less than half a percent in absolute speed against the previous commit. Windows prefill on 97 tokens fell 4.7% against that commit. POCO short-answer decoding trailed llama.cpp by 1.1%. No performance limit appeared in the Windows samples and the sampled POCO CPU ceiling held at 2.208 GHz. Long continuations matched llama.cpp within each platform but differed across platforms.
 
 See the [development status](docs/audit/CURRENT_STATUS.md), [implementation and test report](docs/audit/IMPLEMENTATION_REPORT.md) and [update workflow](AGENTS.md).
 

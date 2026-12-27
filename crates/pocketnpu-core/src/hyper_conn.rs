@@ -2,8 +2,10 @@
 
 use std::sync::Arc;
 
-use crate::bundle::ModelBundle;
-use crate::bundle_weights::{read_f32_tensor_from_bundle, BundleWeight, OutOfCoreError};
+use crate::bundle::{ModelBundle, TensorLocation};
+use crate::bundle_weights::{
+    read_f32_tensor_from_bundle, validate_mat_location, BundleWeight, OutOfCoreError,
+};
 use crate::kernels::{dequantize_row_to_f32, ActivationScratch};
 use crate::ops::{grouped_rmsnorm_into, sigmoid_f32, silu_f32};
 use crate::pool::ClusterPool;
@@ -21,6 +23,28 @@ pub struct HcMixWeights {
     pub up: BundleWeight,
 }
 
+// A split tensor must occupy exactly its rows. Trailing bytes in the down
+// matrix would move the first injection row when concatenating equal formats.
+fn split_row_bytes(
+    name: &str,
+    loc: &TensorLocation,
+    rows: usize,
+    cols: usize,
+) -> Result<usize, OutOfCoreError> {
+    let (_, _, stride) = validate_mat_location(name, loc, rows, cols)?;
+    if stride == 0
+        || loc.dims.iter().skip(2).any(|&d| d != 1)
+        || rows.checked_mul(cols).map(|n| n as u64) != Some(loc.numel)
+        || rows.checked_mul(stride).map(|n| n as u64) != Some(loc.byte_size)
+        || loc.byte_size > isize::MAX as u64
+    {
+        return Err(OutOfCoreError::InvalidShape(format!(
+            "invalid split tensor layout for '{name}'"
+        )));
+    }
+    Ok(stride)
+}
+
 impl HcMixWeights {
     /// Load `blk.{il}.hc_{kind}_{norm,down_inject,up}` or `output_hc_{norm,down,up}`.
     pub fn load(
@@ -32,13 +56,20 @@ impl HcMixWeights {
         has_inject: bool,
         resident: bool,
     ) -> Result<Self, OutOfCoreError> {
-        let hc_dim = hc * n_embd;
+        let invalid =
+            || OutOfCoreError::InvalidShape(format!("invalid mixer dimensions for '{prefix}'"));
+        let hc_dim = hc
+            .checked_mul(n_embd)
+            .filter(|&d| d != 0)
+            .ok_or_else(invalid)?;
+        let down_rows = low_rank
+            .checked_add(if has_inject { hc } else { 0 })
+            .ok_or_else(invalid)?;
         let norm_name = format!("{prefix}_norm.weight");
         let up_name = format!("{prefix}_up.weight");
         let norm = read_f32_tensor_from_bundle(bundle, &norm_name, hc_dim)?;
         let up = BundleWeight::load(bundle, &up_name, hc_dim, low_rank, resident)?;
 
-        let down_rows = if has_inject { low_rank + hc } else { low_rank };
         let di_name = format!("{prefix}_down_inject.weight");
         let down_inject = if has_inject && bundle.tensor(&di_name).is_none() {
             // Legacy fallback when checkpoint stores separate `down` + `inject` tensors.
@@ -46,16 +77,20 @@ impl HcMixWeights {
             let inj_only = format!("{prefix}_inject.weight");
             let d_loc = bundle
                 .tensor(&down_only)
-                .ok_or_else(|| OutOfCoreError::MissingTensor(di_name.clone()))?;
+                .ok_or_else(|| OutOfCoreError::MissingTensor(down_only.clone()))?;
             let i_loc = bundle
                 .tensor(&inj_only)
                 .ok_or_else(|| OutOfCoreError::MissingTensor(inj_only.clone()))?;
-            let d_bytes = bundle.read_tensor_alloc(&down_only)?;
-            let i_bytes = bundle.read_tensor_alloc(&inj_only)?;
+            let d_rb = split_row_bytes(&down_only, d_loc, low_rank, hc_dim)?;
+            let i_rb = split_row_bytes(&inj_only, i_loc, hc, hc_dim)?;
             if d_loc.quant_type == i_loc.quant_type {
-                let mut combined = Vec::with_capacity(d_bytes.len() + i_bytes.len());
-                combined.extend_from_slice(&d_bytes);
-                combined.extend_from_slice(&i_bytes);
+                let len = down_rows.checked_mul(d_rb).ok_or_else(invalid)?;
+                let mut combined = Vec::new();
+                combined.try_reserve_exact(len).map_err(|_| invalid())?;
+                combined.resize(len, 0);
+                let (down, inject) = combined.split_at_mut(low_rank * d_rb);
+                bundle.read_tensor_slice(&down_only, 0, down)?;
+                bundle.read_tensor_slice(&inj_only, 0, inject)?;
                 BundleWeight::Resident {
                     quant: d_loc.quant_type,
                     bytes: combined,
@@ -63,45 +98,25 @@ impl HcMixWeights {
                     cols: hc_dim,
                 }
             } else {
-                // Convert both to F32 row-major cleanly if quant types differ.
-                let mut f32_all = vec![0.0f32; down_rows * hc_dim];
-                let d_rb = d_loc
-                    .quant_type
-                    .tensor_nbytes(hc_dim as u64)
-                    .ok_or_else(|| {
-                        OutOfCoreError::MissingTensor(format!(
-                            "{down_only} (unsupported quant {:?})",
-                            d_loc.quant_type
-                        ))
-                    })? as usize;
-                let i_rb = i_loc
-                    .quant_type
-                    .tensor_nbytes(hc_dim as u64)
-                    .ok_or_else(|| {
-                        OutOfCoreError::MissingTensor(format!(
-                            "{inj_only} (unsupported quant {:?})",
-                            i_loc.quant_type
-                        ))
-                    })? as usize;
-                for r in 0..low_rank {
-                    dequantize_row_to_f32(
-                        d_loc.quant_type,
-                        &d_bytes[r * d_rb..(r + 1) * d_rb],
-                        hc_dim,
-                        &mut f32_all[r * hc_dim..(r + 1) * hc_dim],
-                    )?;
-                }
-                for r in 0..hc {
-                    dequantize_row_to_f32(
-                        i_loc.quant_type,
-                        &i_bytes[r * i_rb..(r + 1) * i_rb],
-                        hc_dim,
-                        &mut f32_all[(low_rank + r) * hc_dim..(low_rank + r + 1) * hc_dim],
-                    )?;
-                }
-                let mut raw_f32 = Vec::with_capacity(f32_all.len() * 4);
-                for v in f32_all {
-                    raw_f32.extend_from_slice(&v.to_le_bytes());
+                // Decode one row at a time to avoid keeping two full F32 matrices.
+                let len = down_rows
+                    .checked_mul(hc_dim)
+                    .and_then(|n| n.checked_mul(4))
+                    .ok_or_else(invalid)?;
+                let mut raw_f32 = Vec::new();
+                raw_f32.try_reserve_exact(len).map_err(|_| invalid())?;
+                let mut row = vec![0.0f32; hc_dim];
+                for (name, quant, stride) in [
+                    (&down_only, d_loc.quant_type, d_rb),
+                    (&inj_only, i_loc.quant_type, i_rb),
+                ] {
+                    let bytes = bundle.read_tensor_alloc(name)?;
+                    for src in bytes.chunks_exact(stride) {
+                        dequantize_row_to_f32(quant, src, hc_dim, &mut row)?;
+                        for v in &row {
+                            raw_f32.extend_from_slice(&v.to_le_bytes());
+                        }
+                    }
                 }
                 BundleWeight::Resident {
                     quant: QuantType::F32,
@@ -317,6 +332,41 @@ mod tests {
     use super::*;
     use crate::kernels::{compute_parity_stats, quantize_row_to_gguf_q8_0};
     use crate::ops::rmsnorm_scalar;
+
+    #[test]
+    fn split_weights_validate_geometry_and_exact_row_lengths() {
+        let mut loc = TensorLocation {
+            component_idx: 0,
+            provider: Arc::new(crate::storage_provider::InMemoryStorageProvider::new(
+                "mix",
+                vec![],
+            )),
+            abs_offset: 0,
+            byte_size: 68,
+            quant_type: QuantType::Q8_0,
+            dims: vec![32, 2],
+            numel: 64,
+        };
+        assert_eq!(split_row_bytes("down", &loc, 2, 32).unwrap(), 34);
+        assert!(split_row_bytes("down", &loc, 1, 32).is_err());
+        assert!(split_row_bytes("inject", &loc, 2, 31).is_err());
+        for bad_size in [67, 69, u64::MAX] {
+            loc.byte_size = bad_size;
+            assert!(split_row_bytes("inject", &loc, 2, 32).is_err());
+        }
+        loc.quant_type = QuantType::F16;
+        loc.byte_size = 128;
+        assert_eq!(split_row_bytes("inject", &loc, 2, 32).unwrap(), 64);
+        loc.dims.push(2);
+        assert!(split_row_bytes("inject", &loc, 2, 32).is_err());
+        loc.dims.pop();
+        loc.quant_type = QuantType::Unknown(31337);
+        assert!(split_row_bytes("down", &loc, 2, 32).is_err());
+        loc.quant_type = QuantType::F32;
+        loc.dims = vec![32, usize::MAX as u64];
+        loc.byte_size = u64::MAX;
+        assert!(split_row_bytes("down", &loc, usize::MAX, 32).is_err());
+    }
 
     #[test]
     fn hc_mix_and_combine_match_fp32_reference() {

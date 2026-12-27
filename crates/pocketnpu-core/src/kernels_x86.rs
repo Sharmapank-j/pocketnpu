@@ -2276,6 +2276,10 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                 };
                 let mut acc0 = _mm256_setzero_si256();
                 let mut acc1 = _mm256_setzero_si256();
+                // Keep independent VNNI dependency chains for each half of the
+                // activation pair. Merge exactly before the floating-point FMA.
+                let mut upper0 = _mm256_setzero_si256();
+                let mut upper1 = _mm256_setzero_si256();
                 for chunk in 0..4 {
                     let va0 = _mm256_loadu_si256(ap.add(chunk * 64).cast());
                     let va1 = _mm256_loadu_si256(ap.add(chunk * 64 + 32).cast());
@@ -2330,16 +2334,10 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                     let p10 = _mm256_maddubs_epi16(u10, va0);
                     let p11 = _mm256_maddubs_epi16(u11, va1);
                     if VNNI {
-                        acc0 = _mm256_dpwssd_avx_epi32(
-                            _mm256_dpwssd_avx_epi32(acc0, p00, f00),
-                            p01,
-                            f01,
-                        );
-                        acc1 = _mm256_dpwssd_avx_epi32(
-                            _mm256_dpwssd_avx_epi32(acc1, p10, f10),
-                            p11,
-                            f11,
-                        );
+                        acc0 = _mm256_dpwssd_avx_epi32(acc0, p00, f00);
+                        acc1 = _mm256_dpwssd_avx_epi32(acc1, p10, f10);
+                        upper0 = _mm256_dpwssd_avx_epi32(upper0, p01, f01);
+                        upper1 = _mm256_dpwssd_avx_epi32(upper1, p11, f11);
                     } else {
                         acc0 = _mm256_add_epi32(
                             acc0,
@@ -2356,6 +2354,10 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                             ),
                         );
                     }
+                }
+                if VNNI {
+                    acc0 = _mm256_add_epi32(acc0, upper0);
+                    acc1 = _mm256_add_epi32(acc1, upper1);
                 }
                 let small = _mm_loadu_si128(a.sums32.as_ptr().cast());
                 // The two rows consume the same activation sums. Keep their

@@ -658,6 +658,39 @@ pub fn generate_speculative_greedy_at_pos(
     initial_rope_pos: usize,
     max_new_tokens: usize,
     eos_token_id: Option<usize>,
+    mtp: Option<(&MtpDraftModel, &mut MtpState)>,
+    controller: &mut MtpController,
+    thermal: ThermalRegime,
+    pool: Option<&ClusterPool>,
+    core_weights: Option<&[u32]>,
+    cancelled: impl FnMut() -> bool,
+) -> Result<SpeculativeGenerationResult, OutOfCoreError> {
+    generate_speculative_greedy_until(
+        trunk_model,
+        trunk_state,
+        prompt_tokens,
+        initial_rope_pos,
+        max_new_tokens,
+        |token| eos_token_id == Some(token),
+        mtp,
+        controller,
+        thermal,
+        pool,
+        core_weights,
+        cancelled,
+    )
+}
+
+// Bundle tokenizers can supply multiple stop tokens. Recognize them before
+// committing draft rows so the trunk and conversation cache share a boundary.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn generate_speculative_greedy_until(
+    trunk_model: &HybridMoeModel,
+    trunk_state: &mut HybridMoeState,
+    prompt_tokens: &[usize],
+    initial_rope_pos: usize,
+    max_new_tokens: usize,
+    is_stop: impl Fn(usize) -> bool,
     mut mtp: Option<(&MtpDraftModel, &mut MtpState)>,
     controller: &mut MtpController,
     thermal: ThermalRegime,
@@ -700,9 +733,14 @@ pub fn generate_speculative_greedy_at_pos(
     }
     rope_cursor += prompt_tokens.len();
 
-    let mut generated = Vec::with_capacity(max_new_tokens);
+    // At most one uncommitted output can follow a full trunk.
+    let room = trunk_state
+        .kv
+        .max_seq_len()
+        .saturating_sub(trunk_state.seq_len);
+    let mut generated = Vec::with_capacity(max_new_tokens.min(room.saturating_add(1)));
     let mut pending_tok = argmax(&prompt_logits);
-    if eos_token_id == Some(pending_tok) {
+    if is_stop(pending_tok) {
         generated.push(pending_tok);
         return Ok(SpeculativeGenerationResult {
             generated_tokens: generated,
@@ -814,7 +852,9 @@ pub fn generate_speculative_greedy_at_pos(
         // Accept longest contiguous draft prefix matching greedy target predictions.
         let mut accepted_drafts = 0usize;
         let mut next_tok_after_accepted = argmax(&batch_logits[..v]);
-        while accepted_drafts < draft_k {
+        // Never accept a stop row. Rejection replay then commits only
+        // the visible prefix, and the pending-stop branch terminates below.
+        while accepted_drafts < draft_k && !is_stop(next_tok_after_accepted) {
             if verify_tokens[accepted_drafts + 1] == next_tok_after_accepted {
                 accepted_drafts += 1;
                 next_tok_after_accepted =
@@ -854,7 +894,7 @@ pub fn generate_speculative_greedy_at_pos(
         let mut hit_eos = false;
         for &tok in &verify_tokens[..=accepted_drafts] {
             generated.push(tok);
-            if eos_token_id == Some(tok) || generated.len() >= max_new_tokens {
+            if is_stop(tok) || generated.len() >= max_new_tokens {
                 hit_eos = true;
                 break;
             }
@@ -866,7 +906,7 @@ pub fn generate_speculative_greedy_at_pos(
         pending_tok = next_tok_after_accepted;
         current_h
             .copy_from_slice(&batch_hc[accepted_drafts * hc_dim..(accepted_drafts + 1) * hc_dim]);
-        if eos_token_id == Some(pending_tok) {
+        if is_stop(pending_tok) {
             generated.push(pending_tok);
             break;
         }

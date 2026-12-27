@@ -218,17 +218,22 @@ impl BackendRegistry {
             kind: BackendKind::VulkanCompute,
             name: "Vulkan 1.1 Compute".to_string(),
             support: if hw.accel.vulkan_available {
-                BackendSupportLevel::VerifiedExecution
+                BackendSupportLevel::HardwarePresentProbeOnly
             } else {
                 BackendSupportLevel::Unsupported
             },
-            active_by_default: hw.accel.vulkan_available && !is_sm6375_adreno619,
+            // A successful loader probe does not instantiate a backend.
+            // Only the explicit Vulkan prefill option attempts initialization.
+            active_by_default: false,
             detail: match (&hw.accel.vulkan_device, is_sm6375_adreno619) {
                 (Some(v), true) => format!(
                     "{} gated off by default on SM6375 (measured slower than CPU)",
                     v.device_name
                 ),
-                (Some(v), false) => format!("{} ready for calibrated M>=8 prefill", v.device_name),
+                (Some(v), false) => format!(
+                    "{} detected, prefill requires explicit initialization",
+                    v.device_name
+                ),
                 (None, _) if hw.accel.vulkan_available => format!(
                     "Vulkan runtime loaded ({})",
                     hw.accel
@@ -326,6 +331,26 @@ impl BackendRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vulkan_loader_probe_never_implies_active_execution() {
+        let mut hw = HardwareProfile::collect();
+        hw.accel.vulkan_device = None;
+        for present in [true, false] {
+            hw.accel.vulkan_available = present;
+            let registry = BackendRegistry::discover(&hw);
+            let v = registry.get(BackendKind::VulkanCompute).unwrap();
+            assert!(!v.active_by_default);
+            assert_eq!(
+                v.support,
+                if present {
+                    BackendSupportLevel::HardwarePresentProbeOnly
+                } else {
+                    BackendSupportLevel::Unsupported
+                }
+            );
+        }
+    }
 
     #[test]
     fn registry_discovers_honest_capabilities_without_faking_accelerators() {

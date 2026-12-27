@@ -469,7 +469,7 @@ unsafe fn quantize_row_q8_k_into_neon(
     }
 }
 
-/// Quantize directly into either the general input or the smaller Q5 layout.
+/// Quantize directly into either the general input or the compact decode layout.
 /// The callback consumes exact signed sums of each 16-byte vector.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
@@ -3315,16 +3315,23 @@ pub fn vec_dot_q5_k_q8_k_m8(
 pub(crate) mod stripes;
 
 #[cfg(target_arch = "aarch64")]
-fn prepare_q5(input: &[f32], blocks: &mut Vec<Q5DecodeBlock>) {
-    blocks.resize_with(input.len() / 256, || Q5DecodeBlock {
-        qs: [0; 256],
-        d: 0.0,
-        sums: [0; 8],
-    });
+fn prepare_k_decode<const SUMS: bool>(input: &[f32], blocks: &mut Vec<KDecodeBlock>) {
+    // Down projections are wider than gate/up. Keep the high-water mark so
+    // alternating widths don't zero the same spare blocks at every layer.
+    if blocks.len() < input.len() / 256 {
+        blocks.resize_with(input.len() / 256, || KDecodeBlock {
+            qs: [0; 256],
+            d: 0.0,
+            sums: [0; 8],
+        });
+    }
     for (x, block) in input.as_chunks::<256>().0.iter().zip(blocks) {
         // DOTPROD implies NEON. Two adjacent vector sums fit in i16.
         block.d = unsafe {
             quantize_neon_block(x, &mut block.qs, |i, v| {
+                if !SUMS {
+                    return;
+                }
                 if i % 2 == 0 {
                     block.sums[i / 2] = v;
                 } else {
@@ -3335,19 +3342,19 @@ fn prepare_q5(input: &[f32], blocks: &mut Vec<Q5DecodeBlock>) {
     }
 }
 
-// Keep the input to a repeated Q5 decode projection in one aligned stream.
-// A 32-element sum fits in i16 even for -128 in every lane.
+// Q5_K uses 32-element sums (which fit in i16). Centered Q6_K uses
+// the same codes and scale and never reads the optional sums.
 #[cfg(target_arch = "aarch64")]
 #[derive(Debug, Clone)]
 #[repr(C, align(16))]
-struct Q5DecodeBlock {
+struct KDecodeBlock {
     qs: [i8; 256],
     sums: [i16; 8],
     d: f32,
 }
 
 #[cfg(target_arch = "aarch64")]
-impl From<&Q8_KActivationBlock> for Q5DecodeBlock {
+impl From<&Q8_KActivationBlock> for KDecodeBlock {
     fn from(a: &Q8_KActivationBlock) -> Self {
         let sums = std::array::from_fn(|i| (a.bsums[2 * i] + a.bsums[2 * i + 1]) as i16);
         Self {
@@ -3364,7 +3371,7 @@ trait Q5Input {
 }
 
 #[cfg(target_arch = "aarch64")]
-impl Q5Input for Q5DecodeBlock {
+impl Q5Input for KDecodeBlock {
     #[inline(always)]
     unsafe fn parts(&self) -> (&[i8; 256], f32, core::arch::aarch64::int16x8_t) {
         (
@@ -4679,7 +4686,7 @@ pub struct ActivationScratch {
     #[cfg(target_arch = "aarch64")]
     pub(crate) verify_decode: bool,
     #[cfg(target_arch = "aarch64")]
-    q5_decode: Vec<Q5DecodeBlock>,
+    k_decode: Vec<KDecodeBlock>,
     #[cfg(target_arch = "aarch64")]
     q6_centers: Vec<Q6Centers>,
     #[cfg(target_arch = "x86_64")]
@@ -4701,7 +4708,7 @@ impl ActivationScratch {
             #[cfg(target_arch = "aarch64")]
             verify_decode: false,
             #[cfg(target_arch = "aarch64")]
-            q5_decode: Vec::new(),
+            k_decode: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             q6_centers: Vec::new(),
             #[cfg(target_arch = "x86_64")]
@@ -5110,16 +5117,16 @@ pub fn quantized_gemm_batch_shared(
             .any(|p| p.quant == QuantType::Q5_K && p.packed_payload.is_none())
     {
         if direct_q5 {
-            prepare_q5(&act_f32_m[..cols], &mut scratch.q5_decode);
+            prepare_k_decode::<true>(&act_f32_m[..cols], &mut scratch.k_decode);
         } else {
-            scratch.q5_decode.clear();
+            scratch.k_decode.clear();
             scratch
-                .q5_decode
-                .extend(q8_k_slice[..stride_q8_k].iter().map(Q5DecodeBlock::from));
+                .k_decode
+                .extend(q8_k_slice[..stride_q8_k].iter().map(KDecodeBlock::from));
         }
     }
     #[cfg(target_arch = "aarch64")]
-    let q5_decode = scratch.q5_decode.as_slice();
+    let k_decode = scratch.k_decode.as_slice();
     #[cfg(target_arch = "aarch64")]
     let q6_centers = {
         if m_rows == 1
@@ -5613,14 +5620,14 @@ pub fn quantized_gemm_batch_shared(
                             *y = vec_dot2_q5_k_q8_k_dotprod::<true>(
                                 row,
                                 &row[meta.row_bytes..],
-                                q5_decode,
+                                k_decode,
                                 cols,
                             );
                         }
                         if let [y] = tail {
                             *y = vec_dot_q5_k_q8_k_dotprod::<true>(
                                 &src[2 * pairs.len() * meta.row_bytes..],
-                                q5_decode,
+                                k_decode,
                                 cols,
                             );
                         }
@@ -6147,7 +6154,7 @@ mod tests {
                 .collect();
             let mut act = vec![Q8_KActivationBlock::default(); blocks];
             quantize_row_q8_k_into(&values[..cols], &mut act);
-            let short: Vec<_> = act.iter().map(Q5DecodeBlock::from).collect();
+            let short: Vec<_> = act.iter().map(KDecodeBlock::from).collect();
             let q5 = quantize_row_to_gguf_q5_k(&values);
             let centers: Vec<_> = act.iter().map(Q6Centers::new).collect();
             let q6 = quantize_row_to_gguf_q6_k(&values);
@@ -6559,7 +6566,7 @@ mod tests {
         a.qs.fill(-127);
         a.bsums.fill(-127 * 16);
         a.d = -0.03125;
-        let b = Q5DecodeBlock::from(&a);
+        let b = KDecodeBlock::from(&a);
         assert_eq!(std::mem::size_of_val(&b), 288);
         assert_eq!(b.qs, a.qs);
         assert_eq!(b.sums, [-4064; 8]);

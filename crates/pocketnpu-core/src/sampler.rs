@@ -185,9 +185,18 @@ pub fn sample_next_token(
             *value = f32::NEG_INFINITY;
         }
     }
+    // At tiny positive temperatures either the reciprocal or the scaled
+    // maximum can overflow. Avoid inf - inf and the empty-distribution
+    // fallback to token zero. Preserve penalties and the greedy tie rule.
     let inv_temp = 1.0f32 / params.temperature;
+    if !inv_temp.is_finite() {
+        return greedy_finite(logits);
+    }
     let candidates = top_candidates(logits, params.top_k, inv_temp);
     let max_logit = candidates[0].1;
+    if !max_logit.is_finite() {
+        return greedy_finite(logits);
+    }
     let mut probs: Vec<(usize, f32)> = Vec::with_capacity(candidates.len());
     let mut sum = 0.0f32;
     for (id, val) in candidates {
@@ -260,6 +269,25 @@ mod tests {
             top_candidates(&scores, 2, 1.0),
             full_candidates(&scores, 2, 1.0)
         );
+    }
+
+    #[test]
+    fn tiny_temperatures_keep_the_best_finite_token_after_penalties() {
+        for temperature in [f32::from_bits(1), f32::MIN_POSITIVE] {
+            for top_k in [0, 2] {
+                let params = SamplingParams {
+                    temperature,
+                    top_k,
+                    repeat_penalty: 2.0,
+                    ..SamplingParams::default()
+                };
+                let mut logits = [0., 20., 16., 16., f32::NAN];
+                assert_eq!(
+                    sample_next_token(&mut logits, &[1], &params, &mut SimpleRng::new(1)),
+                    2
+                );
+            }
+        }
     }
 
     #[test]

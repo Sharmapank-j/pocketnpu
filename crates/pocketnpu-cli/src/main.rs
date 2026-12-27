@@ -1649,11 +1649,8 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
     let is_dir_or_url = PathBuf::from(mpath).is_dir()
         || mpath.starts_with("http://")
         || mpath.starts_with("https://");
-    let is_hybrid_file =
-        !is_dir_or_url && read_gguf_meta(mpath).is_ok_and(|meta| meta.is_hybrid_moe_arch());
-    let use_bundle_session = bundle_mode
+    let explicit_bundle = bundle_mode
         || is_dir_or_url
-        || is_hybrid_file
         || image_path.is_some()
         || mmproj_path.is_some()
         || mtp_path.is_some()
@@ -1663,7 +1660,22 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
         || !enable_thinking
         || offline_only;
 
-    if use_bundle_session {
+    let dense = if explicit_bundle {
+        None
+    } else {
+        match MappedGgufFile::open_dense(mpath, &hw.memory, MemoryGatePolicy::Safe) {
+            Ok(mapped) => mapped,
+            Err(pocketnpu_core::loader::LoaderError::Gguf(e)) => {
+                eprintln!("Incompatible GGUF '{mpath}': {e}");
+                return ExitCode::from(2);
+            }
+            Err(e) => {
+                eprintln!("Failed to mmap GGUF '{mpath}': {e}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+    let Some(mapped) = dense else {
         let sess_cfg = BundleSessionConfig {
             spec: BundleInputSpec {
                 model_inputs: vec![mpath.to_string()],
@@ -1769,7 +1781,7 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
             || false,
         );
         return report_bundle_exit(rep, json);
-    }
+    };
 
     let prompt = if let Some(path) = image_path {
         match image_input::read_pixels(&path)
@@ -1801,17 +1813,6 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
         ..GenerationConfig::default()
     };
 
-    if let Err(e) = read_gguf_meta(mpath).and_then(|meta| meta.validate_llm_support()) {
-        eprintln!("Incompatible GGUF '{mpath}': {e}");
-        return ExitCode::from(2);
-    }
-    let mapped = match MappedGgufFile::open(mpath, &hw.memory, MemoryGatePolicy::Safe) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("Failed to mmap GGUF '{mpath}': {e}");
-            return ExitCode::from(1);
-        }
-    };
     let tok_data = match mapped.tokenizer_data() {
         Ok(t) => t,
         Err(e) => {
