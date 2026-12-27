@@ -4,7 +4,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
+#[cfg(any(unix, not(any(unix, windows))))]
 use std::io::{self, BufReader, Seek, SeekFrom, Write};
+#[cfg(windows)]
+use std::io::{self, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use pocketnpu_hw::memory::MemoryProfile;
@@ -125,7 +128,9 @@ pub struct ResidencySnapshot {
 pub(crate) enum MappingBacking {
     #[cfg(unix)]
     Mmap { ptr: *mut libc::c_void, len: usize },
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    WinMmap(WinMmapBacking),
+    #[cfg(not(any(unix, windows)))]
     Owned(Vec<u8>),
 }
 
@@ -154,7 +159,9 @@ impl MappingBacking {
             Self::Mmap { ptr, len } => unsafe {
                 std::slice::from_raw_parts((*ptr).cast::<u8>(), *len)
             },
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            Self::WinMmap(m) => m.as_slice(),
+            #[cfg(not(any(unix, windows)))]
             Self::Owned(v) => v.as_slice(),
         }
     }
@@ -163,7 +170,9 @@ impl MappingBacking {
         match self {
             #[cfg(unix)]
             Self::Mmap { .. } => "mmap(PROT_READ|MAP_PRIVATE)",
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            Self::WinMmap(_) => "MapViewOfFile(FILE_MAP_READ)",
+            #[cfg(not(any(unix, windows)))]
             Self::Owned(_) => "host_owned_fallback",
         }
     }
@@ -175,6 +184,17 @@ impl MappingBacking {
             unsafe { libc::madvise(ptr, len, libc::MADV_SEQUENTIAL) == 0 }
         }
         #[cfg(not(unix))]
+        false
+    }
+
+    pub(crate) fn advise_hugepage(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let Self::Mmap { ptr, len } = *self;
+            if len >= 2 * 1024 * 1024 {
+                return unsafe { libc::madvise(ptr, len, libc::MADV_HUGEPAGE) == 0 };
+            }
+        }
         false
     }
 
@@ -204,6 +224,8 @@ impl PartialEq for MappingKey {
 pub struct MappedGgufFile {
     pub(crate) session_key: MappingKey,
     fingerprint: std::sync::OnceLock<u64>,
+    model_sha256: std::sync::OnceLock<[u8; 32]>,
+    fast_guard_sha256: std::sync::OnceLock<[u8; 32]>,
     meta: GgufModelMeta,
     tensor_index: BTreeMap<String, usize>,
     backing: MappingBacking,
@@ -281,8 +303,18 @@ impl MappedGgufFile {
         Self::check_budget(gated_bytes, mem, policy)?;
 
         let backing = map_file_backing(&mut file, file_len as usize)?;
+        let _ = backing.advise_hugepage();
+        // Dense inference reads all the projection weights. Fault pages in
+        // sequentially during load rather than blocking all GEMM workers on
+        // scattered first touches. Keep metadata probes and large models lazy.
+        #[cfg(windows)]
+        if dense && file_len.div_ceil(1024) <= mem.safe_model_budget_kib / 2 {
+            for page in backing.as_slice().chunks(4096) {
+                std::hint::black_box(page[0]);
+            }
+        }
         #[cfg(target_os = "linux")]
-        if (file_len / 1024) <= (mem.safe_model_budget_kib / 2).max(1) {
+        if (file_len / 1024) <= (mem.safe_model_budget_kib / 4).max(1) {
             backing.advise_willneed_all();
         }
         Ok(Some(Self::from_parts(meta, backing)))
@@ -314,6 +346,7 @@ impl MappedGgufFile {
         Self::check_budget(gated_bytes, mem, policy)?;
 
         let backing = map_fd_unix(raw_fd, file_len as usize)?;
+        let _ = backing.advise_hugepage();
         Ok(Self::from_parts(meta, backing))
     }
 
@@ -327,6 +360,8 @@ impl MappedGgufFile {
             tensor_index,
             session_key: MappingKey(std::sync::Arc::new(())),
             fingerprint: Default::default(),
+            model_sha256: Default::default(),
+            fast_guard_sha256: Default::default(),
             backing,
         }
     }
@@ -336,6 +371,57 @@ impl MappedGgufFile {
         *self
             .fingerprint
             .get_or_init(|| crate::pack::fnv1a_64(self.backing.as_slice()))
+    }
+
+    /// Fast (< 2 ms) cryptographic digest covering file length, GGUF metadata header,
+    /// full tensor index descriptors, and distributed 64-byte payload samples.
+    pub fn fast_guard_sha256(&self) -> [u8; 32] {
+        *self.fast_guard_sha256.get_or_init(|| {
+            let bytes = self.backing.as_slice();
+            let mut h = Sha256::new();
+            h.update(b"PNPUFASTV3");
+            h.update(&(bytes.len() as u64).to_le_bytes());
+            let hdr_end = (self.meta.data_offset as usize)
+                .min(bytes.len())
+                .min(128 * 1024);
+            h.update(&bytes[..hdr_end]);
+            h.update(&(self.meta.tensors.len() as u64).to_le_bytes());
+            for t in &self.meta.tensors {
+                h.update(&(t.name.len() as u32).to_le_bytes());
+                h.update(t.name.as_bytes());
+                h.update(t.quant_type.as_str().as_bytes());
+                h.update(&(t.dims.len() as u32).to_le_bytes());
+                for &d in &t.dims {
+                    h.update(&d.to_le_bytes());
+                }
+                h.update(&t.relative_offset.to_le_bytes());
+                h.update(&t.byte_size.unwrap_or(0).to_le_bytes());
+            }
+            let data_start = (self.meta.data_offset as usize).min(bytes.len());
+            let data_len = bytes.len().saturating_sub(data_start);
+            if data_len > 0 {
+                let sample_count = 24usize;
+                for i in 0..sample_count {
+                    let rel = if i + 1 == sample_count {
+                        data_len.saturating_sub(64)
+                    } else {
+                        (data_len.saturating_mul(i)) / sample_count
+                    };
+                    let start = data_start + rel;
+                    let end = (start + 64).min(bytes.len());
+                    h.update(&(start as u64).to_le_bytes());
+                    h.update(&bytes[start..end]);
+                }
+            }
+            h.finalize()
+        })
+    }
+
+    /// Full FIPS 180-4 SHA-256 digest of the entire GGUF payload.
+    pub fn sha256(&self) -> [u8; 32] {
+        *self
+            .model_sha256
+            .get_or_init(|| Sha256::digest(self.backing.as_slice()))
     }
 
     /// Read the tokenizer from the same mapping as the transformer weights.
@@ -438,7 +524,9 @@ impl MappedGgufFile {
         let (mincore_supported, resident_pages) = match &self.backing {
             #[cfg(unix)]
             MappingBacking::Mmap { ptr, len } => probe_mincore_pages(*ptr, *len, page_size),
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            MappingBacking::WinMmap(_) => (false, total_pages),
+            #[cfg(not(any(unix, windows)))]
             MappingBacking::Owned(_) => (false, total_pages),
         };
 
@@ -687,6 +775,552 @@ fn default_writable_temp_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+/// Clean-room FIPS 180-4 SHA-256 hasher (zero external crate dependencies).
+#[derive(Clone)]
+pub struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
+}
+
+impl Sha256 {
+    const H0: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+
+    pub fn new() -> Self {
+        Self {
+            state: Self::H0,
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    pub fn digest(data: &[u8]) -> [u8; 32] {
+        let mut h = Self::new();
+        h.update(data);
+        h.finalize()
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) << 3);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                self.compress(&block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            self.compress(block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    pub fn finalize(mut self) -> [u8; 32] {
+        let total_bits = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            let block = self.buf;
+            self.compress(&block);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+        let block = self.buf;
+        self.compress(&block);
+        let mut out = [0u8; 32];
+        for (i, w) in self.state.iter().enumerate() {
+            out[i * 4..(i + 1) * 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out
+    }
+
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(block[i * 4..(i + 1) * 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.state;
+        for (&constant, &word) in Self::K.iter().zip(&w) {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(constant)
+                .wrapping_add(word);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+        self.state[4] = self.state[4].wrapping_add(e);
+        self.state[5] = self.state[5].wrapping_add(f);
+        self.state[6] = self.state[6].wrapping_add(g);
+        self.state[7] = self.state[7].wrapping_add(h);
+    }
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(windows)]
+mod win_mem {
+    use core::ffi::c_void;
+
+    pub(super) const PAGE_READONLY: u32 = 0x02;
+    pub(super) const PAGE_READWRITE: u32 = 0x04;
+    pub(super) const FILE_MAP_READ: u32 = 0x0004;
+    pub(super) const MEM_COMMIT: u32 = 0x1000;
+    pub(super) const MEM_RESERVE: u32 = 0x2000;
+    pub(super) const MEM_RELEASE: u32 = 0x8000;
+    pub(super) const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub(super) fn CreateFileMappingW(
+            hFile: isize,
+            lpAttributes: *const c_void,
+            flProtect: u32,
+            dwMaximumSizeHigh: u32,
+            dwMaximumSizeLow: u32,
+            lpName: *const u16,
+        ) -> isize;
+        pub(super) fn MapViewOfFile(
+            hFileMappingObject: isize,
+            dwDesiredAccess: u32,
+            dwFileOffsetHigh: u32,
+            dwFileOffsetLow: u32,
+            dwNumberOfBytesToMap: usize,
+        ) -> *const c_void;
+        pub(super) fn UnmapViewOfFile(lpBaseAddress: *const c_void) -> i32;
+        pub(super) fn CloseHandle(hObject: isize) -> i32;
+        pub(super) fn VirtualAlloc(
+            lpAddress: *mut c_void,
+            dwSize: usize,
+            flAllocationType: u32,
+            flProtect: u32,
+        ) -> *mut c_void;
+        pub(super) fn VirtualFree(lpAddress: *mut c_void, dwSize: usize, dwFreeType: u32) -> i32;
+        pub(super) fn GetLargePageMinimum() -> usize;
+    }
+}
+
+#[cfg(windows)]
+pub(crate) struct WinMmapBacking {
+    ptr: *const u8,
+    len: usize,
+    mapping_handle: isize,
+}
+
+#[cfg(windows)]
+unsafe impl Send for WinMmapBacking {}
+#[cfg(windows)]
+unsafe impl Sync for WinMmapBacking {}
+
+#[cfg(windows)]
+impl WinMmapBacking {
+    fn map_file(file: &File, len: usize) -> Result<Self, LoaderError> {
+        use std::os::windows::io::AsRawHandle;
+        if len == 0 {
+            return Ok(Self {
+                ptr: core::ptr::NonNull::<u8>::dangling().as_ptr(),
+                len: 0,
+                mapping_handle: 0,
+            });
+        }
+        let handle = unsafe {
+            win_mem::CreateFileMappingW(
+                file.as_raw_handle() as isize,
+                core::ptr::null(),
+                win_mem::PAGE_READONLY,
+                0,
+                0,
+                core::ptr::null(),
+            )
+        };
+        if handle == 0 {
+            return Err(LoaderError::Io(io::Error::last_os_error()));
+        }
+        let view = unsafe { win_mem::MapViewOfFile(handle, win_mem::FILE_MAP_READ, 0, 0, len) };
+        if view.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe {
+                win_mem::CloseHandle(handle);
+            }
+            return Err(LoaderError::Io(err));
+        }
+        Ok(Self {
+            ptr: view.cast::<u8>(),
+            len,
+            mapping_handle: handle,
+        })
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinMmapBacking {
+    fn drop(&mut self) {
+        if self.len > 0 && !self.ptr.is_null() {
+            unsafe {
+                win_mem::UnmapViewOfFile(self.ptr.cast());
+            }
+        }
+        if self.mapping_handle != 0 {
+            unsafe {
+                win_mem::CloseHandle(self.mapping_handle);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HugePageArenaBacking {
+    UnixMmapHugePage,
+    UnixMmapAnon,
+    WindowsLargePages,
+    WindowsVirtualAlloc,
+    StandardHeapFallback,
+}
+
+/// Resident weight/scratch arena that requests huge pages (`MADV_HUGEPAGE` on Linux/Android,
+/// opt-in `MEM_LARGE_PAGES` on Windows) and cleanly falls back to standard virtual/heap pages.
+pub struct HugePageArena {
+    ptr: *mut u8,
+    capacity_bytes: usize,
+    alloc_bytes: usize,
+    page_size_bytes: usize,
+    huge_pages_active: bool,
+    backing_kind: HugePageArenaBacking,
+    _fallback_vec: Option<Vec<u8>>,
+}
+
+unsafe impl Send for HugePageArena {}
+unsafe impl Sync for HugePageArena {}
+
+impl HugePageArena {
+    pub fn allocate(requested_bytes: usize, prefer_huge_pages: bool) -> Result<Self, LoaderError> {
+        let env_force = std::env::var("POCKETNPU_LARGE_PAGES").ok();
+        let want_huge = match env_force.as_deref() {
+            Some("0") => false,
+            Some("1") => true,
+            _ => prefer_huge_pages,
+        };
+        let cap = requested_bytes.max(1);
+
+        #[cfg(unix)]
+        {
+            let alloc_len = cap
+                .checked_add(4095)
+                .ok_or(LoaderError::AlignmentOverflow)?
+                & !4095usize;
+            let raw = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    alloc_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw != libc::MAP_FAILED && !raw.is_null() {
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                let huge_ok = if want_huge && alloc_len >= 2 * 1024 * 1024 {
+                    unsafe { libc::madvise(raw, alloc_len, libc::MADV_HUGEPAGE) == 0 }
+                } else {
+                    false
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "android")))]
+                let huge_ok = {
+                    let _ = want_huge;
+                    false
+                };
+                return Ok(Self {
+                    ptr: raw.cast::<u8>(),
+                    capacity_bytes: cap,
+                    alloc_bytes: alloc_len,
+                    page_size_bytes: if huge_ok { 2 * 1024 * 1024 } else { 4096 },
+                    huge_pages_active: huge_ok,
+                    backing_kind: if huge_ok {
+                        HugePageArenaBacking::UnixMmapHugePage
+                    } else {
+                        HugePageArenaBacking::UnixMmapAnon
+                    },
+                    _fallback_vec: None,
+                });
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            if want_huge {
+                let min_lp = unsafe { win_mem::GetLargePageMinimum() };
+                if min_lp > 0 {
+                    let lp_rem = cap % min_lp;
+                    if let Some(lp_len) = if lp_rem == 0 {
+                        Some(cap)
+                    } else {
+                        cap.checked_add(min_lp - lp_rem)
+                    } {
+                        let ptr = unsafe {
+                            win_mem::VirtualAlloc(
+                                core::ptr::null_mut(),
+                                lp_len,
+                                win_mem::MEM_COMMIT
+                                    | win_mem::MEM_RESERVE
+                                    | win_mem::MEM_LARGE_PAGES,
+                                win_mem::PAGE_READWRITE,
+                            )
+                        };
+                        if !ptr.is_null() {
+                            return Ok(Self {
+                                ptr: ptr.cast::<u8>(),
+                                capacity_bytes: cap,
+                                alloc_bytes: lp_len,
+                                page_size_bytes: min_lp,
+                                huge_pages_active: true,
+                                backing_kind: HugePageArenaBacking::WindowsLargePages,
+                                _fallback_vec: None,
+                            });
+                        }
+                    }
+                }
+            }
+            let std_len = cap
+                .checked_add(4095)
+                .ok_or(LoaderError::AlignmentOverflow)?
+                & !4095usize;
+            let ptr = unsafe {
+                win_mem::VirtualAlloc(
+                    core::ptr::null_mut(),
+                    std_len,
+                    win_mem::MEM_COMMIT | win_mem::MEM_RESERVE,
+                    win_mem::PAGE_READWRITE,
+                )
+            };
+            if !ptr.is_null() {
+                return Ok(Self {
+                    ptr: ptr.cast::<u8>(),
+                    capacity_bytes: cap,
+                    alloc_bytes: std_len,
+                    page_size_bytes: 4096,
+                    huge_pages_active: false,
+                    backing_kind: HugePageArenaBacking::WindowsVirtualAlloc,
+                    _fallback_vec: None,
+                });
+            }
+        }
+
+        let _ = want_huge;
+        let padded = cap.checked_add(64).ok_or(LoaderError::AlignmentOverflow)?;
+        let mut vec = vec![0u8; padded];
+        let addr = vec.as_ptr() as usize;
+        let rem = addr % 64;
+        let offset = if rem == 0 { 0 } else { 64 - rem };
+        let ptr = unsafe { vec.as_mut_ptr().add(offset) };
+        Ok(Self {
+            ptr,
+            capacity_bytes: cap,
+            alloc_bytes: padded,
+            page_size_bytes: 4096,
+            huge_pages_active: false,
+            backing_kind: HugePageArenaBacking::StandardHeapFallback,
+            _fallback_vec: Some(vec),
+        })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity_bytes
+    }
+
+    pub fn alloc_bytes(&self) -> usize {
+        self.alloc_bytes
+    }
+
+    pub fn huge_pages_active(&self) -> bool {
+        self.huge_pages_active
+    }
+
+    pub fn page_size_bytes(&self) -> usize {
+        self.page_size_bytes
+    }
+
+    pub fn backing_kind(&self) -> HugePageArenaBacking {
+        self.backing_kind
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.capacity_bytes) }
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.capacity_bytes) }
+    }
+}
+
+impl Drop for HugePageArena {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if matches!(
+            self.backing_kind,
+            HugePageArenaBacking::UnixMmapHugePage | HugePageArenaBacking::UnixMmapAnon
+        ) && !self.ptr.is_null()
+            && self.alloc_bytes > 0
+        {
+            unsafe {
+                libc::munmap(self.ptr.cast(), self.alloc_bytes);
+            }
+        }
+        #[cfg(windows)]
+        if matches!(
+            self.backing_kind,
+            HugePageArenaBacking::WindowsLargePages | HugePageArenaBacking::WindowsVirtualAlloc
+        ) && !self.ptr.is_null()
+        {
+            unsafe {
+                win_mem::VirtualFree(self.ptr.cast(), 0, win_mem::MEM_RELEASE);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod phase2_tests {
+    use super::*;
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        let empty = Sha256::digest(b"");
+        assert_eq!(
+            empty,
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+                0x78, 0x52, 0xb8, 0x55
+            ]
+        );
+        let abc = Sha256::digest(b"abc");
+        assert_eq!(
+            abc,
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad
+            ]
+        );
+    }
+
+    #[test]
+    fn huge_page_arena_allocates_and_falls_back_cleanly() {
+        let mut small = HugePageArena::allocate(64 * 1024, false).expect("small arena");
+        assert_eq!(small.capacity(), 64 * 1024);
+        assert_eq!((small.as_slice().as_ptr() as usize) % 64, 0);
+        small.as_mut_slice()[0] = 0xAA;
+        small.as_mut_slice()[65535] = 0x55;
+        assert_eq!(small.as_slice()[0], 0xAA);
+        assert_eq!(small.as_slice()[65535], 0x55);
+
+        let mut large = HugePageArena::allocate(2 * 1024 * 1024, true).expect("large arena");
+        assert_eq!(large.capacity(), 2 * 1024 * 1024);
+        assert!(large.page_size_bytes() >= 4096);
+        assert_eq!((large.as_slice().as_ptr() as usize) % 64, 0);
+        large.as_mut_slice()[2 * 1024 * 1024 - 1] = 0x7E;
+        assert_eq!(large.as_slice()[2 * 1024 * 1024 - 1], 0x7E);
+    }
+
+    #[test]
+    fn mapped_gguf_uses_real_os_mmap_and_detects_mutation() {
+        let mem = pocketnpu_hw::HardwareProfile::collect().memory;
+        let (mut bytes, _) = build_synthetic_gguf(4096);
+        let dir = default_writable_temp_dir();
+        let path = dir.join(format!("pnpu_winmmap_test_{}.gguf", std::process::id()));
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+        let _guard = TempFileGuard(path.clone());
+        let mapped =
+            MappedGgufFile::open(path.to_str().unwrap(), &mem, MemoryGatePolicy::Safe).unwrap();
+        #[cfg(windows)]
+        assert_eq!(mapped.backing_kind(), "MapViewOfFile(FILE_MAP_READ)");
+        #[cfg(unix)]
+        assert_eq!(mapped.backing_kind(), "mmap(PROT_READ|MAP_PRIVATE)");
+        let fg1 = mapped.fast_guard_sha256();
+        let full1 = mapped.sha256();
+        drop(mapped);
+
+        // Mutate the last byte inside tensor payload and reopen.
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x5A;
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&bytes).unwrap();
+            f.sync_all().unwrap();
+        }
+        let mapped2 =
+            MappedGgufFile::open(path.to_str().unwrap(), &mem, MemoryGatePolicy::Safe).unwrap();
+        assert_ne!(mapped2.fast_guard_sha256(), fg1);
+        assert_ne!(mapped2.sha256(), full1);
+    }
+}
+
 /// Write a temporary synthetic GGUF file of `payload_bytes`, verify zero-copy loader stability
 /// + checksum + residency + arena invariants on it, and remove the file on return.
 pub fn verify_loader_synthetic(
@@ -830,7 +1464,14 @@ fn map_file_backing(file: &mut File, len: usize) -> Result<MappingBacking, Loade
     map_fd_unix(file.as_raw_fd(), len)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn map_file_backing(file: &mut File, len: usize) -> Result<MappingBacking, LoaderError> {
+    Ok(MappingBacking::WinMmap(WinMmapBacking::map_file(
+        file, len,
+    )?))
+}
+
+#[cfg(not(any(unix, windows)))]
 fn map_file_backing(file: &mut File, len: usize) -> Result<MappingBacking, LoaderError> {
     use std::io::Read;
     file.seek(SeekFrom::Start(0))?;

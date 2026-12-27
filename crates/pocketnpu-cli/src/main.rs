@@ -1349,8 +1349,14 @@ fn run_inspect_cmd(args: &[String]) -> ExitCode {
         if let Some(ref pr) = pack_report {
             println!("--- .pnpu-pack Sidecar ---");
             println!(
-                "Sidecar        : {} ({} bytes, packed={}, skipped_fallback={})",
-                pr.out_path, pr.file_bytes, pr.packed_tensors, pr.skipped_fallback_tensors
+                "Sidecar        : {} (v{}, isa={:#x}, {} bytes, packed={}, arm64_stripes={}, skipped_fallback={})",
+                pr.out_path,
+                pr.pack_version,
+                pr.target_isa_flags,
+                pr.file_bytes,
+                pr.packed_tensors,
+                pr.arm64_stripe_tensors,
+                pr.skipped_fallback_tensors
             );
         }
         if let Some(ref tp) = transformer_probe {

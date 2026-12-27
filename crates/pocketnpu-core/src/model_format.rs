@@ -524,6 +524,40 @@ pub fn inspect_model_format_provider(
             sample_tensors: Vec::new(),
             note: "ONNX protobuf header identified; graph execution currently supports GGUF runtime architectures".to_string(),
         }),
+        ModelFormat::PocketPack => {
+            let mut hdr = [0u8; 128];
+            let read_len = hdr.len().min(provider.len() as usize);
+            provider.read_at(0, &mut hdr[..read_len]).map_err(|e| e.to_string())?;
+            if read_len >= 12 && &hdr[0..8] == b"PNPUPACK" {
+                let ver = u32::from_le_bytes(hdr[8..12].try_into().unwrap());
+                let schema = if read_len >= 16 {
+                    u32::from_le_bytes(hdr[12..16].try_into().unwrap())
+                } else {
+                    0
+                };
+                let isa_flags = if read_len >= 32 && ver >= 3 {
+                    u64::from_le_bytes(hdr[24..32].try_into().unwrap())
+                } else {
+                    0
+                };
+                let tensor_count = if read_len >= 60 && ver >= 3 {
+                    u32::from_le_bytes(hdr[56..60].try_into().unwrap()) as usize
+                } else {
+                    0
+                };
+                return Ok(ModelFormatInspection {
+                    format: ModelFormat::PocketPack,
+                    executable_in_runtime: false,
+                    total_file_bytes: provider.len(),
+                    tensor_count,
+                    metadata_entries: 0,
+                    arch_hint: Some(format!("pnpu_pack_v{ver}_s{schema}_isa{isa_flags:#x}")),
+                    sample_tensors: Vec::new(),
+                    note: format!("PocketNPU persistent SIMD sidecar v{ver} (schema {schema})"),
+                });
+            }
+            Err(format!("invalid PocketPack header ({read_len} bytes)"))
+        }
         other => Err(format!(
             "unsupported or unrecognized model format '{}' ({} bytes)",
             other.as_str(),

@@ -22,11 +22,15 @@ use crate::ops::{
     add_assign, add_assign_pool, decode_vec_to_f32, embed_lookup_row, rmsnorm_into, rmsnorm_scalar,
     rope_apply_ext_batch, silu_mul_inplace, silu_mul_inplace_pool, softmax_inplace,
 };
-use crate::pack::{build_pnpu_pack_sidecar, MappedPnpuPack, PackError};
+use crate::pack::{
+    build_pnpu_pack_sidecar, runtime_host_isa_flags, MappedPnpuPack, PackError, PackLayoutKind,
+};
 use crate::pool::ClusterPool;
 use crate::quant::QuantType;
 use pocketnpu_hw::cpu::ArmIsaFeatures;
 use pocketnpu_hw::memory::MemoryProfile;
+
+mod precise;
 
 const DEFAULT_GGUF_ALIGNMENT: usize = 32;
 
@@ -130,6 +134,8 @@ struct LinearWeight<'a> {
     precise_q8: bool,
     #[cfg(target_arch = "aarch64")]
     stripes: std::sync::OnceLock<crate::kernels::stripes::Stripes>,
+    #[cfg(target_arch = "aarch64")]
+    mapped_stripes: Option<crate::kernels::stripes::StripesRef<'a>>,
     quant: QuantType,
     raw_bytes: &'a [u8],
     rows: usize,
@@ -138,6 +144,22 @@ struct LinearWeight<'a> {
 }
 
 impl<'a> LinearWeight<'a> {
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    fn active_stripes(&self) -> Option<crate::kernels::stripes::StripesRef<'_>> {
+        self.mapped_stripes
+            .or_else(|| self.stripes.get().map(|s| s.as_ref()))
+    }
+
+    #[inline]
+    fn is_pack_bound(&self) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        if self.mapped_stripes.is_some() {
+            return true;
+        }
+        self.packed.is_some()
+    }
+
     fn bind(
         gguf: &'a MappedGgufFile,
         pack: Option<&'a MappedPnpuPack>,
@@ -160,28 +182,48 @@ impl<'a> LinearWeight<'a> {
                 actual: format!("{:?}", desc.dims),
             });
         }
-        let packed = if let Some(p) = pack {
+        let mut packed = None;
+        #[cfg(target_arch = "aarch64")]
+        let mut mapped_stripes = None;
+        if let Some(p) = pack {
             if let Ok((pdesc, payload)) = p.tensor_bytes(name) {
                 if pdesc.rows == expected_rows
                     && pdesc.cols == expected_cols
                     && pdesc.quant_type == view.quant_type
                 {
-                    Some(PackedWeightView {
-                        row_stride: pdesc.row_stride,
-                        payload,
-                    })
-                } else {
-                    None
+                    match (pdesc.layout, pdesc.quant_type) {
+                        (PackLayoutKind::Contiguous, _) => {
+                            packed = Some(PackedWeightView {
+                                row_stride: pdesc.row_stride,
+                                payload,
+                            });
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        (PackLayoutKind::Arm64StripeQ5, QuantType::Q5_K) => {
+                            mapped_stripes = crate::kernels::stripes::StripesRef::from_q5_bytes(
+                                payload,
+                                expected_rows,
+                                expected_cols,
+                            );
+                        }
+                        #[cfg(target_arch = "aarch64")]
+                        (PackLayoutKind::Arm64StripeQ6, QuantType::Q6_K) => {
+                            mapped_stripes = crate::kernels::stripes::StripesRef::from_q6_bytes(
+                                payload,
+                                expected_rows,
+                                expected_cols,
+                            );
+                        }
+                        _ => {}
+                    }
                 }
-            } else {
-                None
             }
-        } else {
-            None
-        };
+        }
         Ok(Self {
             #[cfg(target_arch = "aarch64")]
             stripes: Default::default(),
+            #[cfg(target_arch = "aarch64")]
+            mapped_stripes,
             precise_q8: false,
             quant: view.quant_type,
             raw_bytes: view.bytes,
@@ -198,88 +240,7 @@ impl<'a> LinearWeight<'a> {
         out: &mut [f32],
         pool: Option<&ClusterPool>,
     ) -> Result<(), TransformerError> {
-        let cols = self.cols;
-        let rows = self.rows;
-        let row_bytes = cols.div_ceil(32).saturating_mul(34);
-        if self.quant != QuantType::Q8_0
-            || cols == 0
-            || rows == 0
-            || !cols.is_multiple_of(32)
-            || x.len() / cols < tokens
-            || out.len() / rows < tokens
-            || self.raw_bytes.len() / row_bytes < rows
-        {
-            return Err(TransformerError::ShapeMismatch {
-                tensor: "Q8_0 projection".into(),
-                expected: format!("{rows} x {cols}"),
-                actual: format!("{} bytes", self.raw_bytes.len()),
-            });
-        }
-        let addr = out.as_mut_ptr() as usize;
-        let job = |_: usize, range: std::ops::Range<usize>| {
-            // Decode consumes each weight once. Keep the promoted values
-            // in registers instead of writing and rereading a full row.
-            if tokens == 1 {
-                for r in range {
-                    let row = &self.raw_bytes[r * row_bytes..(r + 1) * row_bytes];
-                    let mut acc = [0f32; 16];
-                    for (raw, act) in row.as_chunks::<34>().0.iter().zip(x.as_chunks::<32>().0) {
-                        let scale =
-                            crate::kernels::f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
-                        for part in 0..2 {
-                            for (i, lane) in acc.iter_mut().enumerate() {
-                                let j = 16 * part + i;
-                                *lane += (scale * (raw[j + 2] as i8 as f32)) * act[j];
-                            }
-                        }
-                    }
-                    // SAFETY: disjoint rows, with one checked output per row.
-                    unsafe {
-                        (addr as *mut f32).add(r).write(acc.iter().sum());
-                    }
-                }
-                return;
-            }
-            let mut decoded = vec![0.0f32; cols];
-            for r in range {
-                let row = &self.raw_bytes[r * row_bytes..(r + 1) * row_bytes];
-                for (raw, dst) in row
-                    .as_chunks::<34>()
-                    .0
-                    .iter()
-                    .zip(decoded.as_chunks_mut::<32>().0)
-                {
-                    let scale = crate::kernels::f16_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
-                    for i in 0..32 {
-                        dst[i] = scale * (raw[2 + i] as i8 as f32);
-                    }
-                }
-                for (m, act) in x.chunks_exact(cols).take(tokens).enumerate() {
-                    let mut acc = [0.0f32; 16];
-                    for (w, a) in decoded
-                        .as_chunks::<16>()
-                        .0
-                        .iter()
-                        .zip(act.as_chunks::<16>().0)
-                    {
-                        for i in 0..16 {
-                            acc[i] += w[i] * a[i];
-                        }
-                    }
-                    // SAFETY: each synchronous worker owns disjoint output
-                    // columns in every row. Capacity was checked above.
-                    unsafe {
-                        (addr as *mut f32).add(m * rows + r).write(acc.iter().sum());
-                    }
-                }
-            }
-        };
-        if let Some(p) = pool {
-            p.execute_dynamic_aligned(rows, 8, job);
-        } else {
-            job(0, 0..rows);
-        }
-        Ok(())
+        precise::project(&[self], &mut [out], x, tokens, pool)
     }
 
     fn as_fused<'s>(&'s self, out_m: &'s mut [f32]) -> FusedProjection<'s> {
@@ -354,7 +315,7 @@ impl<'a> LinearWeight<'a> {
         }
         #[cfg(target_arch = "aarch64")]
         if m_rows == 1 {
-            if let Some(matrix) = self.stripes.get() {
+            if let Some(matrix) = self.active_stripes() {
                 if crate::kernels::stripes::project(
                     [matrix],
                     act_m,
@@ -466,7 +427,7 @@ fn forward_pair_or_triple<B: PrefillGemmBackend + ?Sized>(
     #[cfg(target_arch = "aarch64")]
     if m_rows == 1 {
         if let [gate, up] = weights {
-            if let (Some(g), Some(u)) = (gate.stripes.get(), up.stripes.get()) {
+            if let (Some(g), Some(u)) = (gate.active_stripes(), up.active_stripes()) {
                 if crate::kernels::stripes::project([g, u], act_m, outs, act_scratch, pool) {
                     return Ok(());
                 }
@@ -474,10 +435,7 @@ fn forward_pair_or_triple<B: PrefillGemmBackend + ?Sized>(
         }
     }
     if !weights.is_empty() && weights.len() == outs.len() && weights.iter().all(|w| w.precise_q8) {
-        for (w, o) in weights.iter().zip(outs) {
-            w.forward_q8_f32(act_m, m_rows, o, pool)?;
-        }
-        return Ok(());
+        return precise::project(weights, outs, act_m, m_rows, pool);
     }
     match (weights, outs) {
         ([w0], [o0]) => {
@@ -655,7 +613,10 @@ impl<'a> TransformerModel<'a> {
         pack: Option<&'a MappedPnpuPack>,
     ) -> Result<Self, TransformerError> {
         let config = gguf.meta().transformer_config()?;
-        let active_pack = pack.filter(|p| p.gguf_fingerprint() == gguf.content_fingerprint());
+        let active_pack = pack.filter(|p| {
+            p.verify_binding(gguf, runtime_host_isa_flags(), true)
+                .is_ok()
+        });
 
         let token_desc = gguf
             .meta()
@@ -737,7 +698,7 @@ impl<'a> TransformerModel<'a> {
             )?;
 
             for w in [&wq, &wk, &wv, &wo, &w_gate, &w_up, &w_down] {
-                if w.packed.is_some() {
+                if w.is_pack_bound() {
                     packed_count += 1;
                 }
             }
@@ -813,7 +774,7 @@ impl<'a> TransformerModel<'a> {
             }
             lm_head.precise_q8 = true;
         }
-        if lm_head.packed.is_some() {
+        if lm_head.is_pack_bound() {
             packed_count += 1;
         }
 
@@ -869,7 +830,7 @@ impl<'a> TransformerModel<'a> {
     ) -> usize {
         use crate::kernels::stripes::Stripes;
         let build = |w: &LinearWeight<'_>, limit, workers: Option<&ClusterPool>| {
-            if w.packed.is_some() {
+            if w.is_pack_bound() {
                 return None;
             }
             Stripes::prepare(w.quant, w.raw_bytes, w.rows, w.cols, limit, workers)
@@ -3195,6 +3156,8 @@ mod tests {
         let mut w = LinearWeight {
             #[cfg(target_arch = "aarch64")]
             stripes: Default::default(),
+            #[cfg(target_arch = "aarch64")]
+            mapped_stripes: None,
             precise_q8: true,
             quant: QuantType::Q8_0,
             raw_bytes: &bytes,
@@ -3214,6 +3177,41 @@ mod tests {
                 assert!((a - b).abs() < 1e-5);
             }
         }
+        // Force a queue chunk to straddle two matrices. Each destination
+        // has its own leading dimension, including a short K/V projection.
+        let mut short = LinearWeight {
+            #[cfg(target_arch = "aarch64")]
+            stripes: Default::default(),
+            #[cfg(target_arch = "aarch64")]
+            mapped_stripes: None,
+            precise_q8: true,
+            quant: QuantType::Q8_0,
+            raw_bytes: &bytes[68..],
+            rows: 3,
+            cols: 64,
+            packed: None,
+        };
+        for n in [1, 3] {
+            let mut q = vec![f32::NAN; 7 * n];
+            let mut k = vec![f32::NAN; 3 * n];
+            let mut v = vec![f32::NAN; 7 * n];
+            precise::project(
+                &[&w, &short, &w],
+                &mut [&mut q, &mut k, &mut v],
+                &x,
+                n,
+                Some(&pool),
+            )
+            .unwrap();
+            assert_eq!(q, v);
+            for (a, b) in q.as_chunks::<7>().0.iter().zip(k.as_chunks::<3>().0) {
+                assert_eq!(&a[1..4], b);
+            }
+        }
+        short.cols = 32;
+        let mut a = [42.; 7];
+        assert!(precise::project(&[&w, &short], &mut [&mut a, &mut [0.; 3]], &x, 1, None).is_err());
+        assert_eq!(a, [42.; 7]);
         assert!(w.forward_q8_f32(&x, 3, &mut [0.; 20], None).is_err());
         w.raw_bytes = &bytes[..bytes.len() - 1];
         assert!(w.forward_q8_f32(&x, 1, &mut [0.; 7], None).is_err());
