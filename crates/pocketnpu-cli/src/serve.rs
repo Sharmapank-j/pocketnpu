@@ -1,5 +1,7 @@
 //! Zero-dependency OpenAI-compatible HTTP inference server (`pocketnpu serve`).
 
+const WEB_UI_HTML: &str = include_str!("web_ui.html");
+
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -555,13 +557,21 @@ impl ServerState {
         }
 
         let clean_path = path.split('?').next().unwrap_or(path);
-        if clean_path != "/health" && !authorize_bearer(headers, self.cfg.auth_token.as_deref()) {
+        if !matches!(clean_path, "/" | "/index.html" | "/favicon.ico" | "/health")
+            && !authorize_bearer(headers, self.cfg.auth_token.as_deref())
+        {
             let err = serde_json::json!({ "error": "Unauthorized: valid Bearer token required" })
                 .to_string();
             return write_http_response(stream, 401, "Unauthorized", &err, cors.as_deref(), true);
         }
 
         match (method, clean_path) {
+            ("GET", "/") | ("GET", "/index.html") => {
+                write_html_response(stream, WEB_UI_HTML, cors.as_deref())
+            }
+            ("GET", "/favicon.ico") => {
+                write_http_response(stream, 204, "No Content", "", cors.as_deref(), false)
+            }
             ("GET", "/health") => {
                 let sess_guard = self.session.as_ref().map(|m| m.lock().unwrap());
                 let is_hybrid = sess_guard.as_ref().is_some_and(|s| s.is_hybrid());
@@ -954,6 +964,34 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn write_html_response(
+    stream: &mut TcpStream,
+    body: &str,
+    cors_origin: Option<&str>,
+) -> io::Result<()> {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let cors_hdr = match cors_origin {
+        Some(o) => format!(
+            "Access-Control-Allow-Origin: {o}\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nVary: Origin\r\n"
+        ),
+        None => String::new(),
+    };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/html; charset=utf-8\r\n\
+         Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cache-Control: no-store\r\n\
+         {cors_hdr}\
+         Content-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body.as_bytes())?;
+    stream.flush()
+}
+
 fn write_http_response(
     stream: &mut TcpStream,
     status: u16,
@@ -1201,7 +1239,7 @@ pub fn run_serve_cmd(args: &[String]) -> ExitCode {
         }
     );
     println!(
-        "Routes: GET /health | GET /v1/models | POST /v1/completions | POST /v1/chat/completions | POST /v1/embeddings"
+        "Routes: GET / (Web UI) | GET /health | GET /v1/models | POST /v1/completions | POST /v1/chat/completions | POST /v1/embeddings"
     );
 
     if let Err(e) = serve_requests_on_listener(&listener, &state, None) {
@@ -1508,6 +1546,43 @@ mod tests {
             "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost:3000\r\nAuthorization: Bearer secret-token-42\r\nConnection: close\r\n\r\n",
         );
         assert_eq!(code_ok, 200);
+
+        handle.join().expect("server finishes cleanly");
+    }
+
+    #[test]
+    fn http_server_serves_web_ui_on_root() {
+        let cfg = ServeConfig {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            self_test: true,
+            auth_token: Some("secret-token-42".to_string()),
+            ..ServeConfig::default()
+        };
+        let state = ServerState::initialize(cfg).expect("init server with web ui");
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
+        let addr = listener.local_addr().unwrap();
+
+        let handle = std::thread::spawn(move || {
+            serve_requests_on_listener(&listener, &state, Some(2)).expect("serve 2 requests");
+        });
+
+        let mut stream = TcpStream::connect(addr).expect("connect to localhost");
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        assert!(head.contains("200 OK"), "head={head}");
+        assert!(head.contains("text/html; charset=utf-8"), "head={head}");
+        assert!(body.contains("<title>PocketNPU"), "body={body}");
+
+        let (code_noauth, _) = send_http(
+            addr,
+            "GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        );
+        assert_eq!(code_noauth, 401);
 
         handle.join().expect("server finishes cleanly");
     }
