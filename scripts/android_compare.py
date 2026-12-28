@@ -72,6 +72,66 @@ def sample_cpu6(serial, args):
     return stdout, re.sub(marker, "", stderr), [int(v) for v in values]
 
 
+def warm_ready(state):
+    """Admission only. Android remains in control of clock limits and thermal policy."""
+    return (state["android_thermal_status"] == 0
+            and 0 < state["battery_deci_c"] <= 410
+            and state["cpu6_cap_khz"] > 0)
+
+
+def warm_state(serial):
+    # App access to power_supply is often restricted. Read Android's reported
+    # battery temperature (tenths of a degree), never a CPU die temperature.
+    bat = shell(serial, ["dumpsys", "battery"], 8)[0]
+    thermal = shell(serial, ["dumpsys", "thermalservice"], 8)[0]
+    cap = shell(serial, ["cat", "/sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq"], 8)[0]
+    temp = re.search(r"(?m)^\s*temperature:\s*(\d+)\s*$", bat)
+    status = re.search(r"(?m)^\s*Thermal Status:\s*(\d+)\s*$", thermal)
+    if not temp or not status or not cap.strip().isdigit() or int(cap) <= 0:
+        raise RuntimeError("Warm-device mode requires battery, Android thermal and CPU 6 readings")
+    return dict(battery_deci_c=int(temp[1]), android_thermal_status=int(status[1]),
+                cpu6_cap_khz=int(cap))
+
+
+def warm_start(serial):
+    for i in range(10):
+        state = warm_state(serial)
+        if warm_ready(state):
+            return state
+        if i < 9:
+            time.sleep(12)
+    raise RuntimeError(f"Waiting for normal status and battery at or below 41 C timed out: {state}")
+
+
+def warm_trial(serial, args):
+    """Monitor only the benchmark child. Never adjust OS limits or governor settings."""
+    monitor = r'''
+        "$@" & job=$!
+        while kill -0 "$job" 2>/dev/null; do
+            cap=$(cat /sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq)
+            temp=$(dumpsys battery | sed -n 's/^[[:space:]]*temperature:[[:space:]]*//p')
+            status=$(dumpsys thermalservice | sed -n 's/^[[:space:]]*Thermal Status:[[:space:]]*//p')
+            if ! { [ "$temp" -gt 0 ] && [ "$temp" -lt 420 ] &&
+                   [ "$status" = 0 ] && [ "$cap" -gt 0 ]; } 2>/dev/null; then
+                echo "Stopped warm benchmark: battery=$temp status=$status ceiling=$cap" >&2
+                kill -TERM "$job" 2>/dev/null
+                wait "$job"
+                exit 42
+            fi
+            echo "__PNPU_WARM_${cap}_${temp}__" >&2
+            sleep 1
+        done
+        wait "$job"
+    '''
+    out, err = shell(serial, ["sh", "-c", monitor, "pnpu-warm", *args])
+    marker = r"__PNPU_WARM_(\d+)_(\d+)__"
+    samples = [(int(c), int(t)) for c, t in re.findall(marker, err)]
+    if not samples or any(c <= 0 or not 0 < t < 420 for c, t in samples):
+        raise RuntimeError("Invalid warm benchmark sample")
+    return out, re.sub(marker, "", err), dict(cpu6_cap_samples_khz=[c for c, _ in samples],
+                                              battery_samples_deci_c=[t for _, t in samples])
+
+
 def telemetry(serial):
     values = {}
     for name, path in (("cpu6_cap_khz", "/sys/devices/system/cpu/cpu6/cpufreq/scaling_max_freq"),
@@ -127,9 +187,12 @@ def trial(opt, engine, prompt, count):
                 "--no-display-prompt", "--no-warmup"]
     if engine == "PocketNPU" and getattr(opt, "lookup_width", None) is not None:
         args = ["env", f"POCKETNPU_LOOKAHEAD={opt.lookup_width}", *args]
-    before = telemetry(opt.serial)
+    warm = getattr(opt, "warm_device", False)
+    before = warm_start(opt.serial) if warm else telemetry(opt.serial)
     start = time.perf_counter()
-    if getattr(opt, "sample_cpu6", False):
+    if warm:
+        stdout, stderr, timing = warm_trial(opt.serial, args)
+    elif getattr(opt, "sample_cpu6", False):
         stdout, stderr, samples = sample_cpu6(opt.serial, args)
         # The final polling sleep can delay shell exit by up to one second.
         timing = dict(cpu6_cap_samples_khz=samples)
@@ -149,8 +212,10 @@ def trial(opt, engine, prompt, count):
                       decode_ms=data["decode_ms"], decode_tps=data["decode_tok_per_sec"])
     else:
         result = parse_reference(stdout, stderr)
-    return dict(engine=engine, command=shlex.join(args), **timing, before=before,
-                after=telemetry(opt.serial), **result)
+    after = warm_state(opt.serial) if warm else telemetry(opt.serial)
+    if warm and (after["android_thermal_status"] != 0 or not 0 < after["battery_deci_c"] < 420):
+        raise RuntimeError(f"Warm benchmark ended outside thermal limits: {after}")
+    return dict(engine=engine, command=shlex.join(args), **timing, before=before, after=after, **result)
 
 
 def compare_pair(left, right):

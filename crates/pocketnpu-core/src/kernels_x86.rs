@@ -927,7 +927,7 @@ mod tests {
                     }
                 })
                 .collect();
-            for tokens in [63, 64, 65, 97, 128, 129] {
+            for tokens in [31, 32, 33, 63, 64, 65, 97, 128, 129] {
                 let mut inputs = Vec::new();
                 for b in 0..2 {
                     for t in 0..tokens {
@@ -972,13 +972,16 @@ mod tests {
 
     #[test]
     fn pair_lookahead_follows_the_next_two_rows() {
-        for nb in [4, 5, 6, 35] {
+        for nb in [4, 5, 6, 7, 8, 9, 35] {
             let order: Vec<_> = (0..8)
                 .step_by(2)
                 .flat_map(|r| (0..nb).map(move |b| r * nb + b))
                 .collect();
-            for (k, &idx) in order.iter().enumerate().take(order.len() - 4) {
-                assert_eq!(next_pair_block(idx / nb, idx % nb, nb), order[k + 4]);
+            for (k, &idx) in order.iter().enumerate().take(order.len() - nb.min(8)) {
+                assert_eq!(
+                    next_pair_block(idx / nb, idx % nb, nb),
+                    order[k + nb.min(8)]
+                );
             }
         }
     }
@@ -2066,7 +2069,9 @@ unsafe fn prefill_k_single_pass<const Q: u8, const VNNI: bool>(
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn next_pair_block(row: usize, block: usize, nb: usize) -> usize {
-    let ahead = block + 4;
+    // Keep a longer distance for FFN down projections without
+    // skipping over a pair on short vocabulary rows.
+    let ahead = block + nb.min(8);
     row * nb + ahead + if ahead >= nb { nb } else { 0 }
 }
 

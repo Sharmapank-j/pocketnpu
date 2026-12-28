@@ -5179,7 +5179,10 @@ pub fn quantized_gemm_batch_shared(
                     }
                 }
             };
-            if m_rows >= 256 {
+            // A separate worker barrier for every input conversion costs
+            // more than serial packing on medium prompts. Reserve it for
+            // large batches that also have enough activation blocks.
+            if m_rows >= 256 && total >= 512 {
                 if let Some(p) = pool.filter(|p| p.worker_count() > 1) {
                     let uniform = [100u32; 64];
                     let w = &uniform[..p.worker_count().clamp(1, 64)];
@@ -6079,7 +6082,13 @@ pub fn quantized_gemm_batch_shared(
                 p.execute_k_decode(total_rows, |_, r| worker_fn(r));
                 return Ok(());
             }
-            let align = if m_rows == 1 { 16 } else { 32 };
+            // Windows SMT workers share an L1. Keep eight-row VNNI tiles
+            // intact while shortening tail work on a preempted sibling.
+            let align = if m_rows == 1 || (cfg!(windows) && m_rows >= 32) {
+                16
+            } else {
+                32
+            };
             p.execute_dynamic_aligned(total_rows, align, |_, r| worker_fn(r));
             return Ok(());
         }

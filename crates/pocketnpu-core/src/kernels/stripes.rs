@@ -7,9 +7,138 @@ pub(crate) struct Stripes {
     blocks: usize,
     data: Payload,
 }
+
+#[derive(Clone, Copy)]
+pub(crate) enum StripesRef<'a> {
+    Q5 {
+        tiles: &'a [[u8; Q5_STRIPE]],
+        rows: usize,
+        blocks: usize,
+    },
+    Q6 {
+        tiles: &'a [[u8; Q6_STRIPE]],
+        rows: usize,
+        blocks: usize,
+    },
+}
+
 enum Payload {
     Q5(Vec<[u8; Q5_STRIPE]>),
     Q6(Vec<[u8; Q6_STRIPE]>),
+}
+
+impl Stripes {
+    pub(crate) fn as_ref(&self) -> StripesRef<'_> {
+        match &self.data {
+            Payload::Q5(tiles) => StripesRef::Q5 {
+                tiles,
+                rows: self.rows,
+                blocks: self.blocks,
+            },
+            Payload::Q6(tiles) => StripesRef::Q6 {
+                tiles,
+                rows: self.rows,
+                blocks: self.blocks,
+            },
+        }
+    }
+}
+
+impl<'a> StripesRef<'a> {
+    pub(crate) fn rows(self) -> usize {
+        match self {
+            Self::Q5 { rows, .. } | Self::Q6 { rows, .. } => rows,
+        }
+    }
+
+    pub(crate) fn blocks(self) -> usize {
+        match self {
+            Self::Q5 { blocks, .. } | Self::Q6 { blocks, .. } => blocks,
+        }
+    }
+
+    pub(crate) fn from_q5_bytes(bytes: &'a [u8], rows: usize, cols: usize) -> Option<Self> {
+        if rows == 0 || !rows.is_multiple_of(4) || cols == 0 || !cols.is_multiple_of(256) {
+            return None;
+        }
+        let blocks = cols / 256;
+        let tile_count = (rows / 4).checked_mul(blocks)?;
+        let expected_bytes = tile_count.checked_mul(Q5_STRIPE)?;
+        if bytes.len() != expected_bytes {
+            return None;
+        }
+        let (tiles, _) = bytes.as_chunks::<Q5_STRIPE>();
+        Some(Self::Q5 {
+            tiles,
+            rows,
+            blocks,
+        })
+    }
+
+    pub(crate) fn from_q6_bytes(bytes: &'a [u8], rows: usize, cols: usize) -> Option<Self> {
+        if rows == 0 || !rows.is_multiple_of(4) || cols == 0 || !cols.is_multiple_of(256) {
+            return None;
+        }
+        let blocks = cols / 256;
+        let tile_count = (rows / 4).checked_mul(blocks)?;
+        let expected_bytes = tile_count.checked_mul(Q6_STRIPE)?;
+        if bytes.len() != expected_bytes {
+            return None;
+        }
+        let (tiles, _) = bytes.as_chunks::<Q6_STRIPE>();
+        Some(Self::Q6 {
+            tiles,
+            rows,
+            blocks,
+        })
+    }
+}
+
+pub(crate) fn gemv_stripes_ref(
+    mat: StripesRef<'_>,
+    input: &[f32],
+    output: &mut [f32],
+    pool: Option<&ClusterPool>,
+) -> bool {
+    if !std::arch::is_aarch64_feature_detected!("dotprod") {
+        return false;
+    }
+    let rows = mat.rows();
+    let blocks = mat.blocks();
+    if rows == 0 || !rows.is_multiple_of(4) || input.len() < blocks * 256 || output.len() < rows {
+        return false;
+    }
+    let mut scratch = ActivationScratch::default();
+    let q5 = matches!(mat, StripesRef::Q5 { .. });
+    if q5 {
+        prepare_k_decode::<true>(&input[..blocks * 256], &mut scratch.k_decode);
+    } else {
+        prepare_k_decode::<false>(&input[..blocks * 256], &mut scratch.k_decode);
+    }
+    let act = &scratch.k_decode[..blocks];
+    let ptr = output.as_mut_ptr() as usize;
+    let run_range = |range: std::ops::Range<usize>| {
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut((ptr as *mut [f32; 4]).add(range.start), range.len())
+        };
+        let src = range.start * blocks..range.end * blocks;
+        unsafe {
+            match mat {
+                StripesRef::Q5 { tiles, .. } => stripe_dot_q5(&tiles[src], act, dst),
+                StripesRef::Q6 { tiles, .. } => stripe_dot_q6(&tiles[src], act, dst),
+            }
+        }
+    };
+    if let Some(p) = pool {
+        if p.worker_count() > 2 {
+            p.execute_dynamic_aligned(rows / 4, 4, |_, range| run_range(range));
+        } else {
+            p.execute_weighted(rows / 4, &[], |_, range| run_range(range));
+        }
+    } else {
+        run_range(0..rows / 4);
+    }
+    true
 }
 
 impl Stripes {
@@ -100,7 +229,7 @@ fn pack<const N: usize>(
 // including the final prompt position. Keep general GEMM and cooldown
 // worker pools on the original path.
 pub(crate) fn project<const N: usize>(
-    mats: [&Stripes; N],
+    mats: [StripesRef<'_>; N],
     input: &[f32],
     outputs: &mut [&mut [f32]],
     scratch: &mut ActivationScratch,
@@ -112,18 +241,18 @@ pub(crate) fn project<const N: usize>(
     if N == 0 || outputs.len() != N || !std::arch::is_aarch64_feature_detected!("dotprod") {
         return false;
     }
-    let rows = mats[0].rows;
-    let blocks = mats[0].blocks;
+    let rows = mats[0].rows();
+    let blocks = mats[0].blocks();
     if input.len() < blocks * 256
         || mats
             .iter()
             .zip(outputs.iter())
-            .any(|(m, o)| m.rows != rows || m.blocks != blocks || o.len() < rows)
+            .any(|(m, o)| m.rows() != rows || m.blocks() != blocks || o.len() < rows)
     {
         return false;
     }
     let ptrs: [usize; N] = std::array::from_fn(|i| outputs[i].as_mut_ptr() as usize);
-    let q5 = mats.iter().any(|m| matches!(m.data, Payload::Q5(_)));
+    let q5 = mats.iter().any(|m| matches!(m, StripesRef::Q5 { .. }));
     let quantize = crate::stage_profile::guard(crate::stage_profile::Stage::Q8Quant);
     let input = &input[..blocks * 256];
     // Centered Q6_K needs no activation sums. A mixed projection shares
@@ -148,9 +277,9 @@ pub(crate) fn project<const N: usize>(
             // SAFETY: DOTPROD was checked above. Each worker owns a validated
             // strip of complete tiles and one output vector for every tile.
             unsafe {
-                match &mat.data {
-                    Payload::Q5(v) => stripe_dot_q5(&v[src], act, dst),
-                    Payload::Q6(v) => stripe_dot_q6(&v[src], act, dst),
+                match *mat {
+                    StripesRef::Q5 { tiles, .. } => stripe_dot_q5(&tiles[src], act, dst),
+                    StripesRef::Q6 { tiles, .. } => stripe_dot_q6(&tiles[src], act, dst),
                 }
             }
         }
@@ -177,7 +306,7 @@ fn ahead<T>(strip: &[T], i: usize) -> Option<&T> {
 // A 64-byte header plus 8 groups of 80 bytes matches four raw Q5_K
 // blocks exactly. The final four minima occupy the spare top two bits
 // in each of the other three vectors of six-bit factors.
-const Q5_STRIPE: usize = 704;
+pub(crate) const Q5_STRIPE: usize = 704;
 
 // Transpose four 32-bit words per lane with one interleaved store. The
 // upper half contributes three bits to each byte and a two-bit remainder.
@@ -236,6 +365,10 @@ fn stripe_q5(rows: [&[u8]; 4], dst: &mut [u8; Q5_STRIPE]) {
     }
 }
 
+pub(crate) fn stripe_q5_4rows(rows: [&[u8]; 4], dst: &mut [u8; Q5_STRIPE]) {
+    stripe_q5(rows, dst);
+}
+
 #[cfg(test)]
 fn stripe_q5_reference(rows: [&[u8]; 4], dst: &mut [u8; Q5_STRIPE]) {
     for (lane, row) in rows.iter().enumerate() {
@@ -291,7 +424,10 @@ unsafe fn stripe_dot_q5(strip: &[[u8; Q5_STRIPE]], act: &[KDecodeBlock], dst: &m
                 d=out(vreg) d, m=out(vreg) dm, h=in(vreg) fp16, options(pure, nomem, nostack)
             );
             let scale = vmulq_n_f32(d, a.d);
-            let mut offset = z;
+            // Accumulate even/odd minima independently. Each term is
+            // bounded by 63 * 32 * 127, so the exact i32 sum is unchanged.
+            let mut offset_even = z;
+            let mut offset_odd = z;
             let a0 = vld1q_u8(p.add(16));
             let a1 = vld1q_u8(p.add(32));
             let m0 = vld1q_u8(p.add(48));
@@ -328,11 +464,16 @@ unsafe fn stripe_dot_q5(strip: &[[u8; Q5_STRIPE]], act: &[KDecodeBlock], dst: &m
                 s0 = vdotq_laneq_s32::<0>(s0, lo(vsriq_n_u8::<5>(vshlq_n_u8::<3>(h), q0)), xx);
                 s1 = vdotq_laneq_s32::<1>(s1, lo(vsriq_n_u8::<5>(vshlq_n_u8::<1>(h), q1)), xx);
                 s0 = vdotq_laneq_s32::<2>(s0, lo(vsriq_n_u8::<5>(vshrq_n_u8::<1>(h), q2)), xx);
-                s1 = vdotq_laneq_s32::<3>(s1, lo(vsriq_n_u8::<5>(vshrq_n_u8::<3>(h), q3)), xx);
+                s1 = vdotq_laneq_s32::<3>(
+                    s1,
+                    vreinterpretq_s8_u8(vsriq_n_u8::<5>(vshrq_n_u8::<3>(h), q3)),
+                    xx,
+                );
                 vaddq_s32(s0, s1)
             };
+            let lookahead = ahead(weights, i);
             for j in 0..4 {
-                if let Some(future) = ahead(weights, i) {
+                if let Some(future) = lookahead {
                     // One hint per 64-byte interval, including the tail.
                     let next = future.as_ptr().add(j * 192);
                     prefetch_l1(next);
@@ -343,8 +484,8 @@ unsafe fn stripe_dot_q5(strip: &[[u8; Q5_STRIPE]], act: &[KDecodeBlock], dst: &m
                 }
                 let s = vmovl_u8(scales[j]);
                 let m = vreinterpretq_s16_u16(vmovl_u8(mins[j]));
-                offset = vmlal_n_s16(offset, vget_low_s16(m), a.sums[2 * j]);
-                offset = vmlal_n_s16(offset, vget_high_s16(m), a.sums[2 * j + 1]);
+                offset_even = vmlal_n_s16(offset_even, vget_low_s16(m), a.sums[2 * j]);
+                offset_odd = vmlal_n_s16(offset_odd, vget_high_s16(m), a.sums[2 * j + 1]);
                 let v = vmulq_s32(
                     dot(2 * j),
                     vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(s))),
@@ -352,13 +493,21 @@ unsafe fn stripe_dot_q5(strip: &[[u8; Q5_STRIPE]], act: &[KDecodeBlock], dst: &m
                 let pair = vmlaq_s32(v, dot(2 * j + 1), vreinterpretq_s32_u32(vmovl_high_u16(s)));
                 y = vfmaq_f32(y, scale, vcvtq_f32_s32(pair));
             }
-            y = vfmsq_f32(y, vmulq_n_f32(dm, a.d), vcvtq_f32_s32(offset));
+            y = vfmsq_f32(
+                y,
+                vmulq_n_f32(dm, a.d),
+                vcvtq_f32_s32(vaddq_s32(offset_even, offset_odd)),
+            );
         }
         vst1q_f32(out.as_mut_ptr(), y);
     }
 }
 
-const Q6_STRIPE: usize = 848;
+pub(crate) const Q6_STRIPE: usize = 848;
+
+pub(crate) fn stripe_q6_4rows(rows: [&[u8]; 4], dst: &mut [u8; Q6_STRIPE]) {
+    stripe_q6(rows, dst);
+}
 
 // Center the six-bit codes once in the packed copy. Each of the first
 // two vectors carries one signed code in bits 7:2 and the sign and next
@@ -430,8 +579,9 @@ unsafe fn stripe_dot_q6(strip: &[[u8; Q6_STRIPE]], act: &[KDecodeBlock], dst: &m
             let d = vmulq_n_f32(vld1q_f32(p.cast()), a.d);
             let mut even = z;
             let mut odd = z;
+            let future = ahead(weights, i);
             for pair in 0..8 {
-                if let Some(next) = ahead(weights, i) {
+                if let Some(next) = future {
                     // 848 bytes span fourteen 64-byte intervals.
                     let offset = pair * 128;
                     if offset < Q6_STRIPE {
@@ -660,7 +810,7 @@ mod tests {
                     )
                     .unwrap();
                     assert!(project(
-                        [&packed, &packed],
+                        [packed.as_ref(), packed.as_ref()],
                         input,
                         &mut [&mut gate, &mut up],
                         &mut scratch,
@@ -670,7 +820,7 @@ mod tests {
                     assert_eq!(expected, up);
                     up.fill(f32::NAN);
                     assert!(project(
-                        [&packed],
+                        [packed.as_ref()],
                         input,
                         &mut [&mut up],
                         &mut scratch,
@@ -678,7 +828,7 @@ mod tests {
                     ));
                     assert_eq!(expected, up);
                     assert!(!project(
-                        [&packed],
+                        [packed.as_ref()],
                         input,
                         &mut [&mut up[1..]],
                         &mut scratch,

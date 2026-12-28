@@ -83,6 +83,8 @@ def main():
     p.add_argument("--batch-mask")
     p.add_argument("--serial")
     p.add_argument("--rounds", type=int, default=3)
+    p.add_argument("--warm-device", action="store_true",
+                   help="Android CPU 6 monitoring, normal thermal status, start at <=41 C battery, stop at 42 C")
     p.add_argument("--sample-cpu6", action="store_true",
                    help="Sample the Android CPU 6 ceiling during each trial and omit process wall time")
     p.add_argument("--rest-seconds", type=int, default=0,
@@ -94,6 +96,10 @@ def main():
                    default="sustained_224")
     p.add_argument("--output", type=Path, required=True)
     opt = p.parse_args()
+    if opt.warm_device:
+        if not opt.serial:
+            p.error("--warm-device requires an Android device")
+        opt.sample_cpu6 = True
     if opt.sample_cpu6 and not opt.serial:
         p.error("--sample-cpu6 requires an Android device")
     if opt.rest_seconds < 0:
@@ -121,6 +127,9 @@ def main():
                   cpu_mask=opt.cpu_mask, batch_mask=opt.batch_mask,
                   reference_warmup=opt.reference_warmup, groups=groups,
                   rest_seconds=opt.rest_seconds, sample_cpu6=opt.sample_cpu6)
+
+    if opt.warm_device:
+        report["warm_device"] = dict(start_max_deci_c=410, stop_deci_c=420, android_status=0)
 
     def run(name, text, tokens):
         if name != "llama.cpp":

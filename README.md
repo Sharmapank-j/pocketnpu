@@ -6,7 +6,7 @@
 
 PocketNPU is an independent Rust inference engine with portable CPU paths and specialized ARM64 and x86-64 kernels. Try the Android chat app, run the CLI, or integrate the engine through the [Android SDK](android/engine), [C API](include/pocketnpu.h) or [Python bindings](python/pocketnpu.py).
 
-[Release v0.1.1](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.1) Â· [Development benchmarks](docs/MEDIMIND-20261227-r17.md) Â· [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) Â· [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
+[Release v0.1.1](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.1) Â· [Development benchmarks](docs/MEDIMIND-20261228-r18.md) Â· [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) Â· [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
 
 ## Android app
 
@@ -54,16 +54,16 @@ Dense chat uses classifier labels for photos. The experimental hybrid pipeline s
 
 ## Engine measurements
 
-The [R17 development comparison](docs/MEDIMIND-20261227-r17.md) tested MediMind v2 Q5_K_M on CPU. Rates are median tokens per second across six rotating Windows rounds and three POCO rounds per workload. The downloads above remain at v0.1.1.
+The [R18 comparison and llm.asm review](docs/MEDIMIND-20261228-r18.md) covers MediMind v2 Q5_K_M on CPU. Values are median tokens per second. Downloads remain at v0.1.1.
 
-| Workload | PocketNPU R17 | llama.cpp | Relative speed |
+| Workload | PocketNPU R18 | llama.cpp | Relative speed |
 | --- | ---: | ---: | ---: |
-| Windows decode, 220 tokens | 26.95 | 26.50 | +1.7% |
-| POCO decode, 201 tokens | 11.91 | 11.24 | +6.0% |
-| Windows prefill, 97 tokens | 210.53 | 195.76 | +7.5% |
-| POCO prefill, 97 tokens | 37.65 | 31.43 | +19.8% |
+| Windows decode, 220 tokens | 28.37 | 26.59 | +6.7% |
+| POCO decode, 201 tokens | 11.00 | 9.54 | +15.3% |
+| Windows prefill, 97 tokens | 312.71 | 314.58 | -0.6% |
+| POCO prefill, 97 tokens | 37.30 | 31.73 | +17.6% |
 
-The sustained leads fell short of the 20–30% goal. Both changed by less than half a percent in absolute speed against the previous commit. Windows prefill on 97 tokens fell 4.7% against that commit. POCO short-answer decoding trailed llama.cpp by 1.1%. No performance limit appeared in the Windows samples and the sampled POCO CPU ceiling held at 2.208 GHz. Long continuations matched llama.cpp within each platform but differed across platforms.
+The POCO decoded the 16-token reply 4.7% slower than llama.cpp. The sustained test used the warm-device option. Android reduced the CPU ceiling during the comparison. The 20–30% sustained lead without throttling is unverified. MediMind text matched llama.cpp within each platform, with different long continuations across platforms. All tested Qwen cache configurations matched eight FP32 reference tokens on Windows and the POCO. Windows Qwen prefill changed by -10.4% versus R17.
 
 See the [development status](docs/audit/CURRENT_STATUS.md), [implementation and test report](docs/audit/IMPLEMENTATION_REPORT.md) and [update workflow](AGENTS.md).
 

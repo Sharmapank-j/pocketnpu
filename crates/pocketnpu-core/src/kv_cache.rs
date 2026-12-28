@@ -138,9 +138,6 @@ impl KvCache {
         // The combined size must fit usize, so each equal-sized buffer also
         // fits the isize::MAX per-allocation limit. Validate before either Vec.
         let total = buffer_bytes.checked_mul(2).ok_or_else(overflow)?;
-        if let Some((mem, policy)) = gate {
-            MappedGgufFile::check_budget(total as u64, mem, policy)?;
-        }
         let scale_len = if dtype == KvCacheDtype::Q8_0 {
             n_layers
                 .checked_mul(n_kv_heads)
@@ -154,6 +151,17 @@ impl KvCache {
         } else {
             0
         };
+        // Account for both per-channel calibration vectors and the per-head
+        // flags before allocating either cache buffer.
+        let total = scale_len
+            .checked_mul(2 * std::mem::size_of::<f32>())
+            .and_then(|n| n.checked_add(flag_len))
+            .and_then(|n| n.checked_add(total))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(overflow)?;
+        if let Some((mem, policy)) = gate {
+            MappedGgufFile::check_budget(total as u64, mem, policy)?;
+        }
         Ok(Self {
             n_layers,
             max_seq_len,
@@ -194,9 +202,13 @@ impl KvCache {
         self.seq_len
     }
 
-    /// Total heap bytes reserved by K and V buffers combined.
+    /// Heap bytes reserved by K, V and the Q8 calibration tables.
     pub fn allocated_bytes(&self) -> usize {
-        self.k_buf.len() + self.v_buf.len()
+        self.k_buf.len()
+            + self.v_buf.len()
+            + std::mem::size_of_val(self.k_scales.as_slice())
+            + std::mem::size_of_val(self.k_mu.as_slice())
+            + self.k_head_scaled.len()
     }
 
     /// Reset active sequence length to 0 without freeing or reallocating backing buffers.
@@ -277,6 +289,9 @@ impl KvCache {
             )));
         }
 
+        if seq_count == 0 {
+            return Ok(());
+        }
         if self.dtype == KvCacheDtype::Q8_0 && start_pos == 0 {
             let head_base = layer * self.n_kv_heads;
             for kvh in 0..self.n_kv_heads {
@@ -1953,7 +1968,7 @@ mod tests {
             }
         }
         // Two 34-byte Q8 blocks per 33-element head. Each buffer alone
-        // fits 2 KiB. The combined 2176 bytes need 3 KiB.
+        // fits 2 KiB. The buffers and calibration tables need 3 KiB.
         let allocate =
             |policy| KvCache::new_checked(1, 16, 1, 33, KvCacheDtype::Q8_0, &mem, policy);
         assert!(matches!(
@@ -1967,7 +1982,7 @@ mod tests {
             allocate(MemoryGatePolicy::Unchecked)
                 .unwrap()
                 .allocated_bytes(),
-            2176
+            2176 + 2 * 33 * 4 + 1
         );
     }
 

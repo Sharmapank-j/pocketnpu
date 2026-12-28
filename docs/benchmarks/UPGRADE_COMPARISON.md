@@ -1,5 +1,11 @@
 # MediMind upgrade comparison
 
+## R18 · 28 December 2026
+
+Sustained decoding versus llama.cpp measured +6.7% on Windows and +15.3% on the POCO. The warm-device test allowed starts through 41 °C and was set to stop at 42 °C. The phone reduced its CPU ceiling. Windows 97-token prefill changed by +6.9% versus R17 over three rounds. All eight Qwen reference tokens matched in the three configurations tested on both platforms.
+
+See the [llm.asm comparison, precision costs and thermal limits](../MEDIMIND-20261228-r18.md) and [measurements](../medimind-20261228-r18.json).
+
 ## R17 · 27 December 2026
 
 R17 led llama.cpp in sustained CPU decoding by 1.7% on Windows and 6.0% on the POCO. The 97-token prefill gain over llama.cpp was 7.5% on Windows and 19.8% on the POCO. Against e8797ff, Windows prefill fell 4.7% and sustained decode changed by less than 0.5% on both platforms. The POCO retained its full CPU 6 ceiling across 219 samples with breaks between runs.
