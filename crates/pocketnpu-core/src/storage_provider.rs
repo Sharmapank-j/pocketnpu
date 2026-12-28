@@ -564,11 +564,10 @@ struct BlockCacheState {
 /// Persistent local block cache wrapping any slow or remote `StorageProvider` (HTTP, Cloud, SD/USB).
 pub struct CachedRangeStorageProvider {
     source_id: String,
-    backing: Arc<dyn StorageProvider>,
+    backing: Option<Arc<dyn StorageProvider>>,
     caps: StorageCapabilities,
     block_size: usize,
     max_slots: usize,
-    offline_only: bool,
     state: Mutex<BlockCacheState>,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
@@ -584,9 +583,58 @@ impl CachedRangeStorageProvider {
         max_cache_bytes: u64,
         offline_only: bool,
     ) -> io::Result<Self> {
+        Self::open_inner(
+            Some(backing),
+            cache_dir.as_ref(),
+            cache_key,
+            block_size,
+            max_cache_bytes,
+            offline_only,
+        )
+    }
+
+    /// Reopen an existing cache without constructing or probing a network transport.
+    pub(crate) fn open_offline(
+        cache_dir: &Path,
+        cache_key: &str,
+        block_size: usize,
+        max_cache_bytes: u64,
+    ) -> io::Result<Self> {
+        Self::open_inner(
+            None,
+            cache_dir,
+            cache_key,
+            block_size,
+            max_cache_bytes,
+            true,
+        )
+    }
+
+    fn open_inner(
+        backing: Option<Arc<dyn StorageProvider>>,
+        cache_dir: &Path,
+        cache_key: &str,
+        block_size: usize,
+        max_cache_bytes: u64,
+        offline_only: bool,
+    ) -> io::Result<Self> {
         let block_size = block_size.max(4096);
-        let max_slots = ((max_cache_bytes / block_size as u64) as usize).max(4);
-        fs::create_dir_all(cache_dir.as_ref())?;
+        let slots = max_cache_bytes / block_size as u64;
+        // Header fields are u32. Keep index allocation within 64 MiB. Never round a small budget up beyond its limit.
+        if !(1..=u32::MAX as u64).contains(&slots)
+            || block_size > u32::MAX as usize
+            || slots > (64 * 1024 * 1024) / 8
+            || max_cache_bytes > usize::MAX as u64
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported block cache geometry",
+            ));
+        }
+        let max_slots = slots as usize;
+        if !offline_only {
+            fs::create_dir_all(cache_dir)?;
+        }
         let sanitized: String = cache_key
             .chars()
             .map(|c| {
@@ -597,23 +645,24 @@ impl CachedRangeStorageProvider {
                 }
             })
             .collect();
-        let data_path = cache_dir.as_ref().join(format!("{sanitized}.bin"));
-        let idx_path = cache_dir.as_ref().join(format!("{sanitized}.idx"));
+        let data_path = cache_dir.join(format!("{sanitized}.bin"));
+        let idx_path = cache_dir.join(format!("{sanitized}.idx"));
 
-        let data_file = OpenOptions::new()
-            .create(true)
+        let mut options = OpenOptions::new();
+        options
+            .create(!offline_only)
             .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&data_path)?;
-        let mut idx_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&idx_path)?;
-
-        let expected_idx_len = 24 + max_slots * 8;
+            .write(!offline_only)
+            .truncate(false);
+        let data_file = options.open(&data_path)?;
+        let mut idx_file = options.open(&idx_path)?;
+        let mut source_len = backing.as_ref().map_or(0, |p| p.len());
+        let expected_idx_len = max_slots
+            .checked_mul(8)
+            .and_then(|len| len.checked_add(24))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "cache index size overflow")
+            })?;
         let idx_len = idx_file.metadata()?.len();
         let mut block_to_slot = HashMap::new();
         let mut lru = VecDeque::new();
@@ -628,7 +677,13 @@ impl CachedRangeStorageProvider {
             let bsize = u32::from_le_bytes(raw_idx[8..12].try_into().unwrap()) as usize;
             let slots = u32::from_le_bytes(raw_idx[12..16].try_into().unwrap()) as usize;
             let total_len = u64::from_le_bytes(raw_idx[16..24].try_into().unwrap());
-            if magic_ok && bsize == block_size && slots == max_slots && total_len == backing.len() {
+            if magic_ok
+                && bsize == block_size
+                && slots == max_slots
+                && total_len != 0
+                && backing.as_ref().is_none_or(|p| total_len == p.len())
+            {
+                source_len = total_len;
                 loaded_valid = true;
                 for (slot, chunk) in raw_idx[24..].as_chunks::<8>().0.iter().enumerate() {
                     let b = u64::from_le_bytes(*chunk);
@@ -647,12 +702,18 @@ impl CachedRangeStorageProvider {
         }
 
         if !loaded_valid {
+            if offline_only {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "offline cache index is incompatible or corrupt",
+                ));
+            }
             idx_file.set_len(expected_idx_len as u64)?;
             let mut hdr = Vec::with_capacity(expected_idx_len);
             hdr.extend_from_slice(CACHE_IDX_MAGIC);
             hdr.extend_from_slice(&(block_size as u32).to_le_bytes());
             hdr.extend_from_slice(&(max_slots as u32).to_le_bytes());
-            hdr.extend_from_slice(&backing.len().to_le_bytes());
+            hdr.extend_from_slice(&source_len.to_le_bytes());
             for s in 0..max_slots {
                 hdr.extend_from_slice(&u64::MAX.to_le_bytes());
                 free_slots.push(max_slots - 1 - s);
@@ -662,18 +723,22 @@ impl CachedRangeStorageProvider {
             idx_file.flush()?;
         }
 
-        let mut caps = classify_local_path(&data_path.to_string_lossy(), backing.len());
-        caps.total_bytes = backing.len();
-        caps.suitable_for_live_weights = caps.suitable_for_live_weights || offline_only;
-        caps.is_remote = backing.capabilities().is_remote && !offline_only;
-
+        let mut caps = classify_local_path(&data_path.to_string_lossy(), source_len);
+        caps.total_bytes = source_len;
+        caps.is_remote =
+            !offline_only && backing.as_ref().is_some_and(|p| p.capabilities().is_remote);
+        let source_id = format!(
+            "cached:{}",
+            backing
+                .as_ref()
+                .map_or(sanitized.as_str(), |p| p.source_id())
+        );
         Ok(Self {
-            source_id: format!("cached:{}", backing.source_id()),
-            backing,
+            source_id,
+            backing: if offline_only { None } else { backing },
             caps,
             block_size,
             max_slots,
-            offline_only,
             state: Mutex::new(BlockCacheState {
                 block_to_slot,
                 lru,
@@ -687,15 +752,20 @@ impl CachedRangeStorageProvider {
         })
     }
 
-    fn read_or_fill_block(&self, block_idx: u64) -> io::Result<Vec<u8>> {
+    fn read_or_fill_block(
+        &self,
+        block_idx: u64,
+        in_block: usize,
+        dst: &mut [u8],
+    ) -> io::Result<()> {
         let block_start = block_idx * self.block_size as u64;
-        if block_start >= self.backing.len() {
+        if block_start >= self.caps.total_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "block index past end of backing",
             ));
         }
-        let valid_len = ((self.backing.len() - block_start) as usize).min(self.block_size);
+        let valid_len = ((self.caps.total_bytes - block_start) as usize).min(self.block_size);
 
         {
             let mut guard = self
@@ -703,31 +773,31 @@ impl CachedRangeStorageProvider {
                 .lock()
                 .map_err(|_| io::Error::other("cache mutex poisoned"))?;
             if let Some(&slot) = guard.block_to_slot.get(&block_idx) {
-                let mut buf = vec![0u8; valid_len];
                 read_file_exact_at(
                     &guard.data_file,
                     ((self.max_slots) * self.block_size) as u64,
-                    (slot * self.block_size) as u64,
-                    &mut buf,
+                    (slot * self.block_size + in_block) as u64,
+                    dst,
                 )?;
                 touch_lru(&mut guard.lru, block_idx);
                 self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(buf);
+                return Ok(());
             }
         }
 
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
-        if self.offline_only {
+        let Some(backing) = &self.backing else {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
                     "offline fallback: block {block_idx} (offset {block_start}) is not cached locally"
                 ),
             ));
-        }
+        };
 
         let mut fetched = vec![0u8; valid_len];
-        self.backing.read_at(block_start, &mut fetched)?;
+        backing.read_at(block_start, &mut fetched)?;
+        dst.copy_from_slice(&fetched[in_block..in_block + dst.len()]);
 
         let mut guard = self
             .state
@@ -736,7 +806,7 @@ impl CachedRangeStorageProvider {
         if let Some(&slot) = guard.block_to_slot.get(&block_idx) {
             touch_lru(&mut guard.lru, block_idx);
             let _ = slot;
-            return Ok(fetched);
+            return Ok(());
         }
 
         let slot = if let Some(s) = guard.free_slots.pop() {
@@ -761,7 +831,7 @@ impl CachedRangeStorageProvider {
         let idx_slot_off = 24 + (slot as u64) * 8;
         guard.idx_file.seek(SeekFrom::Start(idx_slot_off))?;
         guard.idx_file.write_all(&block_idx.to_le_bytes())?;
-        Ok(fetched)
+        Ok(())
     }
 }
 
@@ -775,7 +845,7 @@ impl StorageProvider for CachedRangeStorageProvider {
     }
 
     fn len(&self) -> u64 {
-        self.backing.len()
+        self.caps.total_bytes
     }
 
     fn read_at(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
@@ -798,9 +868,8 @@ impl StorageProvider for CachedRangeStorageProvider {
         while written < dst.len() {
             let block_idx = cursor / bsz;
             let in_block = (cursor % bsz) as usize;
-            let block = self.read_or_fill_block(block_idx)?;
-            let take = (block.len() - in_block).min(dst.len() - written);
-            dst[written..written + take].copy_from_slice(&block[in_block..in_block + take]);
+            let take = (self.block_size - in_block).min(dst.len() - written);
+            self.read_or_fill_block(block_idx, in_block, &mut dst[written..written + take])?;
             written += take;
             cursor += take as u64;
         }
@@ -1439,6 +1508,17 @@ mod tests {
         assert_eq!(again, &payload[3900..4412]);
         assert_eq!(offline.stats().cache_hits, 2);
 
+        // A cold process with no backing provider can serve arbitrary subranges.
+        let cold = CachedRangeStorageProvider::open_offline(&cache_dir, "test_model", 4096, 16_384)
+            .unwrap();
+        let mut slice = [0; 15];
+        cold.read_at(4090, &mut slice).unwrap();
+        assert_eq!(slice, payload[4090..4105]);
+        assert!(cold.read_at(12000, &mut slice).is_err());
+        assert!(
+            CachedRangeStorageProvider::open_offline(&cache_dir, "test_model", 4096, 8192).is_err()
+        );
+        drop(cold);
         let mut uncached = vec![0u8; 64];
         assert!(offline.read_at(12_000, &mut uncached).is_err());
 

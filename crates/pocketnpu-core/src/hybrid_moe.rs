@@ -594,6 +594,11 @@ impl HybridMoeModel {
             None => ExpertCachePool::open_from_bundle(Arc::clone(&bundle), expert_cache_config)?,
         };
 
+        if expert_cache.metrics().cache_slots_total == 0 {
+            return Err(OutOfCoreError::InvalidShape(
+                "live expert budget cannot fit one complete expert".into(),
+            ));
+        }
         let resident_trunk = memory_mode == OutOfCoreMemoryMode::HybridResidentTrunk;
         let ple_table = if let Some(ref ecfg) = config.engram_cfg {
             if ecfg.layers.is_empty() {

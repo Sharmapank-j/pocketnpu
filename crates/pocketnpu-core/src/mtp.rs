@@ -677,6 +677,7 @@ pub fn generate_speculative_greedy_at_pos(
         thermal,
         pool,
         core_weights,
+        |_| {},
         cancelled,
     )
 }
@@ -696,6 +697,7 @@ pub(crate) fn generate_speculative_greedy_until(
     thermal: ThermalRegime,
     pool: Option<&ClusterPool>,
     core_weights: Option<&[u32]>,
+    mut on_verified: impl FnMut(usize),
     mut cancelled: impl FnMut() -> bool,
 ) -> Result<SpeculativeGenerationResult, OutOfCoreError> {
     if max_new_tokens == 0 {
@@ -767,6 +769,7 @@ pub(crate) fn generate_speculative_greedy_until(
             .saturating_sub(trunk_state.seq_len);
         if trunk_room == 0 {
             generated.push(pending_tok);
+            on_verified(pending_tok);
             break;
         }
         let remaining = max_new_tokens - generated.len();
@@ -894,7 +897,16 @@ pub(crate) fn generate_speculative_greedy_until(
         let mut hit_eos = false;
         for &tok in &verify_tokens[..=accepted_drafts] {
             generated.push(tok);
-            if is_stop(tok) || generated.len() >= max_new_tokens {
+            // Stops and rejected drafts never enter the accepted prefix.
+            on_verified(tok);
+            if cancelled() {
+                return Ok(SpeculativeGenerationResult {
+                    generated_tokens: generated,
+                    cancelled: true,
+                    controller: controller.clone(),
+                });
+            }
+            if generated.len() >= max_new_tokens {
                 hit_eos = true;
                 break;
             }
@@ -1705,20 +1717,45 @@ mod tests {
             ),
             3,
         );
-        let spec_res = generate_speculative_greedy(
+        let mut streamed = Vec::new();
+        let spec_res = generate_speculative_greedy_until(
             &trunk1,
             &mut st_spec,
             &prompt,
+            0,
             8,
-            None,
+            |_| false,
             Some((&mtp1, &mut mtp_st1)),
             &mut ctl_on,
             ThermalRegime::Normal,
             None,
             None,
+            |id| streamed.push(id),
             || false,
         )
         .unwrap();
+        assert_eq!(streamed, spec_res.generated_tokens);
+        let mut interrupted = trunk1.new_state(64, KvCacheDtype::F16).unwrap();
+        let mut draft = mtp1.new_state(64, KvCacheDtype::F16).unwrap();
+        let stop = std::cell::Cell::new(false);
+        let partial = generate_speculative_greedy_until(
+            &trunk1,
+            &mut interrupted,
+            &prompt,
+            0,
+            8,
+            |_| false,
+            Some((&mtp1, &mut draft)),
+            &mut ctl_on,
+            ThermalRegime::Normal,
+            None,
+            None,
+            |_| stop.set(true),
+            || stop.get(),
+        )
+        .unwrap();
+        assert!(partial.cancelled);
+        assert_eq!(partial.generated_tokens, &streamed[..1]);
         assert_eq!(
             spec_res.generated_tokens, base_res.generated_tokens,
             "speculative external MTP diverged from baseline greedy!"

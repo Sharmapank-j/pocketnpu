@@ -117,6 +117,10 @@ pub fn probe_cpu() -> CpuProfile {
     let vendor = linux_vendor.or(cpuid_vendor);
     let brand = linux_brand.or(cpuid_brand);
 
+    let allowed = allowed_core_ids();
+    if let Some(ids) = allowed.as_deref() {
+        cores.retain(|core| ids.binary_search(&core.id).is_ok());
+    }
     if cores.is_empty() {
         let count = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -129,7 +133,7 @@ pub fn probe_cpu() -> CpuProfile {
                 "unknown"
             })
             .to_string();
-        for id in 0..count {
+        for id in allowed.unwrap_or_else(|| (0..count).collect()) {
             cores.push(CpuCoreInfo {
                 id,
                 cluster_id: 0,
@@ -142,9 +146,8 @@ pub fn probe_cpu() -> CpuProfile {
                 current_governor: None,
             });
         }
-    } else {
-        enrich_cores_from_sysfs(&mut cores);
     }
+    enrich_cores_from_sysfs(&mut cores);
 
     enrich_isa_runtime(&mut isa, &mut x86, &mut riscv);
     let clusters = build_clusters(&cores);
@@ -159,6 +162,75 @@ pub fn probe_cpu() -> CpuProfile {
         isa,
         x86,
         riscv,
+    }
+}
+
+/// The thread creating the worker pool can have a narrower CPU set than
+/// the machine. Preserve the kernel's logical IDs even on sparse cpusets.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn allowed_core_ids() -> Option<Vec<usize>> {
+    let mut mask = std::mem::MaybeUninit::<libc::cpu_set_t>::zeroed();
+    // SAFETY: the kernel receives the full, writable, zeroed cpu_set_t.
+    let set = unsafe {
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), mask.as_mut_ptr())
+            != 0
+        {
+            return None;
+        }
+        mask.assume_init()
+    };
+    let ids: Vec<_> = (0..std::mem::size_of::<libc::cpu_set_t>() * 8)
+        .filter(|&i| unsafe { libc::CPU_ISSET(i, &set) })
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+#[cfg(windows)]
+fn allowed_core_ids() -> Option<Vec<usize>> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessAffinityMask(
+            process: *mut std::ffi::c_void,
+            allowed: *mut usize,
+            system: *mut usize,
+        ) -> i32;
+    }
+    let (mut allowed, mut system) = (0usize, 0usize);
+    // SAFETY: both output words live for the entire call.
+    if unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut allowed, &mut system) } == 0
+        || allowed == 0
+    {
+        return None;
+    }
+    Some(
+        (0..usize::BITS as usize)
+            .filter(|&i| allowed & (1usize << i) != 0)
+            .collect(),
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
+fn allowed_core_ids() -> Option<Vec<usize>> {
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn live_clusters_use_allowed_cpu_ids() {
+    let profile = probe_cpu();
+    assert!(!profile.cores.is_empty());
+    let mut used: Vec<_> = profile
+        .clusters
+        .iter()
+        .flat_map(|c| c.core_ids.iter().copied())
+        .collect();
+    used.sort_unstable();
+    let mut expected: Vec<_> = profile.cores.iter().map(|c| c.id).collect();
+    expected.sort_unstable();
+    assert_eq!(expected, used);
+    if let Some(ids) = allowed_core_ids() {
+        assert!(used.iter().all(|id| ids.contains(id)));
     }
 }
 

@@ -265,6 +265,13 @@ impl ModelBundle {
         }
 
         for extra_prov in &spec.extra_providers {
+            if spec.offline_only && extra_prov.capabilities().is_remote {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "offline mode cannot use a live remote provider",
+                )
+                .into());
+            }
             parse_and_push_candidate(
                 extra_prov.clone(),
                 None,
@@ -521,6 +528,21 @@ fn open_provider_for_spec(
     spec: &BundleInputSpec,
 ) -> Result<Arc<dyn StorageProvider>, BundleError> {
     if input.starts_with("http://") || input.starts_with("https://") {
+        let key = format!("remote_{:016x}", crate::pack::fnv1a_64(input.as_bytes()));
+        if spec.offline_only {
+            let cache_dir = spec.cache_dir.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "offline remote model requires a local block cache",
+                )
+            })?;
+            return Ok(Arc::new(CachedRangeStorageProvider::open_offline(
+                cache_dir,
+                &key,
+                1024 * 1024,
+                spec.cache_budget_bytes,
+            )?));
+        }
         let remote: Arc<dyn StorageProvider> =
             Arc::new(HttpRangeStorageProvider::connect_with_transport(
                 input,
@@ -528,13 +550,12 @@ fn open_provider_for_spec(
                 spec.remote_transport.clone(),
             )?);
         if let Some(ref cache_dir) = spec.cache_dir {
-            let key = format!("remote_{:016x}", crate::pack::fnv1a_64(input.as_bytes()));
             let cached = CachedRangeStorageProvider::open(
                 remote,
                 cache_dir,
                 &key,
                 1024 * 1024,
-                spec.cache_budget_bytes.max(4 * 1024 * 1024),
+                spec.cache_budget_bytes,
                 spec.offline_only,
             )?;
             return Ok(Arc::new(cached));
@@ -551,7 +572,7 @@ fn open_provider_for_spec(
                 cache_dir,
                 &key,
                 256 * 1024,
-                spec.cache_budget_bytes.max(1024 * 1024),
+                spec.cache_budget_bytes,
                 false,
             )?;
             return Ok(Arc::new(cached));
@@ -1060,6 +1081,43 @@ fn insert_component_tensors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_remote_requires_cache_before_connecting() {
+        struct NoNetwork;
+        impl RemoteRangeTransport for NoNetwork {
+            fn probe_length(&self, _: &str, _: Option<&str>) -> io::Result<u64> {
+                panic!("offline discovery probed the server")
+            }
+            fn fetch_range(
+                &self,
+                _: &str,
+                _: Option<&str>,
+                _: u64,
+                _: &mut [u8],
+            ) -> io::Result<()> {
+                panic!("offline discovery fetched a remote block")
+            }
+        }
+        let spec = BundleInputSpec {
+            remote_transport: Some(Arc::new(NoNetwork)),
+            offline_only: true,
+            ..Default::default()
+        };
+        let err = open_provider_for_spec("https://example.invalid/model.gguf", &spec)
+            .err()
+            .unwrap();
+        assert!(err.to_string().contains("requires a local block cache"));
+        let spec = BundleInputSpec {
+            cache_dir: Some(
+                std::env::temp_dir().join(format!("pnpu-missing-{}", std::process::id())),
+            ),
+            ..spec
+        };
+        assert!(
+            matches!(open_provider_for_spec("https://example.invalid/model.gguf",&spec),Err(BundleError::Io(e)) if e.kind()==io::ErrorKind::NotFound)
+        );
+    }
     use crate::storage_provider::InMemoryStorageProvider;
 
     fn push_s(buf: &mut Vec<u8>, s: &str) {

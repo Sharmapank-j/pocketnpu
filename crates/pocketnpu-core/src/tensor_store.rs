@@ -81,12 +81,10 @@ struct CachedSlotMeta {
     last_touch: u64,
     prefetched: bool,
     prefetch_counted: bool,
-    pinned_refs: u32,
+    data: Arc<Vec<u8>>,
 }
 
 struct PoolInner {
-    /// Pre-allocated contiguous arena: `slots * slot_stride` bytes (0 runtime malloc churn).
-    slab: Vec<u8>,
     slot_stride: usize,
     n_slots: usize,
     free_slots: Vec<usize>,
@@ -98,11 +96,9 @@ struct PoolInner {
 
 impl PoolInner {
     fn new(n_slots: usize, slot_stride: usize) -> Self {
-        let slots = n_slots.max(1);
+        let slots = n_slots;
         let stride = slot_stride.max(64);
-        let total = slots.saturating_mul(stride);
         Self {
-            slab: vec![0u8; total],
             slot_stride: stride,
             n_slots: slots,
             free_slots: (0..slots).rev().collect(),
@@ -113,23 +109,13 @@ impl PoolInner {
         }
     }
 
-    fn slot_mut(&mut self, slot: usize) -> &mut [u8] {
-        let s = slot * self.slot_stride;
-        &mut self.slab[s..s + self.slot_stride]
-    }
-
-    fn slot_slice(&self, slot: usize) -> &[u8] {
-        let s = slot * self.slot_stride;
-        &self.slab[s..s + self.slot_stride]
-    }
-
     fn select_victim_slot(&self) -> Option<usize> {
         let mut best: Option<(usize, u32, u64)> = None;
         for (idx, meta_opt) in self.slot_meta.iter().enumerate() {
             let Some(m) = meta_opt.as_ref() else {
                 continue;
             };
-            if m.pinned_refs > 0 {
+            if Arc::strong_count(&m.data) > 1 {
                 continue;
             }
             match best {
@@ -154,10 +140,10 @@ impl PoolInner {
     }
 }
 
-/// Borrowed lease preventing eviction of an active expert slot during CPU matmul.
+/// A live expert retains its immutable bytes across eviction-table compaction.
+/// No cache mutex is held during matmul, so prefetch can publish concurrently.
 pub struct PinnedExpertGuard {
-    pool: Arc<ExpertCachePool>,
-    slot: usize,
+    data: Arc<Vec<u8>>,
     layout: ExpertSliceLayout,
 }
 
@@ -166,24 +152,11 @@ impl PinnedExpertGuard {
     where
         F: FnOnce(&[u8], ExpertSliceLayout) -> R,
     {
-        let guard = self.pool.inner.lock().unwrap();
-        let data = &guard.slot_slice(self.slot)[..self.layout.total_bytes];
-        f(data, self.layout)
+        f(&self.data[..self.layout.total_bytes], self.layout)
     }
 
     pub fn layout(&self) -> ExpertSliceLayout {
         self.layout
-    }
-}
-
-impl Drop for PinnedExpertGuard {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.pool.inner.lock() {
-            if let Some(m) = guard.slot_meta[self.slot].as_mut() {
-                m.pinned_refs = m.pinned_refs.saturating_sub(1);
-            }
-            self.pool.pin_cv.notify_all();
-        }
     }
 }
 
@@ -232,11 +205,10 @@ struct PrefetchQueue {
 
 type InflightWaiter = Arc<(Mutex<bool>, Condvar)>;
 
-/// Bounded pre-allocated slab cache + async `pread` prefetcher for MoE expert streaming.
+/// Bounded lazy expert cache + async `pread` prefetcher for MoE expert streaming.
 pub struct ExpertCachePool {
     source: Arc<ExpertSource>,
     inner: Mutex<PoolInner>,
-    pin_cv: Condvar,
     inflight: Mutex<HashMap<(usize, usize), InflightWaiter>>,
     read_scratch_pool: Mutex<Vec<Vec<u8>>>,
     prefetch_q: Arc<(Mutex<PrefetchQueue>, Condvar)>,
@@ -281,7 +253,13 @@ impl ExpertCachePool {
 
     fn new_from_source(source: Arc<ExpertSource>, config: ExpertCacheConfig) -> Arc<Self> {
         let slot_stride = source.max_expert_bytes().max(64);
-        let n_slots = (config.budget_bytes / slot_stride).max(1);
+        let available = match &*source {
+            ExpertSource::Sidecar(r) => r.expert_count(),
+            ExpertSource::BundleFallback { layers, .. } => layers
+                .values()
+                .fold(0usize, |n, g| n.saturating_add(g.n_experts)),
+        };
+        let n_slots = (config.budget_bytes / slot_stride).min(available);
         let q = Arc::new((
             Mutex::new(PrefetchQueue {
                 items: VecDeque::with_capacity(64),
@@ -294,7 +272,6 @@ impl ExpertCachePool {
         let pool = Arc::new(Self {
             source,
             inner: Mutex::new(PoolInner::new(n_slots, slot_stride)),
-            pin_cv: Condvar::new(),
             inflight: Mutex::new(HashMap::new()),
             read_scratch_pool: Mutex::new(Vec::with_capacity(8)),
             prefetch_q: q,
@@ -311,8 +288,8 @@ impl ExpertCachePool {
             prefetch_hits: AtomicU64::new(0),
         });
 
-        let num_workers = if config.enable_prefetch {
-            config.io_threads.clamp(1, 4)
+        let num_workers = if config.enable_prefetch && n_slots > 1 {
+            config.io_threads.clamp(1, 4).min(n_slots - 1)
         } else {
             0
         };
@@ -346,7 +323,7 @@ impl ExpertCachePool {
         // prefetch was evicted between wait wakeup and pin).
         self.misses.fetch_add(1, Ordering::Relaxed);
         loop {
-            if let Some(guard) = self.load_into_cache(layer, expert, false, Some(self))? {
+            if let Some(guard) = self.load_into_cache(layer, expert, false)? {
                 guard.slice(|_, l| {
                     self.logical_bytes
                         .fetch_add(l.total_bytes as u64, Ordering::Relaxed);
@@ -369,7 +346,9 @@ impl ExpertCachePool {
         layer: usize,
         experts: &[usize],
     ) -> Result<HashMap<usize, PinnedExpertGuard>, ExpertStoreError> {
-        let mut out: HashMap<usize, PinnedExpertGuard> = HashMap::with_capacity(experts.len());
+        let capacity = self.inner.lock().unwrap().n_slots;
+        let mut out: HashMap<usize, PinnedExpertGuard> =
+            HashMap::with_capacity(experts.len().min(capacity));
         for &e in experts {
             if out.contains_key(&e) {
                 self.requests.fetch_add(1, Ordering::Relaxed);
@@ -379,6 +358,13 @@ impl ExpertCachePool {
                         .fetch_add(existing.layout().total_bytes as u64, Ordering::Relaxed);
                 }
                 continue;
+            }
+            if out.len() >= capacity {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "expert batch exceeds cache capacity",
+                )
+                .into());
             }
             let guard = self.acquire_expert(layer, e)?;
             out.insert(e, guard);
@@ -398,17 +384,15 @@ impl ExpertCachePool {
         if q.shutdown {
             return;
         }
+        let Ok(g) = self.inner.try_lock() else { return };
+        let limit = g.n_slots.saturating_sub(1).min(64);
         for &e in experts {
-            let key = (layer, e);
-            if let Ok(g) = self.inner.lock() {
-                if g.key_to_slot.contains_key(&key) {
-                    continue;
-                }
+            if q.items.len() >= limit {
+                break;
             }
-            if q.items.len() >= 64 {
-                if let Some(old) = q.items.pop_front() {
-                    q.pending_set.remove(&old);
-                }
+            let key = (layer, e);
+            if g.key_to_slot.contains_key(&key) {
+                continue;
             }
             if let std::collections::hash_map::Entry::Vacant(e) = q.pending_set.entry(key) {
                 e.insert(());
@@ -430,10 +414,9 @@ impl ExpertCachePool {
         guard.touch_clock += 1;
         let now = guard.touch_clock;
         guard.maybe_decay_frequencies(self.config.decay_interval);
-        let layout = {
+        let (layout, data) = {
             let meta = guard.slot_meta[slot].as_mut()?;
             meta.last_touch = now;
-            meta.pinned_refs += 1;
             if record_demand {
                 meta.freq = meta.freq.saturating_add(1);
                 if meta.prefetched && !meta.prefetch_counted {
@@ -441,21 +424,16 @@ impl ExpertCachePool {
                     self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
                 }
             }
-            meta.layout
+            (meta.layout, Arc::clone(&meta.data))
         };
-        Some(PinnedExpertGuard {
-            pool: self.clone(),
-            slot,
-            layout,
-        })
+        Some(PinnedExpertGuard { data, layout })
     }
 
     fn load_into_cache(
-        &self,
+        self: &Arc<Self>,
         layer: usize,
         expert: usize,
         is_prefetch: bool,
-        pin_on_load: Option<&Arc<Self>>,
     ) -> Result<Option<PinnedExpertGuard>, ExpertStoreError> {
         let key = (layer, expert);
         let notify_pair = {
@@ -476,14 +454,30 @@ impl ExpertCachePool {
         };
 
         let res = (|| -> Result<Option<PinnedExpertGuard>, ExpertStoreError> {
+            {
+                let g = self.inner.lock().unwrap();
+                if g.n_slots == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::OutOfMemory,
+                        "expert exceeds cache budget",
+                    )
+                    .into());
+                }
+                if g.key_to_slot.contains_key(&key) || (is_prefetch && g.n_slots < 2) {
+                    return Ok(None);
+                }
+            }
             let max_bytes = self.source.max_expert_bytes();
             let mut tmp = self
                 .read_scratch_pool
                 .lock()
-                .ok()
-                .and_then(|mut pool| pool.pop())
-                .unwrap_or_else(|| vec![0u8; max_bytes]);
+                .unwrap()
+                .pop()
+                .unwrap_or_default();
             if tmp.len() < max_bytes {
+                tmp.try_reserve_exact(max_bytes - tmp.len()).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::OutOfMemory, "expert read buffer")
+                })?;
                 tmp.resize(max_bytes, 0);
             }
             let read_res = self.source.read_expert_into(
@@ -492,91 +486,50 @@ impl ExpertCachePool {
                 &mut tmp,
                 self.config.verify_sidecar_checksums,
             );
-            let layout = match read_res {
-                Ok(l) => l,
-                Err(e) => {
-                    if let Ok(mut pool) = self.read_scratch_pool.lock() {
-                        if pool.len() < 8 {
-                            pool.push(tmp);
-                        }
-                    }
-                    return Err(e);
-                }
-            };
+            let layout = read_res?;
             self.storage_ops.fetch_add(1, Ordering::Relaxed);
             self.storage_bytes
                 .fetch_add(layout.total_bytes as u64, Ordering::Relaxed);
 
             let mut guard = self.inner.lock().unwrap();
-            if let Some(&existing_slot) = guard.key_to_slot.get(&key) {
-                let pinned = if let Some(arc_self) = pin_on_load {
-                    guard.touch_clock += 1;
-                    let now = guard.touch_clock;
-                    guard.maybe_decay_frequencies(self.config.decay_interval);
-                    if let Some(meta) = guard.slot_meta[existing_slot].as_mut() {
-                        meta.last_touch = now;
-                        meta.pinned_refs += 1;
-                        meta.freq = meta.freq.saturating_add(1);
-                        if meta.prefetched && !meta.prefetch_counted {
-                            meta.prefetch_counted = true;
-                            self.prefetch_hits.fetch_add(1, Ordering::Relaxed);
-                        }
-                        Some(PinnedExpertGuard {
-                            pool: arc_self.clone(),
-                            slot: existing_slot,
-                            layout: meta.layout,
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                drop(guard);
-                if let Ok(mut pool) = self.read_scratch_pool.lock() {
-                    if pool.len() < 8 {
-                        pool.push(tmp);
-                    }
-                }
-                return Ok(pinned);
-            }
-            let slot = loop {
-                if let Some(s) = guard.free_slots.pop() {
-                    break s;
-                }
-                if let Some(v) = guard.select_victim_slot() {
-                    if let Some(old) = guard.slot_meta[v].take() {
-                        guard.key_to_slot.remove(&(old.layer, old.expert));
-                        guard.evictions += 1;
-                    }
-                    break v;
-                }
-                guard = self.pin_cv.wait(guard).unwrap();
+            // The inflight entry gives this loader exclusive ownership of
+            // this key. Never wait for a pin that may belong to this batch.
+            let (slot, retired) = if let Some(s) = guard.free_slots.pop() {
+                (s, None)
+            } else if let Some(v) = guard.select_victim_slot() {
+                let old = guard.slot_meta[v].take().expect("selected occupied slot");
+                guard.key_to_slot.remove(&(old.layer, old.expert));
+                guard.evictions += 1;
+                (v, Arc::try_unwrap(old.data).ok())
+            } else if is_prefetch {
+                return Ok(None);
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "all expert slots are in use",
+                )
+                .into());
             };
-
-            guard.slot_mut(slot)[..layout.total_bytes].copy_from_slice(&tmp[..layout.total_bytes]);
+            let data = Arc::new(tmp);
             guard.touch_clock += 1;
             let now = guard.touch_clock;
             guard.slot_meta[slot] = Some(CachedSlotMeta {
                 layer,
                 expert,
                 layout,
-                freq: u32::from(!is_prefetch || pin_on_load.is_some()),
+                freq: u32::from(!is_prefetch),
                 last_touch: now,
                 prefetched: is_prefetch,
                 prefetch_counted: false,
-                pinned_refs: u32::from(pin_on_load.is_some()),
+                data: Arc::clone(&data),
             });
             guard.key_to_slot.insert(key, slot);
-            let pinned_guard = pin_on_load.map(|arc_self| PinnedExpertGuard {
-                pool: arc_self.clone(),
-                slot,
-                layout,
-            });
+            let pinned_guard = (!is_prefetch).then_some(PinnedExpertGuard { data, layout });
             drop(guard);
-            if let Ok(mut pool) = self.read_scratch_pool.lock() {
-                if pool.len() < 8 {
-                    pool.push(tmp);
+            if let Some(buffer) = retired {
+                let mut pool = self.read_scratch_pool.lock().unwrap();
+                if pool.is_empty() {
+                    pool.push(buffer);
                 }
             }
             Ok(pinned_guard)
@@ -618,65 +571,54 @@ impl ExpertCachePool {
         }
     }
 
-    /// Shrink the expert cache arena down toward `target_budget_bytes` (preserving pinned and
-    /// hottest active experts) so Android low-memory pressure (`lmkd`) can reclaim RAM immediately.
-    /// Returns the number of heap bytes released.
+    /// Evict cold, unpinned experts without copying remaining weight buffers.
+    /// A live guard owns its bytes independently of the metadata slot index.
     pub fn shrink_to_bytes(&self, target_budget_bytes: usize) -> usize {
         let mut g = self.inner.lock().unwrap();
-        let old_bytes = g.slab.len();
-        let min_needed_slots = g.slot_meta.iter().filter(|m| m.is_some()).count().max(1);
-        let pinned_count = g
+        let pinned = g
             .slot_meta
             .iter()
-            .filter_map(|m| m.as_ref())
-            .filter(|m| m.pinned_refs > 0)
-            .count()
-            .max(1);
-        let requested_slots = (target_budget_bytes / g.slot_stride).max(pinned_count);
-        if requested_slots >= g.n_slots {
-            return 0;
+            .flatten()
+            .filter(|m| Arc::strong_count(&m.data) > 1)
+            .count();
+        let slots = (target_budget_bytes / g.slot_stride)
+            .max(pinned)
+            .max(1)
+            .min(g.n_slots);
+        let mut released = 0;
+        let mut scratch = self.read_scratch_pool.lock().unwrap();
+        for buf in scratch.drain(..) {
+            released += buf.capacity();
         }
-
-        // First evict unpinned cold slots until used count <= requested_slots.
-        let mut live_count = min_needed_slots;
-        while live_count > requested_slots {
-            let Some(victim) = g.select_victim_slot() else {
+        drop(scratch);
+        if slots == g.n_slots {
+            return released;
+        }
+        while g.key_to_slot.len() > slots {
+            let Some(i) = g.select_victim_slot() else {
                 break;
             };
-            if let Some(prev) = g.slot_meta[victim].take() {
-                g.key_to_slot.remove(&(prev.layer, prev.expert));
-                g.evictions += 1;
-                g.free_slots.push(victim);
-                live_count -= 1;
-            }
+            let m = g.slot_meta[i].take().expect("occupied victim");
+            g.key_to_slot.remove(&(m.layer, m.expert));
+            g.evictions += 1;
+            released += m.data.capacity();
         }
-
-        // Collect all remaining entries and compact them into slots `0..final_slots`.
-        let final_slots = requested_slots.max(live_count).max(1);
-        if final_slots >= g.n_slots {
-            return 0;
-        }
-        let stride = g.slot_stride;
-        let mut survivors: Vec<(CachedSlotMeta, Vec<u8>)> = Vec::with_capacity(live_count);
-        for slot in 0..g.n_slots {
-            if let Some(meta) = g.slot_meta[slot].take() {
-                let bytes = g.slot_slice(slot).to_vec();
-                survivors.push((meta, bytes));
-            }
-        }
+        g.slot_meta.retain(Option::is_some);
+        let used = g.slot_meta.len();
         g.key_to_slot.clear();
-        g.slot_meta = (0..final_slots).map(|_| None).collect();
-        g.free_slots = (survivors.len()..final_slots).rev().collect();
-        g.n_slots = final_slots;
-        g.slab.resize(final_slots * stride, 0);
-        g.slab.shrink_to_fit();
-        for (new_slot, (meta, data)) in survivors.into_iter().enumerate() {
-            let key = (meta.layer, meta.expert);
-            g.slot_mut(new_slot).copy_from_slice(&data);
-            g.slot_meta[new_slot] = Some(meta);
-            g.key_to_slot.insert(key, new_slot);
+        for i in 0..used {
+            let m = g.slot_meta[i].as_ref().unwrap();
+            let key = (m.layer, m.expert);
+            g.key_to_slot.insert(key, i);
         }
-        old_bytes.saturating_sub(g.slab.len())
+        g.slot_meta.resize_with(slots, || None);
+        g.free_slots = (used..slots).rev().collect();
+        g.n_slots = slots;
+        drop(g);
+        let mut q = self.prefetch_q.0.lock().unwrap();
+        q.items.clear();
+        q.pending_set.clear();
+        released
     }
 
     /// Aggressively trim unpinned experts to `32 MiB` under Android low-memory warnings.
@@ -731,7 +673,7 @@ fn worker_loop(
             let Some(pool) = weak.upgrade() else {
                 return;
             };
-            let _ = pool.load_into_cache(layer, expert, true, None);
+            let _ = pool.load_into_cache(layer, expert, true);
         }
     }
 }
@@ -943,6 +885,50 @@ mod tests {
             }
         }
         buf
+    }
+
+    #[test]
+    fn live_guards_survive_trim_and_oversized_batches_fail_without_waiting() {
+        let bundle = Arc::new(
+            ModelBundle::discover_and_validate(&BundleInputSpec {
+                extra_providers: vec![Arc::new(InMemoryStorageProvider::new(
+                    "moe.gguf",
+                    make_synthetic_moe_gguf(6),
+                ))],
+                discover_siblings: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let size = discover_bundle_expert_geometry(&bundle).unwrap()[0].total_bytes();
+        let open = |bytes| {
+            ExpertCachePool::open_from_bundle(
+                Arc::clone(&bundle),
+                ExpertCacheConfig {
+                    budget_bytes: bytes,
+                    enable_prefetch: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let pool = open(3 * size);
+        drop(pool.acquire_expert(0, 0).unwrap());
+        drop(pool.acquire_expert(0, 1).unwrap());
+        let pin = pool.acquire_expert(0, 2).unwrap();
+        let first = pin.slice(|data, _| data.to_vec());
+        assert!(pool.shrink_to_bytes(size) >= 2 * size);
+        pin.slice(|data, _| {
+            assert_eq!(data, first);
+            assert!(pool.inner.try_lock().is_ok());
+        });
+        assert!(pool.acquire_expert(0, 4).is_err());
+        drop(pin);
+        assert!(pool.acquire_expert_batch(0, &[2, 3]).is_err());
+        assert_eq!(pool.acquire_expert_batch(0, &[4, 4]).unwrap().len(), 1);
+        let tiny = open(size - 1);
+        assert!(tiny.acquire_expert(0, 0).is_err());
+        assert_eq!(tiny.metrics().storage_read_ops, 0);
     }
 
     #[test]

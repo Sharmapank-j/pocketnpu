@@ -1,5 +1,7 @@
 mod image_input;
+mod offload;
 mod serve;
+use offload::PrefillOffload;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -45,7 +47,7 @@ use pocketnpu_hw::HardwareProfile;
 use pocketnpu_vulkan::{
     format_vulkan_report,
     opencl::{format_opencl_report, probe_opencl},
-    run_vulkan_benchmarks_and_calibrate, VulkanPrefillBackend,
+    run_vulkan_benchmarks_and_calibrate,
 };
 use serde::Serialize;
 
@@ -538,6 +540,7 @@ fn run_plan(args: &[String]) -> ExitCode {
     let mut bundle_mode = false;
     let mut profile = OperatingProfile::Balanced;
     let mut profile_requested = false;
+    let mut offline_only = false;
     let mut mtp_policy = MtpPolicy::Auto;
     let mut calibrate = false;
     let mut json = false;
@@ -551,6 +554,11 @@ fn run_plan(args: &[String]) -> ExitCode {
         }
         if flag == "--json" {
             json = true;
+            i += 1;
+            continue;
+        }
+        if flag == "--offline" {
+            offline_only = true;
             i += 1;
             continue;
         }
@@ -659,6 +667,10 @@ fn run_plan(args: &[String]) -> ExitCode {
         i += 2;
     }
 
+    if offline_only {
+        profile = OperatingProfile::OfflineOnly;
+        profile_requested = true;
+    }
     let mut params_b: f64 = 1.5;
     let mut quant = QuantType::Q4_K;
     let mut layers: usize = 28;
@@ -678,6 +690,7 @@ fn run_plan(args: &[String]) -> ExitCode {
             mtp_input: mtp_path,
             ple_input: ple_path,
             cache_dir,
+            offline_only: profile.requires_offline(),
             ..Default::default()
         };
         match ModelBundle::discover_and_validate(&spec) {
@@ -765,7 +778,7 @@ fn run_plan(args: &[String]) -> ExitCode {
         exact_weights_bytes,
     };
     let fit = ModelFitAssessment::estimate(&input, &hw.memory);
-    let plan = ClusterExecutionPlan::from_hardware_calibrated(&hw, bench_report.as_ref());
+    let mut plan = ClusterExecutionPlan::from_hardware_calibrated(&hw, bench_report.as_ref());
     let (schedule_out, bundle_out) = if let Some(ref b) = discovered_bundle {
         let caps = b.primary().provider.capabilities();
         let total_b: u64 = b.components.iter().map(|c| c.provider.len()).sum();
@@ -811,6 +824,9 @@ fn run_plan(args: &[String]) -> ExitCode {
         (None, None)
     };
 
+    if let Some(schedule) = &schedule_out {
+        plan.limit_threads(schedule.decode_threads, schedule.prefill_threads);
+    }
     if json {
         if schedule_out.is_none() && bundle_out.is_none() {
             println!("{}", format_plan_json(&fit, &plan));
@@ -907,6 +923,7 @@ fn run_inspect_cmd(args: &[String]) -> ExitCode {
     let mut ple_path: Option<String> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut bundle_mode = false;
+    let mut offline_only = false;
     let mut self_test = false;
     let mut temp_dir: Option<PathBuf> = None;
     let mut verify_kernels = false;
@@ -963,6 +980,7 @@ fn run_inspect_cmd(args: &[String]) -> ExitCode {
                 cache_dir = Some(PathBuf::from(val));
             }
             "--bundle" => bundle_mode = true,
+            "--offline" => offline_only = true,
             "--self-test" => self_test = true,
             "--verify-kernels" => verify_kernels = true,
             "--verify-transformer" => verify_transformer = true,
@@ -1061,6 +1079,7 @@ fn run_inspect_cmd(args: &[String]) -> ExitCode {
             mtp_input: mtp_path,
             ple_input: ple_path,
             cache_dir,
+            offline_only,
             ..Default::default()
         };
         match ModelBundle::discover_and_validate(&spec) {
@@ -1763,11 +1782,8 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
         } else {
             None
         };
-        let mut vulkan_backend = if vulkan_prefill && !session.is_hybrid() {
-            VulkanPrefillBackend::new(8).ok()
-        } else {
-            None
-        };
+        let mut vulkan_backend =
+            PrefillOffload::requested(vulkan_prefill && !session.is_hybrid(), &session.plan);
         let rep = session.generate_turn(
             &chat_messages,
             raw_opt,
@@ -1841,17 +1857,7 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
     } else {
         None
     };
-    let mut vulkan_backend = if vulkan_prefill {
-        match VulkanPrefillBackend::new(8) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                eprintln!("Warning: --vulkan-prefill unavailable ({e}); using CPU prefill");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let mut vulkan_backend = PrefillOffload::requested(vulkan_prefill, &plan);
     let res = generate_from_mapped_with_backend(
         &mapped,
         packed.as_ref(),
@@ -2001,7 +2007,7 @@ fn print_run_usage() {
            --repeat-penalty <f32> Repetition penalty (default: 1.1)\n\
            --seed <u64>           PRNG seed (default: 42)\n\
            --calibrate            Calibrate cluster prefill weights before running\n\
-           --vulkan-prefill       Offload Q8_0/F32 prefill GEMM batches to Vulkan when M >= 8\n\
+           --vulkan-prefill       Try Vulkan for Q8_0/F32 batches of 8+ rows, with device and Q8 timing checks\n\
            --show-special         Emit control tokens during streaming\n\
            --temp-dir <DIR>       Override temporary directory for --self-test\n\
            --json                 Emit JSON telemetry summary"
@@ -2016,6 +2022,7 @@ fn print_inspect_usage() {
            --mmproj <PATH>     Attach optional multimodal projector GGUF\n\
            --mtp <PATH>        Attach optional external MTP head GGUF\n\
            --ple <PATH>        Attach optional external PLE/Engram table GGUF\n\
+           --offline           Resolve remote sources only from existing local cache blocks\n\
            --cache-dir <DIR>   Persistent local block cache directory for remote/removable sources\n\
            --exp-store <OUT>   Build and verify 4 KiB-aligned .pnpu-exp contiguous expert store from bundle\n\
            --self-test           Generate a synthetic GGUF and verify mmap, residency & arena\n\
@@ -2055,6 +2062,7 @@ fn print_plan_usage() {
            --mmproj <PATH>     Optional multimodal projector GGUF\n\
            --mtp <PATH>        Optional external MTP head GGUF\n\
            --ple <PATH>        Optional external PLE/Engram table GGUF\n\
+           --offline           Resolve remote sources only from existing local cache blocks\n\
            --cache-dir <DIR>   Persistent local block cache directory\n\
            --profile <NAME>    max-performance | balanced | battery-saver | low-ram | ultra-low-ram | storage-streaming | offline-only | cloud-assisted\n\
            --mtp-policy <MODE> auto | enable | disable\n\
@@ -2073,6 +2081,24 @@ fn print_plan_usage() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_commands_never_connect_to_a_model_server() {
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/model.gguf", socket.local_addr().unwrap());
+        let args = vec!["--model".into(), url.clone(), "--offline".into()];
+        assert_eq!(run_plan(&args), ExitCode::from(2));
+        assert_eq!(run_inspect_cmd(&args), ExitCode::from(2));
+        let args = vec![
+            "--model".into(),
+            url,
+            "--profile".into(),
+            "offline-only".into(),
+        ];
+        assert_eq!(run_plan(&args), ExitCode::from(2));
+        assert!(matches!(socket.accept(), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock));
+    }
 
     #[test]
     fn plan_json_emits_valid_json_with_fit_and_plan() {

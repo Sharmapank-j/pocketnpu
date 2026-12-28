@@ -180,7 +180,7 @@ pub fn format_text(p: &HardwareProfile) -> String {
     if let Some(vk) = &p.accel.vulkan_device {
         let _ = writeln!(
             out,
-            "  Vulkan device: {} | device_api={}.{}.{} | max_wg_invoc={} | subgroup={} | fp16_int8={}",
+            "  Vulkan device: {} | device_api={}.{}.{} | max_wg_invoc={} | subgroup={} | fp16_int8={} | compute_queue={} | prefill_capable={}",
             vk.device_name,
             vk.api_version.0,
             vk.api_version.1,
@@ -188,6 +188,8 @@ pub fn format_text(p: &HardwareProfile) -> String {
             vk.max_compute_workgroup_invocations,
             vk.subgroup_size,
             vk.float16_int8_support,
+            vk.compute_queue_family,
+            vk.prefill_eligible,
         );
     }
     if let Some(cl_ver) = &p.accel.opencl_version {

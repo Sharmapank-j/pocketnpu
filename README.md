@@ -8,6 +8,8 @@ PocketNPU is an independent Rust inference engine with portable CPU paths and sp
 
 [Release v0.1.1](https://github.com/Sharmapank-j/pocketnpu/releases/tag/v0.1.1) Â· [Development benchmarks](docs/MEDIMIND-20261228-r18.md) Â· [Model compatibility](POCKETNPU_MODEL_COMPATIBILITY.md) Â· [MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE)
 
+[Streaming, offline cache and offload checks](docs/STREAMING-20261228.md)
+
 ## Android app
 
 **[Download the chat app for Android 10+ ARM64](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.1/pocketnpu-app-0.1.1-android-arm64.apk)** Â· [APK checksum](https://github.com/Sharmapank-j/pocketnpu/releases/download/v0.1.1/pocketnpu-app-0.1.1-android-arm64.apk.sha256) Â· [App source and setup](android/app)

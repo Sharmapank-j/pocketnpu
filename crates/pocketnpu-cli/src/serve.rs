@@ -8,11 +8,12 @@ use std::process::ExitCode;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use crate::offload::PrefillOffload;
 use pocketnpu_core::bundle::BundleInputSpec;
 use pocketnpu_core::memory::KvCacheDtype;
 use pocketnpu_core::mtp::MtpPolicy;
 use pocketnpu_core::runner::{
-    run_synthetic_generation_selftest, GenerationConfig, GenerationResult, RunnerError,
+    run_synthetic_generation_selftest_cancellable, GenerationConfig, GenerationResult, RunnerError,
 };
 use pocketnpu_core::runtime::{BundleInferenceSession, BundleSessionConfig, RuntimeError};
 use pocketnpu_core::sampler::SamplingParams;
@@ -21,7 +22,6 @@ use pocketnpu_core::tokenizer::ChatMessage;
 use pocketnpu_core::transformer::PrefillGemmBackend;
 use pocketnpu_core::vision_vlm::RgbImageInput;
 use pocketnpu_hw::HardwareProfile;
-use pocketnpu_vulkan::VulkanPrefillBackend;
 use serde::{Deserialize, Serialize};
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -261,12 +261,20 @@ impl ServerState {
         raw_prompt: Option<&str>,
         images: &[RgbImageInput],
         gen_cfg: &GenerationConfig,
-        vulkan: Option<&mut VulkanPrefillBackend>,
-        on_piece: F,
+        vulkan: Option<&mut PrefillOffload>,
+        mut on_piece: F,
     ) -> Result<(GenerationResult, Option<AdaptiveScheduleDecision>), RuntimeError>
     where
-        F: FnMut(&str),
+        F: FnMut(&str) -> bool,
     {
+        // Drop the session lock promptly once a streaming client has gone away.
+        let stopped = std::cell::Cell::new(false);
+        let emit = |piece: &str| {
+            if !stopped.get() && !on_piece(piece) {
+                stopped.set(true);
+            }
+        };
+        let cancelled = || stopped.get();
         match &self.session {
             Some(sess_lock) => {
                 let mut sess = sess_lock.lock().unwrap();
@@ -278,18 +286,19 @@ impl ServerState {
                     &gen_cfg.sampling,
                     gen_cfg.show_special,
                     vulkan.map(|b| b as &mut dyn PrefillGemmBackend),
-                    on_piece,
-                    || false,
+                    emit,
+                    cancelled,
                 )?;
                 Ok((rep.generation, Some(rep.schedule)))
             }
             None => {
-                let res = run_synthetic_generation_selftest(
+                let res = run_synthetic_generation_selftest_cancellable(
                     None,
                     &self.hw,
                     self.cfg.use_pack,
                     gen_cfg,
-                    on_piece,
+                    emit,
+                    cancelled,
                 )?;
                 Ok((res, None))
             }
@@ -300,7 +309,7 @@ impl ServerState {
         &self,
         input: &str,
         normalize: bool,
-        vulkan: Option<&mut VulkanPrefillBackend>,
+        vulkan: Option<&mut PrefillOffload>,
     ) -> Result<Vec<f32>, RuntimeError> {
         if input.trim().is_empty() {
             return Err(RuntimeError::InvalidRequest(
@@ -527,7 +536,7 @@ impl ServerState {
     fn serve_http_request(
         &self,
         stream: &mut TcpStream,
-        vulkan: Option<&mut VulkanPrefillBackend>,
+        vulkan: Option<&mut PrefillOffload>,
         method: &str,
         path: &str,
         headers: &HashMap<String, String>,
@@ -663,7 +672,7 @@ impl ServerState {
                         &images,
                         &gen_cfg,
                         vulkan,
-                        |_| {},
+                        |_| true,
                     ) {
                         Ok((res, _)) => {
                             let json = self.format_generation_json(is_chat, &res);
@@ -710,7 +719,7 @@ impl ServerState {
                     vulkan,
                     |piece| {
                         if write_failed {
-                            return;
+                            return false;
                         }
                         let chunk = if is_chat {
                             serde_json::json!({
@@ -738,6 +747,7 @@ impl ServerState {
                         if write_sse_data(stream, &chunk.to_string()).is_err() {
                             write_failed = true;
                         }
+                        !write_failed
                     },
                 );
                 if !write_failed {
@@ -997,9 +1007,7 @@ fn write_sse_headers(stream: &mut TcpStream, cors_origin: Option<&str>) -> io::R
 }
 
 fn write_sse_data(stream: &mut TcpStream, data: &str) -> io::Result<()> {
-    stream.write_all(b"data: ")?;
-    stream.write_all(data.as_bytes())?;
-    stream.write_all(b"\n\n")?;
+    stream.write_all(format!("data: {data}\n\n").as_bytes())?;
     stream.flush()
 }
 
@@ -1008,21 +1016,13 @@ pub fn serve_requests_on_listener(
     state: &ServerState,
     max_requests: Option<usize>,
 ) -> io::Result<()> {
-    let is_hybrid = state
-        .session
-        .as_ref()
-        .is_some_and(|m| m.lock().unwrap().is_hybrid());
-    let mut vulkan_backend = if state.cfg.vulkan_prefill && state.session.is_some() && !is_hybrid {
-        match VulkanPrefillBackend::new(8) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                eprintln!("Warning: --vulkan-prefill unavailable ({e}); using CPU prefill");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let mut vulkan_backend = state.session.as_ref().and_then(|session| {
+        let session = session.lock().unwrap();
+        PrefillOffload::requested(
+            state.cfg.vulkan_prefill && !session.is_hybrid(),
+            &session.plan,
+        )
+    });
 
     for (idx, conn) in listener.incoming().enumerate() {
         let mut stream = conn?;
@@ -1233,7 +1233,7 @@ fn print_serve_usage() {
            --max-tokens <N>        Default completion max tokens (default: 64)\n\
            --ctx <N>               Context length / KV cache size (default: 512)\n\
            --kv <f16|q8_0>         KV cache dtype (default: q8_0)\n\
-           --vulkan-prefill        Offload Q8_0/F32 prefill GEMM batches to Vulkan when M >= 8\n\
+           --vulkan-prefill        Try Vulkan for Q8_0/F32 batches of 8+ rows, with device and Q8 timing checks\n\
            --no-pack               Ignore optional .pnpu-pack sidecar"
     );
 }
@@ -1241,6 +1241,33 @@ fn print_serve_usage() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_stream_sink_stops_generation() {
+        let state = ServerState::initialize(ServeConfig {
+            self_test: true,
+            context_len: 64,
+            default_max_tokens: 16,
+            ..Default::default()
+        })
+        .unwrap();
+        let cfg = state.make_gen_config(
+            "hello".into(),
+            None,
+            Vec::new(),
+            true,
+            &RequestSampling::default(),
+        );
+        let mut calls = 0;
+        let (result, _) = state
+            .run_generation_with_hooks(&[], Some("hello"), &[], &cfg, None, |_| {
+                calls += 1;
+                false
+            })
+            .unwrap();
+        assert_eq!(calls, 1);
+        assert_eq!(result.stop_reason, "cancelled");
+    }
 
     fn send_http(addr: SocketAddr, raw_req: &str) -> (u16, serde_json::Value) {
         let mut stream = TcpStream::connect(addr).expect("connect to localhost server");

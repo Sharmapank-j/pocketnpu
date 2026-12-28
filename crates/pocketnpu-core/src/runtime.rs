@@ -211,7 +211,7 @@ pub fn inspect_and_plan_bundle(
     ),
     RuntimeError,
 > {
-    if cfg.profile == OperatingProfile::OfflineOnly {
+    if cfg.profile.requires_offline() || cfg.allow_remote_streaming == Some(false) {
         cfg.spec.offline_only = true;
     }
     let bundle = Arc::new(ModelBundle::discover_and_validate(&cfg.spec)?);
@@ -240,7 +240,12 @@ pub fn inspect_and_plan_bundle(
     if let Some(remote_ov) = cfg.allow_remote_streaming {
         schedule.allow_remote_streaming = remote_ov;
     }
-    let plan = ClusterExecutionPlan::from_hardware_calibrated(hw, bench);
+    if cfg.spec.offline_only {
+        schedule.offline_only = true;
+        schedule.allow_remote_streaming = false;
+    }
+    let mut plan = ClusterExecutionPlan::from_hardware_calibrated(hw, bench);
+    plan.limit_threads(schedule.decode_threads, schedule.prefill_threads);
     Ok((bundle, schedule, plan))
 }
 
@@ -946,6 +951,17 @@ impl BundleInferenceSession {
                                 thermal.last_decision().regime,
                                 Some(decode_pool),
                                 None,
+                                |tid| {
+                                    emit_decoded_piece(
+                                        tokenizer,
+                                        &mut decoder,
+                                        tid,
+                                        show_special,
+                                        &mut generated_ids,
+                                        &mut generated_text,
+                                        &mut on_piece,
+                                    )
+                                },
                                 &mut cancelled,
                             );
                             // An interrupted forward may have changed recurrent
@@ -959,21 +975,12 @@ impl BundleInferenceSession {
                             let spec = result?;
                             if spec.cancelled {
                                 stop_reason = "cancelled";
-                            }
-                            for &tid in &spec.generated_tokens {
-                                if is_generation_stop(tokenizer, tid) {
-                                    stop_reason = "eos";
-                                    break;
-                                }
-                                emit_decoded_piece(
-                                    tokenizer,
-                                    &mut decoder,
-                                    tid,
-                                    show_special,
-                                    &mut generated_ids,
-                                    &mut generated_text,
-                                    &mut on_piece,
-                                );
+                            } else if spec
+                                .generated_tokens
+                                .last()
+                                .is_some_and(|&id| is_generation_stop(tokenizer, id))
+                            {
+                                stop_reason = "eos";
                             }
                             if !spec.cancelled {
                                 // The first token is committed by the prompt

@@ -1179,6 +1179,20 @@ pub fn run_synthetic_generation_selftest<F>(
 where
     F: FnMut(&str),
 {
+    run_synthetic_generation_selftest_cancellable(work_dir, hw, use_pack, config, on_piece, || {
+        false
+    })
+}
+
+/// Run the same generation path as a cancellable streaming client.
+pub fn run_synthetic_generation_selftest_cancellable<F: FnMut(&str)>(
+    work_dir: Option<&Path>,
+    hw: &HardwareProfile,
+    use_pack: bool,
+    config: &GenerationConfig,
+    on_piece: F,
+    cancelled: impl FnMut() -> bool,
+) -> Result<GenerationResult, RunnerError> {
     let synth = build_synthetic_transformer_gguf("qwen2", true, SynthPreset::FastQ4KQ80, 123);
     let guard = TempFileGuard::write_temp(work_dir, "phase6_selftest.gguf", &synth.gguf_bytes)
         .map_err(LoaderError::Io)?;
@@ -1207,14 +1221,17 @@ where
     };
 
     let plan = ClusterExecutionPlan::from_hardware(hw);
-    generate_from_mapped(
+    generate_from_mapped_with_session_cancellable(
         &mapped,
         packed.as_ref(),
         &tok_data,
         &plan,
         hw,
         config,
+        None,
+        None,
         on_piece,
+        cancelled,
     )
 }
 

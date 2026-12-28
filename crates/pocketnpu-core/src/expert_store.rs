@@ -275,6 +275,10 @@ impl ExpertStoreReader {
         self.bundle_fingerprint
     }
 
+    pub(crate) fn expert_count(&self) -> usize {
+        self.records.len()
+    }
+
     pub fn max_expert_bytes(&self) -> usize {
         self.max_expert_bytes
     }

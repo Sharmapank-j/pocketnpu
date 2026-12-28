@@ -30,7 +30,9 @@ pub struct LibraryProbe {
 #[derive(Debug, Clone, Serialize)]
 pub struct VulkanDeviceInfo {
     pub device_name: String,
-    pub api_version: (u8, u8, u8),
+    pub api_version: (u8, u8, u16),
+    pub compute_queue_family: u32,
+    pub prefill_eligible: bool,
     pub driver_version: u32,
     pub max_compute_workgroup_invocations: u32,
     pub subgroup_size: u32,
@@ -686,20 +688,20 @@ fn probe_vulkan(
     )
 }
 
-#[cfg(unix)]
-fn unpack_vk_version(raw: u32) -> (u8, u8, u8) {
+#[cfg(any(unix, windows))]
+fn unpack_vk_version(raw: u32) -> (u8, u8, u16) {
     let major = ((raw >> 22) & 0x7f) as u8;
     let minor = ((raw >> 12) & 0x3ff) as u8;
-    let patch = (raw & 0xfff) as u8;
+    let patch = (raw & 0xfff) as u16;
     (major, minor, patch)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn query_vulkan_physical_device<F>(sym: &F, raw_instance_ver: u32) -> Option<VulkanDeviceInfo>
 where
     F: Fn(&str) -> *mut std::os::raw::c_void,
 {
-    use std::ffi::{CStr, CString};
+    use std::ffi::CString;
     use std::os::raw::{c_char, c_int, c_void};
 
     // Exact #[repr(C)] definitions from Android NDK 27 vulkan_core.h
@@ -898,14 +900,31 @@ where
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2: u32 = 1_000_059_001;
     const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: u32 = 1_000_082_000;
 
-    type CreateInstanceFn =
-        unsafe extern "C" fn(*const VkInstanceCreateInfo, *const c_void, *mut *mut c_void) -> c_int;
-    type DestroyInstanceFn = unsafe extern "C" fn(*mut c_void, *const c_void);
-    type EnumDevicesFn = unsafe extern "C" fn(*mut c_void, *mut u32, *mut *mut c_void) -> c_int;
-    type GetPropsFn = unsafe extern "C" fn(*mut c_void, *mut VkPhysicalDeviceProperties);
-    type GetProps2Fn = unsafe extern "C" fn(*mut c_void, *mut VkPhysicalDeviceProperties2);
-    type GetFeatures2Fn = unsafe extern "C" fn(*mut c_void, *mut VkPhysicalDeviceFeatures2);
+    type CreateInstanceFn = unsafe extern "system" fn(
+        *const VkInstanceCreateInfo,
+        *const c_void,
+        *mut *mut c_void,
+    ) -> c_int;
+    type DestroyInstanceFn = unsafe extern "system" fn(*mut c_void, *const c_void);
+    type EnumDevicesFn =
+        unsafe extern "system" fn(*mut c_void, *mut u32, *mut *mut c_void) -> c_int;
+    type GetPropsFn = unsafe extern "system" fn(*mut c_void, *mut VkPhysicalDeviceProperties);
+    type GetProps2Fn = unsafe extern "system" fn(*mut c_void, *mut VkPhysicalDeviceProperties2);
+    type GetFeatures2Fn = unsafe extern "system" fn(*mut c_void, *mut VkPhysicalDeviceFeatures2);
 
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct QueueFamily {
+        flags: u32,
+        count: u32,
+        timestamp_bits: u32,
+        transfer_granularity: [u32; 3],
+    }
+    type GetQueues = unsafe extern "system" fn(*mut c_void, *mut u32, *mut QueueFamily);
+    let queues = sym("vkGetPhysicalDeviceQueueFamilyProperties");
+    if queues.is_null() {
+        return None;
+    }
     let p_create = sym("vkCreateInstance");
     let p_destroy = sym("vkDestroyInstance");
     let p_enum = sym("vkEnumeratePhysicalDevices");
@@ -960,29 +979,88 @@ where
             return None;
         }
 
-        let mut phys_devs = vec![std::ptr::null_mut(); dev_count as usize];
-        let rc = enum_devices(instance, &mut dev_count, phys_devs.as_mut_ptr());
-        if rc != 0 || phys_devs.is_empty() || phys_devs[0].is_null() {
+        if dev_count > 256 {
             destroy_instance(instance, std::ptr::null());
             return None;
         }
-        let phys = phys_devs[0];
-
-        let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
-        get_props(phys, &mut props);
-
+        let mut phys_devs = vec![std::ptr::null_mut(); dev_count as usize];
+        let rc = enum_devices(instance, &mut dev_count, phys_devs.as_mut_ptr());
+        if rc != 0 || dev_count == 0 {
+            destroy_instance(instance, std::ptr::null());
+            return None;
+        }
+        let get_queues: GetQueues = std::mem::transmute(queues);
+        // Match the execution backend's device ordering and optional name hint.
+        let hint = std::env::var("POCKETNPU_VK_DEVICE")
+            .ok()
+            .map(|s| s.to_lowercase());
+        let mut best = None;
+        let mut top_score = -1;
+        for phys in phys_devs
+            .into_iter()
+            .take(dev_count as usize)
+            .filter(|p| !p.is_null())
+        {
+            let mut count = 0;
+            get_queues(phys, &mut count, std::ptr::null_mut());
+            if count == 0 || count > 4096 {
+                continue;
+            }
+            let mut families = vec![QueueFamily::default(); count as usize];
+            get_queues(phys, &mut count, families.as_mut_ptr());
+            let Some(index) = families
+                .iter()
+                .take(count as usize)
+                .position(|q| q.count > 0 && q.flags & 2 != 0)
+            else {
+                continue;
+            };
+            let mut props: VkPhysicalDeviceProperties = std::mem::zeroed();
+            get_props(phys, &mut props);
+            let end = props
+                .device_name
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(props.device_name.len());
+            let name = String::from_utf8_lossy(&props.device_name[..end])
+                .trim()
+                .to_string();
+            let mut score = match props.device_type {
+                2 => 1000,
+                1 => 500,
+                3 => 250,
+                4 => 100,
+                _ => 50,
+            };
+            if hint
+                .as_ref()
+                .is_some_and(|h| name.to_lowercase().contains(h))
+            {
+                score += 10000;
+            }
+            if score > top_score {
+                top_score = score;
+                best = Some((phys, props, index as u32, name));
+            }
+        }
+        let Some((phys, props, compute_queue_family, device_name)) = best else {
+            destroy_instance(instance, std::ptr::null());
+            return None;
+        };
         let api_version = unpack_vk_version(props.api_version);
-        let device_name = CStr::from_ptr(props.device_name.as_ptr().cast::<c_char>())
-            .to_str()
-            .unwrap_or("unknown")
-            .trim()
-            .to_string();
+        let prefill_eligible = eligible_for_prefill(
+            raw_instance_ver,
+            props.api_version,
+            props.device_type,
+            props.limits.max_compute_work_group_invocations,
+            props.limits.max_compute_work_group_size,
+        );
 
         let mut subgroup_size = 0u32;
         let mut float16_int8_support = false;
 
         // Vulkan 1.1+ exposes subgroup properties and 16-bit/8-bit shader features via Properties2/Features2.
-        if (api_version.0, api_version.1) >= (1, 1) {
+        if req_api >= ((1 << 22) | (1 << 12)) && (api_version.0, api_version.1) >= (1, 1) {
             let p_props2 = sym("vkGetPhysicalDeviceProperties2");
             if !p_props2.is_null() {
                 let get_props2: GetProps2Fn = std::mem::transmute(p_props2);
@@ -1024,6 +1102,8 @@ where
         Some(VulkanDeviceInfo {
             device_name,
             api_version,
+            compute_queue_family,
+            prefill_eligible,
             driver_version: props.driver_version,
             max_compute_workgroup_invocations: props.limits.max_compute_work_group_invocations,
             subgroup_size,
@@ -1062,12 +1142,14 @@ fn probe_vulkan(
             let c = CString::new(name).unwrap();
             unsafe { GetProcAddress(handle, c.as_ptr()) }
         };
+        let mut raw_instance_ver = 1 << 22;
         let fn_enum_ver = sym("vkEnumerateInstanceVersion");
         let instance_ver = if !fn_enum_ver.is_null() {
             type EnumVerFn = unsafe extern "system" fn(*mut u32) -> i32;
             let enum_ver: EnumVerFn = unsafe { std::mem::transmute(fn_enum_ver) };
             let mut raw = 0u32;
             if unsafe { enum_ver(&mut raw) } == 0 && raw != 0 {
+                raw_instance_ver = raw;
                 let maj = (raw >> 22) & 0x7f;
                 let min = (raw >> 12) & 0x3ff;
                 let pat = raw & 0xfff;
@@ -1086,7 +1168,7 @@ fn probe_vulkan(
                 detail: instance_ver.as_ref().map(|v| format!("instance={v}")),
             },
             instance_ver,
-            None,
+            query_vulkan_physical_device(&sym, raw_instance_ver),
         )
     }
     #[cfg(not(windows))]
@@ -1100,4 +1182,36 @@ fn probe_vulkan(
         None,
         None,
     )
+}
+
+// The backend builds both 16 x 16 matrix and 256 x 1 normalization pipelines.
+// A software Vulkan device must not be advertised as a hardware GPU.
+#[cfg(any(unix, windows))]
+fn eligible_for_prefill(
+    instance: u32,
+    api: u32,
+    kind: u32,
+    invocations: u32,
+    dims: [u32; 3],
+) -> bool {
+    const V11: u32 = (1 << 22) | (1 << 12);
+    instance >= V11
+        && api >= V11
+        && matches!(kind, 1..=3)
+        && invocations >= 256
+        && dims[0] >= 256
+        && dims[1] >= 16
+        && dims[2] >= 1
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn vulkan_loader_alone_cannot_qualify_a_device() {
+    let v = (1 << 22) | (3 << 12) | 300;
+    assert_eq!(unpack_vk_version(v), (1, 3, 300));
+    assert!(eligible_for_prefill(v, v, 2, 256, [256, 16, 1]));
+    assert!(!eligible_for_prefill(v, v, 4, 256, [256, 16, 1]));
+    assert!(!eligible_for_prefill(v, 1 << 22, 2, 256, [256, 16, 1]));
+    assert!(!eligible_for_prefill(v, v, 2, 128, [256, 16, 1]));
+    assert!(!eligible_for_prefill(v, v, 2, 512, [128, 128, 1]));
 }

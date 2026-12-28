@@ -243,9 +243,8 @@ impl MappedGgufFile {
         }
         let requested_kib = requested_bytes.div_ceil(1024);
         let available_cap_90pct_kib = (mem.available_kib.saturating_mul(90)) / 100;
-        let exceeds_safe =
-            mem.safe_model_budget_kib > 0 && requested_kib > mem.safe_model_budget_kib;
-        let exceeds_90 = mem.available_kib > 0 && requested_kib > available_cap_90pct_kib;
+        let exceeds_safe = requested_kib > mem.safe_model_budget_kib;
+        let exceeds_90 = requested_kib > available_cap_90pct_kib;
         if exceeds_safe || exceeds_90 {
             return Err(LoaderError::ExceedsMemoryBudget {
                 requested_kib,
@@ -1644,4 +1643,13 @@ mod tests {
         assert!(report.checksums_match_across_5_loads);
         assert!(report.arena_aligned_64);
     }
+}
+
+#[test]
+fn exhausted_memory_reserve_never_means_unlimited() {
+    let mut mem = pocketnpu_hw::memory::parse_meminfo("MemAvailable: 262144 kB");
+    assert!(MappedGgufFile::check_budget(1, &mem, MemoryGatePolicy::Safe).is_err());
+    mem.safe_model_budget_kib = 1024;
+    mem.available_kib = 0;
+    assert!(MappedGgufFile::check_budget(1, &mem, MemoryGatePolicy::Safe).is_err());
 }

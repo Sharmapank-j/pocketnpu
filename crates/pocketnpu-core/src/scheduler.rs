@@ -493,6 +493,9 @@ impl ClusterExecutionPlan {
         if let Some(threads) = performance_threads {
             prefill_raw.retain(|(id, _, _)| threads.contains(id));
         }
+        if thermally_throttled {
+            prefill_raw.retain(|(id, _, _)| decode_cores.contains(id));
+        }
         let prefill_shares = normalize_prefill_shares(prefill_raw);
 
         let weight_layout = if hw.cpu.isa.dotprod {
@@ -528,8 +531,14 @@ impl ClusterExecutionPlan {
                 || hw.accel.vulkan_device.as_ref().is_some_and(|d| {
                     d.device_name.contains("Adreno") && d.device_name.contains("619")
                 });
-        let recommend_gpu_prefill =
-            hw.accel.vulkan_available && !is_adreno_619_or_sm6375 && !thermally_throttled;
+        let recommend_gpu_prefill = hw.accel.vulkan_available
+            && hw
+                .accel
+                .vulkan_device
+                .as_ref()
+                .is_some_and(|v| v.prefill_eligible)
+            && !is_adreno_619_or_sm6375
+            && thermal_regime == ThermalRegime::Normal;
 
         Self {
             decode_cores,
@@ -541,6 +550,21 @@ impl ClusterExecutionPlan {
             calibration_applied,
             calibration_summary,
             thermal_throttle_recommendation,
+        }
+    }
+
+    /// Apply the selected profile to the actual pools, including dense sessions.
+    pub fn limit_threads(&mut self, decode: usize, prefill: usize) {
+        self.decode_cores.truncate(decode.max(1));
+        self.max_decode_threads = self.decode_cores.len().max(1);
+        if self.prefill_shares.len() > prefill.max(1) {
+            let raw = self
+                .prefill_shares
+                .iter()
+                .take(prefill.max(1))
+                .map(|s| (s.core_id, s.role, u64::from(s.weight_permille.max(1))))
+                .collect();
+            self.prefill_shares = normalize_prefill_shares(raw);
         }
     }
 }
@@ -598,6 +622,14 @@ pub enum OperatingProfile {
 }
 
 impl OperatingProfile {
+    /// Apply offline policy before discovery can probe a remote model or sidecar.
+    pub fn requires_offline(self) -> bool {
+        matches!(
+            self,
+            Self::OfflineOnly | Self::BatterySaver | Self::CostOptimised
+        )
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
         match norm.as_str() {
@@ -689,7 +721,11 @@ impl AdaptiveResourceScheduler {
         ));
         let avail_bytes = input.memory.available_kib.saturating_mul(1024);
         let total_bytes = input.memory.total_kib.saturating_mul(1024);
-        let safe_budget = input.memory.safe_model_budget_kib.saturating_mul(1024);
+        let safe_budget = input
+            .memory
+            .safe_model_budget_kib
+            .saturating_mul(1024)
+            .min(avail_bytes);
         let avail_mb = (avail_bytes / (1024 * 1024)) as usize;
         let total_mb = (total_bytes / (1024 * 1024)) as usize;
         let mib = 1024usize * 1024;
@@ -699,11 +735,11 @@ impl AdaptiveResourceScheduler {
         let allow_gpu = cluster.recommend_gpu_prefill;
         let allow_npu = false;
         if !allow_gpu {
-            notes.push("GPU compute disabled (CPU NEON/DotProd faster/safer on target)".into());
+            notes.push("CPU prefill selected by device capability and thermal checks".into());
         }
 
         let trunk_fits_safe = input.trunk_non_expert_bytes > 0
-            && (input.trunk_non_expert_bytes as u64) <= ((safe_budget * 55) / 100)
+            && (input.trunk_non_expert_bytes as u64) <= (safe_budget.saturating_mul(55) / 100)
             && input.total_model_bytes > 0;
 
         let (
@@ -945,7 +981,8 @@ impl AdaptiveResourceScheduler {
             }
         };
 
-        let max_cache_safe = ((safe_budget as usize) / 2).max(32 * mib);
+        // Leave space for staging, in-flight reads and KV even on small devices.
+        let max_cache_safe = usize::try_from(safe_budget / 2).unwrap_or(usize::MAX);
         if cache_bytes > max_cache_safe {
             cache_bytes = max_cache_safe;
             notes.push(format!(
@@ -959,7 +996,8 @@ impl AdaptiveResourceScheduler {
                 input.storage.kind.as_str(),
                 input.storage.est_seq_mb_s
             ));
-            io_threads = io_threads.min(2);
+            io_threads = 1;
+            enable_prefetch = false;
         }
 
         if let Some(req) = input.requested_context_len {
@@ -970,6 +1008,8 @@ impl AdaptiveResourceScheduler {
             avail_mb < 650 || (total_mb > 0 && (avail_mb * 100 / total_mb) < 12);
         if lmkd_trim_recommended {
             cache_bytes = cache_bytes.min(96 * mib);
+            enable_prefetch = false;
+            io_threads = 1;
             notes.push(format!(
                 "Low available RAM ({avail_mb} MiB / {total_mb} MiB): lmkd trim active, expert cache bounded to {} MiB",
                 cache_bytes / mib
@@ -988,6 +1028,8 @@ impl AdaptiveResourceScheduler {
             ));
         }
 
+        prefill_threads = prefill_threads.clamp(1, cluster.prefill_shares.len().max(1));
+        decode_threads = decode_threads.clamp(1, cluster.decode_cores.len().max(1));
         let mtp_recommended = match input.requested_mtp_policy {
             MtpPolicy::ForceEnable => true,
             MtpPolicy::ForceDisable => false,
@@ -1171,6 +1213,24 @@ mod tests {
         let plan = ClusterExecutionPlan::from_hardware(&hw);
         assert_eq!(plan.decode_cores, vec![0, 1, 2, 3, 4, 5]);
         assert_eq!(plan.max_decode_threads, 6);
+        assert_eq!(plan.prefill_shares.len(), 6);
+        assert!(plan
+            .prefill_shares
+            .iter()
+            .all(|s| plan.decode_cores.contains(&s.core_id)));
+        let mut limited = plan.clone();
+        limited.limit_threads(2, 3);
+        assert_eq!(limited.decode_cores.len(), 2);
+        assert_eq!(limited.max_decode_threads, 2);
+        assert_eq!(limited.prefill_shares.len(), 3);
+        assert_eq!(
+            limited
+                .prefill_shares
+                .iter()
+                .map(|s| s.weight_permille)
+                .sum::<u32>(),
+            1000
+        );
         assert!(plan.thermal_throttle_recommendation.is_some());
     }
 
@@ -1352,5 +1412,40 @@ mod tests {
         });
         assert!(lmkd.lmkd_trim_recommended);
         assert!(lmkd.expert_cache_budget_bytes <= 140 * 1024 * 1024);
+        assert!(!lmkd.enable_prefetch);
+        assert_eq!(lmkd.io_threads, 1);
+        low_mem.safe_model_budget_kib = 8 * 1024;
+        let tiny = AdaptiveResourceScheduler::plan(&AdaptiveScheduleInput {
+            hardware: &hw,
+            memory: &low_mem,
+            storage: &ufs_caps,
+            benchmark: None,
+            profile: OperatingProfile::StorageStreaming,
+            trunk_non_expert_bytes: 1024,
+            total_model_bytes: 1024,
+            requested_context_len: None,
+            requested_mtp_policy: MtpPolicy::Auto,
+        });
+        assert_eq!(tiny.expert_cache_budget_bytes, 4 * 1024 * 1024);
+    }
+
+    #[test]
+    fn prefill_needs_a_capable_adapter_and_thermal_headroom() {
+        let mut hw = sample_sm6375_hw();
+        hw.system.soc_model = None;
+        assert!(!ClusterExecutionPlan::from_hardware(&hw).recommend_gpu_prefill);
+        hw.accel.vulkan_device = Some(pocketnpu_hw::accel::VulkanDeviceInfo {
+            device_name: "test GPU".into(),
+            compute_queue_family: 1,
+            prefill_eligible: true,
+            api_version: (1, 3, 300),
+            driver_version: 0,
+            max_compute_workgroup_invocations: 256,
+            subgroup_size: 32,
+            float16_int8_support: false,
+        });
+        assert!(ClusterExecutionPlan::from_hardware(&hw).recommend_gpu_prefill);
+        hw.thermal.ndk_thermal_status = Some(AndroidThermalStatus::Moderate);
+        assert!(!ClusterExecutionPlan::from_hardware(&hw).recommend_gpu_prefill);
     }
 }

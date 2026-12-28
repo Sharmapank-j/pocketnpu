@@ -401,27 +401,16 @@ fn forward_pair_or_triple<B: PrefillGemmBackend + ?Sized>(
     } else {
         None
     };
-    if m_rows > 1 {
+    // Treat a fused group as one dispatch. If any member declines, overwrite
+    // the whole group via its regular CPU path, including precise Q8 math.
+    if m_rows > 1 && (1..=3).contains(&weights.len()) && weights.len() == outs.len() {
         if let Some(gpu) = backend {
-            for (w, out) in weights.iter().zip(outs.iter_mut()) {
-                if gpu
-                    .try_gemm(w.quant, w.raw_bytes, w.rows, w.cols, act_m, m_rows, out)
-                    .is_none()
-                {
-                    // Fall back cleanly on CPU for any skipped projection.
-                    let mut single = [w.as_fused(out)];
-                    quantized_gemm_batch_shared(
-                        act_m,
-                        cols,
-                        m_rows,
-                        &mut single,
-                        act_scratch,
-                        pool,
-                        core_weights,
-                    )?;
-                }
+            if weights.iter().zip(outs.iter_mut()).all(|(w, out)| {
+                gpu.try_gemm(w.quant, w.raw_bytes, w.rows, w.cols, act_m, m_rows, out)
+                    .is_some()
+            }) {
+                return Ok(());
             }
-            return Ok(());
         }
     }
     #[cfg(target_arch = "aarch64")]
@@ -3208,6 +3197,51 @@ mod tests {
                 assert_eq!(&a[1..4], b);
             }
         }
+        struct Partial(usize);
+        impl PrefillGemmBackend for Partial {
+            fn try_gemm(
+                &mut self,
+                _: QuantType,
+                _: &[u8],
+                _: usize,
+                _: usize,
+                _: &[f32],
+                _: usize,
+                out: &mut [f32],
+            ) -> Option<()> {
+                self.0 += 1;
+                out.fill(f32::NAN);
+                (self.0 == 1).then_some(())
+            }
+        }
+        let mut backend = Partial(0);
+        let mut q = [0.; 21];
+        let mut k = [0.; 9];
+        let mut ref_q = [0.; 21];
+        let mut ref_k = [0.; 9];
+        precise::project(
+            &[&w, &short],
+            &mut [&mut ref_q, &mut ref_k],
+            &x,
+            3,
+            Some(&pool),
+        )
+        .unwrap();
+        forward_pair_or_triple(
+            &[&w, &short],
+            &mut [&mut q, &mut k],
+            &x,
+            64,
+            3,
+            &mut ActivationScratch::new(3, 64),
+            Some(&pool),
+            None,
+            Some(&mut backend),
+        )
+        .unwrap();
+        assert_eq!(backend.0, 2);
+        assert_eq!(q, ref_q);
+        assert_eq!(k, ref_k);
         short.cols = 32;
         let mut a = [42.; 7];
         assert!(precise::project(&[&w, &short], &mut [&mut a, &mut [0.; 3]], &x, 1, None).is_err());
