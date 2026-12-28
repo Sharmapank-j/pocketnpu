@@ -16,6 +16,8 @@ use serde::Serialize;
 const SPIN_PAUSE_ITERS: u32 = 32_768;
 #[cfg(not(target_arch = "aarch64"))]
 const SPIN_PAUSE_ITERS: u32 = 4_096;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+const DECODE_SPIN_PAUSE_ITERS: u32 = 32_768;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PoolAffinityStats {
@@ -58,6 +60,7 @@ impl WorkerState {
 struct SharedState {
     // Advisory only. Job publication and completion still use epoch and pending_workers.
     conserve: AtomicBool,
+    base_spin: u32,
     epoch: AtomicU64,
     shutdown: AtomicBool,
     pending_workers: AtomicUsize,
@@ -91,9 +94,9 @@ impl SharedState {
     #[inline]
     fn spin_limit(&self) -> u32 {
         if self.conserve.load(Ordering::Relaxed) {
-            SPIN_PAUSE_ITERS / 4
+            self.base_spin / 4
         } else {
-            SPIN_PAUSE_ITERS
+            self.base_spin
         }
     }
 }
@@ -160,12 +163,23 @@ impl ClusterPool {
         let worker_count = cores.len();
         #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
         let placement = if _shared_affinity && worker_count > 2 && cores.iter().all(|&c| c < 64) {
-            Some(cores.iter().fold(0usize, |m, &i| m | (1usize << i)))
+            let caller_bit = 1usize << cores[0];
+            let worker_mask = cores.iter().fold(0usize, |m, &i| m | (1usize << i)) & !caller_bit;
+            (worker_mask != 0).then_some(worker_mask)
         } else {
             None
         };
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let base_spin = if _shared_affinity {
+            DECODE_SPIN_PAUSE_ITERS
+        } else {
+            SPIN_PAUSE_ITERS
+        };
+        #[cfg(not(all(target_os = "windows", target_arch = "x86_64")))]
+        let base_spin = SPIN_PAUSE_ITERS;
         let shared = Arc::new(SharedState {
             conserve: AtomicBool::new(false),
+            base_spin,
             epoch: AtomicU64::new(0),
             shutdown: AtomicBool::new(false),
             pending_workers: AtomicUsize::new(0),
@@ -521,25 +535,39 @@ impl ClusterPool {
             && self.caller_participates
         {
             if k_decode {
-                (total_items / (workers * 6)).clamp(32, 256)
+                (total_items / (workers * 3)).clamp(48, 256)
             } else {
                 (total_items / (workers * 14)).clamp(16, 128)
             }
         } else {
             raw_chunk
         };
-        let chunk = raw_chunk.div_ceil(align) * align;
+        let max_chunk = raw_chunk.div_ceil(align) * align;
+        let taper_threshold = max_chunk.saturating_mul(2).max(workers * align * 4);
         let next = AtomicUsize::new(0);
         let shared_queue = cfg!(any(
             test,
             all(target_os = "windows", target_arch = "x86_64")
         )) && self.caller_participates;
         self.dispatch(shared_queue, |idx, _| loop {
-            let start = next.fetch_add(chunk, Ordering::Relaxed);
+            let claimed = next.load(Ordering::Relaxed);
+            if claimed >= total_items {
+                break;
+            }
+            let rem = total_items - claimed;
+            let step = if rem > taper_threshold {
+                max_chunk
+            } else if rem <= workers * align {
+                align
+            } else {
+                ((rem / (workers * 2)).max(align)).div_ceil(align) * align
+            }
+            .min(max_chunk);
+            let start = next.fetch_add(step, Ordering::Relaxed);
             if start >= total_items {
                 break;
             }
-            let end = start.saturating_add(chunk).min(total_items);
+            let end = start.saturating_add(step).min(total_items);
             job(idx, start..end);
         });
     }
@@ -1085,5 +1113,28 @@ mod tests {
 
         assert!(seen.iter().all(|c| c.load(Ordering::Relaxed) == 1));
         assert!(fast_count.load(Ordering::Relaxed) > slow_count.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn tapered_dynamic_chunks_cover_every_aligned_item_without_gaps() {
+        let pool = ClusterPool::for_decode(&[0, 1, 2, 3], false, false);
+        for total in [16, 64, 256, 1536, 9728, 151936] {
+            let mut seen = vec![0u8; total];
+            let seen_addr = seen.as_mut_ptr() as usize;
+            pool.execute_dynamic_aligned(total, 16, |_, range| {
+                assert!(range.start < range.end && range.end <= total);
+                assert_eq!(range.start % 16, 0);
+                if range.end < total {
+                    assert_eq!(range.len() % 16, 0);
+                }
+                for i in range {
+                    unsafe {
+                        let ptr = (seen_addr as *mut u8).add(i);
+                        *ptr = ptr.read().wrapping_add(1);
+                    }
+                }
+            });
+            assert!(seen.iter().all(|&v| v == 1), "total={total}");
+        }
     }
 }

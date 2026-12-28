@@ -91,14 +91,130 @@ pub fn rmsnorm_scalar(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     }
 }
 
+/// Stream RMSNorm in 256-float L1 tiles directly into a quantizer callback (`on_tile`),
+/// matching `rmsnorm_into` while skipping intermediate RAM writes when `n % 256 == 0`.
+pub(crate) fn rmsnorm_into_tiles<F>(
+    x: &[f32],
+    weight: &[f32],
+    eps: f32,
+    mut on_tile: F,
+) -> Result<(), KernelError>
+where
+    F: FnMut(usize, &[f32; 256]),
+{
+    let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::RmsNorm);
+    let n = x.len();
+    if weight.len() != n {
+        return Err(KernelError::LengthMismatch {
+            expected: n,
+            actual: weight.len(),
+        });
+    }
+    if n == 0 || !n.is_multiple_of(256) {
+        return Err(KernelError::InvalidRowGeometry {
+            quant: QuantType::F32,
+            cols: n,
+            expected_min_bytes: 256,
+            actual_bytes: n,
+        });
+    }
+    let mut tile = [0.0f32; 256];
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("neon") {
+        let inv_rms = unsafe { rmsnorm_inv_rms_neon(x, eps) };
+        for (b, (xc, wc)) in x
+            .as_chunks::<256>()
+            .0
+            .iter()
+            .zip(weight.as_chunks::<256>().0.iter())
+            .enumerate()
+        {
+            unsafe { rmsnorm_scale_neon(xc, wc, inv_rms, &mut tile) };
+            on_tile(b, &tile);
+        }
+        return Ok(());
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::kernels_x86::has_avx2_fma() {
+        let inv_rms = unsafe { crate::kernels_x86::rmsnorm_inv_rms_avx2_fma(x, eps) };
+        for (b, (xc, wc)) in x
+            .as_chunks::<256>()
+            .0
+            .iter()
+            .zip(weight.as_chunks::<256>().0.iter())
+            .enumerate()
+        {
+            unsafe { crate::kernels_x86::rmsnorm_scale_avx2_fma(xc, wc, inv_rms, &mut tile) };
+            on_tile(b, &tile);
+        }
+        return Ok(());
+    }
+    let mut ss = 0.0f64;
+    for &v in x {
+        let vf = v as f64;
+        ss += vf * vf;
+    }
+    let inv_rms = (1.0f64 / ((ss / n as f64) + eps as f64).sqrt()) as f32;
+    for (b, (xc, wc)) in x
+        .as_chunks::<256>()
+        .0
+        .iter()
+        .zip(weight.as_chunks::<256>().0.iter())
+        .enumerate()
+    {
+        for i in 0..256 {
+            tile[i] = xc[i] * inv_rms * wc[i];
+        }
+        on_tile(b, &tile);
+    }
+    Ok(())
+}
+
+/// Stream `silu(gate) * up` in 256-float L1 tiles directly into a quantizer callback (`on_tile`),
+/// skipping intermediate FFN buffer write+read roundtrips.
+pub(crate) fn silu_mul_into_tiles<F>(
+    gate: &[f32],
+    up: &[f32],
+    mut on_tile: F,
+) -> Result<(), KernelError>
+where
+    F: FnMut(usize, &[f32; 256]),
+{
+    let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::SiluMul);
+    let n = gate.len();
+    if up.len() != n {
+        return Err(KernelError::LengthMismatch {
+            expected: n,
+            actual: up.len(),
+        });
+    }
+    if n == 0 || !n.is_multiple_of(256) {
+        return Err(KernelError::InvalidRowGeometry {
+            quant: QuantType::F32,
+            cols: n,
+            expected_min_bytes: 256,
+            actual_bytes: n,
+        });
+    }
+    let mut tile = [0.0f32; 256];
+    for (b, (gc, uc)) in gate
+        .as_chunks::<256>()
+        .0
+        .iter()
+        .zip(up.as_chunks::<256>().0.iter())
+        .enumerate()
+    {
+        silu_mul_ptr(gc.as_ptr(), uc.as_ptr(), tile.as_mut_ptr(), 256);
+        on_tile(b, &tile);
+    }
+    Ok(())
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn rmsnorm_neon(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+unsafe fn rmsnorm_inv_rms_neon(x: &[f32], eps: f32) -> f32 {
     use std::arch::aarch64::*;
-
     let n = x.len();
-    // Round products once in f32, then accumulate in f64 so wide rows
-    // do not lose small terms before activation quantization.
     let mut lo = vdupq_n_f64(0.0);
     let mut hi = lo;
     let mut i = 0usize;
@@ -113,10 +229,16 @@ unsafe fn rmsnorm_neon(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
     for &v in &x[i..] {
         ss += (v * v) as f64;
     }
-    let inv_rms = 1.0f32 / ((ss / n as f64) as f32 + eps).sqrt();
-    let vinv = vdupq_n_f32(inv_rms);
+    1.0f32 / ((ss / n as f64) as f32 + eps).sqrt()
+}
 
-    i = 0;
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rmsnorm_scale_neon(x: &[f32], weight: &[f32], inv_rms: f32, out: &mut [f32]) {
+    use std::arch::aarch64::*;
+    let n = x.len();
+    let vinv = vdupq_n_f32(inv_rms);
+    let mut i = 0usize;
     while i + 4 <= n {
         let vx = vld1q_f32(x.as_ptr().add(i));
         let vw = vld1q_f32(weight.as_ptr().add(i));
@@ -128,6 +250,13 @@ unsafe fn rmsnorm_neon(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
         *out.get_unchecked_mut(i) = *x.get_unchecked(i) * inv_rms * *weight.get_unchecked(i);
         i += 1;
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn rmsnorm_neon(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    let inv_rms = rmsnorm_inv_rms_neon(x, eps);
+    rmsnorm_scale_neon(x, weight, inv_rms, out);
 }
 
 #[inline]
@@ -976,7 +1105,7 @@ pub fn silu_mul_inplace(gate: &mut [f32], up: &[f32]) -> Result<(), KernelError>
 }
 
 #[inline]
-fn silu_mul_ptr(gate: *const f32, up: *const f32, out: *mut f32, n: usize) {
+pub(crate) fn silu_mul_ptr(gate: *const f32, up: *const f32, out: *mut f32, n: usize) {
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("neon") {
@@ -1617,5 +1746,44 @@ mod tests {
         rope_vision_2d_apply_batch(&mut vr, 1, 1, 8, &[[3, 5, 3, 5]], 10_000.0).unwrap();
         let norm1: f32 = vr.iter().map(|v| v * v).sum::<f32>().sqrt();
         assert!((norm0 - norm1).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tiled_rmsnorm_and_silu_match_vector_outputs_bit_for_bit() {
+        let n = 512;
+        let x: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.13).sin()) * 1.7).collect();
+        let w: Vec<f32> = (0..n)
+            .map(|i| 0.5 + ((i as f32 * 0.07).cos()) * 0.4)
+            .collect();
+        let mut expected_norm = vec![0.0f32; n];
+        rmsnorm_into(&x, &w, 1e-6, &mut expected_norm).unwrap();
+        let mut tiled_norm = vec![0.0f32; n];
+        rmsnorm_into_tiles(&x, &w, 1e-6, |b, tile| {
+            tiled_norm[b * 256..(b + 1) * 256].copy_from_slice(tile);
+        })
+        .unwrap();
+        for i in 0..n {
+            assert_eq!(
+                tiled_norm[i].to_bits(),
+                expected_norm[i].to_bits(),
+                "norm idx={i}"
+            );
+        }
+
+        let up: Vec<f32> = (0..n).map(|i| ((i as f32 * 0.19).cos()) * 2.3).collect();
+        let mut expected_silu = x.clone();
+        silu_mul_inplace(&mut expected_silu, &up).unwrap();
+        let mut tiled_silu = vec![0.0f32; n];
+        silu_mul_into_tiles(&x, &up, |b, tile| {
+            tiled_silu[b * 256..(b + 1) * 256].copy_from_slice(tile);
+        })
+        .unwrap();
+        for i in 0..n {
+            assert_eq!(
+                tiled_silu[i].to_bits(),
+                expected_silu[i].to_bits(),
+                "silu idx={i}"
+            );
+        }
     }
 }

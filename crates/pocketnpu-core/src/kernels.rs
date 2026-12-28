@@ -3342,12 +3342,44 @@ fn prepare_k_decode<const SUMS: bool>(input: &[f32], blocks: &mut Vec<KDecodeBlo
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn prepare_k_decode_fused(
+    src: DecodeActivation<'_>,
+    cols: usize,
+    blocks: &mut Vec<KDecodeBlock>,
+    sums: bool,
+) -> Result<(), KernelError> {
+    let n_blocks = cols / 256;
+    if blocks.len() < n_blocks {
+        blocks.resize_with(n_blocks, || KDecodeBlock {
+            qs: [0; 256],
+            d: 0.0,
+            sums: [0; 8],
+        });
+    }
+    src.stream_k_blocks(cols, |b, tile| {
+        let block = &mut blocks[b];
+        block.d = unsafe {
+            quantize_neon_block(tile, &mut block.qs, |i, v| {
+                if !sums {
+                    return;
+                }
+                if i % 2 == 0 {
+                    block.sums[i / 2] = v;
+                } else {
+                    block.sums[i / 2] += v;
+                }
+            })
+        };
+    })
+}
+
 // Q5_K uses 32-element sums (which fit in i16). Centered Q6_K uses
 // the same codes and scale and never reads the optional sums.
 #[cfg(target_arch = "aarch64")]
 #[derive(Debug, Clone)]
 #[repr(C, align(16))]
-struct KDecodeBlock {
+pub(crate) struct KDecodeBlock {
     qs: [i8; 256],
     sums: [i16; 8],
     d: f32,
@@ -4693,6 +4725,76 @@ pub struct ActivationScratch {
     matrix: Vec<crate::kernels_x86::MatrixBlock>,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     q8_0_bm: Vec<Q8_0ActivationBlock>,
+    f32_stage: Vec<f32>,
+}
+
+/// Fused single-token activation producer consumed directly into L1-resident K-quant tiles.
+#[derive(Clone, Copy)]
+pub(crate) enum DecodeActivation<'a> {
+    RmsNorm {
+        x: &'a [f32],
+        weight: &'a [f32],
+        eps: f32,
+    },
+    SiluMul {
+        gate: &'a [f32],
+        up: &'a [f32],
+    },
+}
+
+impl DecodeActivation<'_> {
+    pub(crate) fn len(self) -> usize {
+        match self {
+            Self::RmsNorm { x, .. } => x.len(),
+            Self::SiluMul { gate, .. } => gate.len(),
+        }
+    }
+
+    pub(crate) fn stream_k_blocks(
+        self,
+        cols: usize,
+        mut on_block: impl FnMut(usize, &[f32; 256]),
+    ) -> Result<(), KernelError> {
+        if self.len() < cols {
+            return Err(KernelError::LengthMismatch {
+                expected: cols,
+                actual: self.len(),
+            });
+        }
+        match self {
+            Self::RmsNorm { x, weight, eps } => {
+                crate::ops::rmsnorm_into_tiles(&x[..cols], &weight[..cols], eps, on_block)
+            }
+            Self::SiluMul { gate, up } => {
+                crate::ops::silu_mul_into_tiles(&gate[..cols], &up[..cols], |b, t| on_block(b, t))
+            }
+        }
+    }
+
+    pub(crate) fn materialize_into(self, cols: usize, out: &mut [f32]) -> Result<(), KernelError> {
+        if out.len() < cols {
+            return Err(KernelError::LengthMismatch {
+                expected: cols,
+                actual: out.len(),
+            });
+        }
+        match self {
+            Self::RmsNorm { x, weight, eps } => {
+                crate::ops::rmsnorm_into(&x[..cols], &weight[..cols], eps, &mut out[..cols])
+            }
+            Self::SiluMul { gate, up } => {
+                if gate.len() < cols || up.len() < cols {
+                    return Err(KernelError::LengthMismatch {
+                        expected: cols,
+                        actual: gate.len().min(up.len()),
+                    });
+                }
+                let _prof = crate::stage_profile::guard(crate::stage_profile::Stage::SiluMul);
+                crate::ops::silu_mul_ptr(gate.as_ptr(), up.as_ptr(), out.as_mut_ptr(), cols);
+                Ok(())
+            }
+        }
+    }
 }
 
 impl ActivationScratch {
@@ -4715,6 +4817,7 @@ impl ActivationScratch {
             matrix: Vec::new(),
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             q8_0_bm: Vec::new(),
+            f32_stage: Vec::new(),
         }
     }
 }
@@ -4847,14 +4950,66 @@ pub fn quantized_gemm_batch_shared(
     pool: Option<&ClusterPool>,
     core_weights: Option<&[u32]>,
 ) -> Result<(), KernelError> {
+    quantized_gemm_batch_inner(
+        act_f32_m,
+        None,
+        cols,
+        m_rows,
+        projections,
+        scratch,
+        pool,
+        core_weights,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantized_gemm_batch_decode_fused(
+    fused_src: DecodeActivation<'_>,
+    cols: usize,
+    projections: &mut [FusedProjection<'_>],
+    scratch: &mut ActivationScratch,
+    pool: Option<&ClusterPool>,
+    core_weights: Option<&[u32]>,
+) -> Result<(), KernelError> {
+    quantized_gemm_batch_inner(
+        &[],
+        Some(fused_src),
+        cols,
+        1,
+        projections,
+        scratch,
+        pool,
+        core_weights,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quantized_gemm_batch_inner(
+    act_f32_m: &[f32],
+    fused_src: Option<DecodeActivation<'_>>,
+    cols: usize,
+    m_rows: usize,
+    projections: &mut [FusedProjection<'_>],
+    scratch: &mut ActivationScratch,
+    pool: Option<&ClusterPool>,
+    core_weights: Option<&[u32]>,
+) -> Result<(), KernelError> {
     if m_rows == 0 || projections.is_empty() {
         return Ok(());
     }
-    if act_f32_m.len() < m_rows * cols {
+    if fused_src.is_none() && act_f32_m.len() < m_rows * cols {
         return Err(KernelError::LengthMismatch {
             expected: m_rows * cols,
             actual: act_f32_m.len(),
         });
+    }
+    if let Some(src) = fused_src {
+        if m_rows != 1 || src.len() < cols {
+            return Err(KernelError::LengthMismatch {
+                expected: cols,
+                actual: src.len(),
+            });
+        }
     }
     if projections.len() > 8 {
         return Err(KernelError::LengthMismatch {
@@ -4941,6 +5096,45 @@ pub fn quantized_gemm_batch_shared(
         return Ok(());
     }
 
+    let narrow_k_quant_decode = pool.is_some_and(|p| p.narrow_k_quant_decode);
+    #[cfg(target_arch = "aarch64")]
+    let direct_q5 = m_rows == 1
+        && cols > 0
+        && cols.is_multiple_of(256)
+        && narrow_k_quant_decode
+        && std::arch::is_aarch64_feature_detected!("dotprod")
+        && projections
+            .iter()
+            .all(|p| p.quant == QuantType::Q5_K && p.packed_payload.is_none());
+    #[cfg(not(target_arch = "aarch64"))]
+    let direct_q5 = false;
+    #[cfg(target_arch = "x86_64")]
+    let fused_k_matrix = needs_q8_k
+        && crate::kernels_x86::has_avx2_fma()
+        && std::arch::is_x86_feature_detected!("f16c")
+        && pool.is_some_and(|p| p.is_inference())
+        && cols > 0
+        && cols.is_multiple_of(256)
+        && !projections.iter().any(|p| {
+            p.rows != 0
+                && (p.packed_payload.is_some()
+                    || !matches!(p.quant, QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K))
+        });
+    #[cfg(not(target_arch = "x86_64"))]
+    let fused_k_matrix = false;
+
+    let fast_fused_k =
+        fused_src.is_some() && !needs_q8_0 && !needs_f32 && (direct_q5 || fused_k_matrix);
+    let act_f32_m: &[f32] = if let Some(src) = fused_src.filter(|_| !fast_fused_k) {
+        if scratch.f32_stage.len() < cols {
+            scratch.f32_stage.resize(cols, 0.0);
+        }
+        src.materialize_into(cols, &mut scratch.f32_stage[..cols])?;
+        &scratch.f32_stage[..cols]
+    } else {
+        act_f32_m
+    };
+
     let stride_q8_0 = cols.div_ceil(32);
     let q8_prof = if needs_q8_0 || needs_q8_k {
         crate::stage_profile::guard(crate::stage_profile::Stage::Q8Quant)
@@ -5011,34 +5205,6 @@ pub fn quantized_gemm_batch_shared(
         }
     }
 
-    let narrow_k_quant_decode = pool.is_some_and(|p| p.narrow_k_quant_decode);
-    // The two FFN input projections share one activation. A pure Q5 run
-    // never reads the general Q8 buffer, so skip that write and repack.
-    #[cfg(target_arch = "aarch64")]
-    let direct_q5 = m_rows == 1
-        && cols > 0
-        && cols.is_multiple_of(256)
-        && narrow_k_quant_decode
-        && std::arch::is_aarch64_feature_detected!("dotprod")
-        && projections
-            .iter()
-            .all(|p| p.quant == QuantType::Q5_K && p.packed_payload.is_none());
-    #[cfg(not(target_arch = "aarch64"))]
-    let direct_q5 = false;
-    #[cfg(target_arch = "x86_64")]
-    let fused_k_matrix = needs_q8_k
-        && crate::kernels_x86::has_avx2_fma()
-        && std::arch::is_x86_feature_detected!("f16c")
-        && pool.is_some_and(|p| p.is_inference())
-        && cols > 0
-        && cols.is_multiple_of(256)
-        && !projections.iter().any(|p| {
-            p.rows != 0
-                && (p.packed_payload.is_some()
-                    || !matches!(p.quant, QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K))
-        });
-    #[cfg(not(target_arch = "x86_64"))]
-    let fused_k_matrix = false;
     let stride_q8_k = cols.div_ceil(256);
     if needs_q8_k && !direct_q5 && !fused_k_matrix {
         let needed = m_rows * stride_q8_k;
@@ -5117,7 +5283,11 @@ pub fn quantized_gemm_batch_shared(
             .any(|p| p.quant == QuantType::Q5_K && p.packed_payload.is_none())
     {
         if direct_q5 {
-            prepare_k_decode::<true>(&act_f32_m[..cols], &mut scratch.k_decode);
+            if let Some(src) = fused_src.filter(|_| fast_fused_k) {
+                prepare_k_decode_fused(src, cols, &mut scratch.k_decode, true)?;
+            } else {
+                prepare_k_decode::<true>(&act_f32_m[..cols], &mut scratch.k_decode);
+            }
         } else {
             scratch.k_decode.clear();
             scratch
@@ -5158,40 +5328,47 @@ pub fn quantized_gemm_batch_shared(
                 crate::kernels_x86::MatrixBlock::from(&Q8_KActivationBlock::default())
             });
             let mat_addr = scratch.matrix.as_mut_ptr() as usize;
-            let fill_k_bm = |m_range: std::ops::Range<usize>| {
-                for m in m_range {
-                    let (blocks, _) = act_f32_m[m * cols..(m + 1) * cols].as_chunks::<256>();
-                    for (b, src) in blocks.iter().enumerate() {
-                        // Small tile kernels use token-major storage. Larger
-                        // prompts share each weight block across adjacent tokens.
-                        let index = if m_rows < 6 {
-                            m * stride_q8_k + b
-                        } else {
-                            b * m_rows + m
-                        };
-                        // SAFETY: each worker owns disjoint tokens. Both layouts
-                        // map (m,b) uniquely into total entries. AVX2 was checked.
-                        unsafe {
-                            let dst =
-                                &mut *(mat_addr as *mut crate::kernels_x86::MatrixBlock).add(index);
-                            crate::kernels_x86::quantize_matrix_block(src, dst);
+            if let Some(src) = fused_src.filter(|_| fast_fused_k) {
+                let _ = src.stream_k_blocks(cols, |b, tile| unsafe {
+                    let dst = &mut *(mat_addr as *mut crate::kernels_x86::MatrixBlock).add(b);
+                    crate::kernels_x86::quantize_matrix_block(tile, dst);
+                });
+            } else {
+                let fill_k_bm = |m_range: std::ops::Range<usize>| {
+                    for m in m_range {
+                        let (blocks, _) = act_f32_m[m * cols..(m + 1) * cols].as_chunks::<256>();
+                        for (b, src) in blocks.iter().enumerate() {
+                            // Small tile kernels use token-major storage. Larger
+                            // prompts share each weight block across adjacent tokens.
+                            let index = if m_rows < 6 {
+                                m * stride_q8_k + b
+                            } else {
+                                b * m_rows + m
+                            };
+                            // SAFETY: each worker owns disjoint tokens. Both layouts
+                            // map (m,b) uniquely into total entries. AVX2 was checked.
+                            unsafe {
+                                let dst = &mut *(mat_addr as *mut crate::kernels_x86::MatrixBlock)
+                                    .add(index);
+                                crate::kernels_x86::quantize_matrix_block(src, dst);
+                            }
                         }
                     }
-                }
-            };
-            // A separate worker barrier for every input conversion costs
-            // more than serial packing on medium prompts. Reserve it for
-            // large batches that also have enough activation blocks.
-            if m_rows >= 256 && total >= 512 {
-                if let Some(p) = pool.filter(|p| p.worker_count() > 1) {
-                    let uniform = [100u32; 64];
-                    let w = &uniform[..p.worker_count().clamp(1, 64)];
-                    p.execute_weighted(m_rows, w, |_, range| fill_k_bm(range));
+                };
+                // A separate worker barrier for every input conversion costs
+                // more than serial packing on medium prompts. Reserve it for
+                // large batches that also have enough activation blocks.
+                if m_rows >= 256 && total >= 512 {
+                    if let Some(p) = pool.filter(|p| p.worker_count() > 1) {
+                        let uniform = [100u32; 64];
+                        let w = &uniform[..p.worker_count().clamp(1, 64)];
+                        p.execute_weighted(m_rows, w, |_, range| fill_k_bm(range));
+                    } else {
+                        fill_k_bm(0..m_rows);
+                    }
                 } else {
                     fill_k_bm(0..m_rows);
                 }
-            } else {
-                fill_k_bm(0..m_rows);
             }
         } else if use_k_simd
             && projections.iter().any(|p| {

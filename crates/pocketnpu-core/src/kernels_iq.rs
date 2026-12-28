@@ -236,9 +236,91 @@ pub fn vec_dot_q5_0_q8_0_m8(
     acts: [&[Q8_0ActivationBlock]; 8],
     cols: usize,
 ) -> [f32; 8] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { vec_dot_q5_0_q8_0_m8_dotprod(w_raw, acts, cols) };
+        }
+    }
     let lo = vec_dot_q5_0_q8_0_m4(w_raw, acts[0], acts[1], acts[2], acts[3], cols);
     let hi = vec_dot_q5_0_q8_0_m4(w_raw, acts[4], acts[5], acts[6], acts[7], cols);
     [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q5_0_q8_0_m8_dotprod(
+    w_raw: &[u8],
+    acts: [&[Q8_0ActivationBlock]; 8],
+    cols: usize,
+) -> [f32; 8] {
+    use core::arch::aarch64::*;
+    const BIT_MASK: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    const TBL_LO: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+    const TBL_HI: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3];
+    let nb = cols.div_ceil(32);
+    let bit_mask = vld1q_u8(BIT_MASK.as_ptr());
+    let tbl_lo = vld1q_u8(TBL_LO.as_ptr());
+    let tbl_hi = vld1q_u8(TBL_HI.as_ptr());
+    let mask0f = vdupq_n_u8(0x0F);
+    let mask_f0 = vdupq_n_u8(0xF0);
+    let z = vdupq_n_s32(0);
+    let mut sum_lo = vdupq_n_f32(0.0);
+    let mut sum_hi = vdupq_n_f32(0.0);
+    let wp_base = w_raw.as_ptr();
+
+    for b in 0..nb {
+        let wp = wp_base.add(b * 22);
+        let dw_v = vdupq_n_f32(f16_to_f32(u16::from_le_bytes([*wp, *wp.add(1)])));
+        let qh = vreinterpretq_u8_u32(vdupq_n_u32(core::ptr::read_unaligned(
+            wp.add(2) as *const u32
+        )));
+        let qs = vld1q_u8(wp.add(6));
+        let wl = vreinterpretq_s8_u8(vorrq_u8(
+            vandq_u8(qs, mask0f),
+            vbicq_u8(mask_f0, vtstq_u8(vqtbl1q_u8(qh, tbl_lo), bit_mask)),
+        ));
+        let wh = vreinterpretq_s8_u8(vorrq_u8(
+            vshrq_n_u8::<4>(qs),
+            vbicq_u8(mask_f0, vtstq_u8(vqtbl1q_u8(qh, tbl_hi), bit_mask)),
+        ));
+        macro_rules! dot_tok {
+            ($ab:expr) => {{
+                vdotq_s32(
+                    vdotq_s32(z, wl, vld1q_s8($ab.qs.as_ptr())),
+                    wh,
+                    vld1q_s8($ab.qs.as_ptr().add(16)),
+                )
+            }};
+        }
+        let d0 = dot_tok!(acts[0][b]);
+        let d1 = dot_tok!(acts[1][b]);
+        let d2 = dot_tok!(acts[2][b]);
+        let d3 = dot_tok!(acts[3][b]);
+        let d4 = dot_tok!(acts[4][b]);
+        let d5 = dot_tok!(acts[5][b]);
+        let d6 = dot_tok!(acts[6][b]);
+        let d7 = dot_tok!(acts[7][b]);
+        let s_lo = vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3));
+        let s_hi = vpaddq_s32(vpaddq_s32(d4, d5), vpaddq_s32(d6, d7));
+        let da_lo = [acts[0][b].d, acts[1][b].d, acts[2][b].d, acts[3][b].d];
+        let da_hi = [acts[4][b].d, acts[5][b].d, acts[6][b].d, acts[7][b].d];
+        sum_lo = vfmaq_f32(
+            sum_lo,
+            vcvtq_f32_s32(s_lo),
+            vmulq_f32(dw_v, vld1q_f32(da_lo.as_ptr())),
+        );
+        sum_hi = vfmaq_f32(
+            sum_hi,
+            vcvtq_f32_s32(s_hi),
+            vmulq_f32(dw_v, vld1q_f32(da_hi.as_ptr())),
+        );
+    }
+
+    let mut out = [0.0f32; 8];
+    vst1q_f32(out.as_mut_ptr(), sum_lo);
+    vst1q_f32(out.as_mut_ptr().add(4), sum_hi);
+    out
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -699,9 +781,102 @@ pub fn vec_dot_q5_1_q8_0_m8(
     acts: [&[Q8_0ActivationBlock]; 8],
     cols: usize,
 ) -> [f32; 8] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { vec_dot_q5_1_q8_0_m8_dotprod(w_raw, acts, cols) };
+        }
+    }
     let lo = vec_dot_q5_1_q8_0_m4(w_raw, acts[0], acts[1], acts[2], acts[3], cols);
     let hi = vec_dot_q5_1_q8_0_m4(w_raw, acts[4], acts[5], acts[6], acts[7], cols);
     [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]]
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn vec_dot_q5_1_q8_0_m8_dotprod(
+    w_raw: &[u8],
+    acts: [&[Q8_0ActivationBlock]; 8],
+    cols: usize,
+) -> [f32; 8] {
+    use core::arch::aarch64::*;
+    const BIT_MASK: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
+    const TBL_LO: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1];
+    const TBL_HI: [u8; 16] = [2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3];
+    let nb = cols.div_ceil(32);
+    let bit_mask = vld1q_u8(BIT_MASK.as_ptr());
+    let tbl_lo = vld1q_u8(TBL_LO.as_ptr());
+    let tbl_hi = vld1q_u8(TBL_HI.as_ptr());
+    let mask0f = vdupq_n_u8(0x0F);
+    let mask10 = vdupq_n_u8(0x10);
+    let z = vdupq_n_s32(0);
+    let mut sum_lo = vdupq_n_f32(0.0);
+    let mut sum_hi = vdupq_n_f32(0.0);
+    let wp_base = w_raw.as_ptr();
+
+    for b in 0..nb {
+        let wp = wp_base.add(b * 24);
+        let dw_v = vdupq_n_f32(f16_to_f32(u16::from_le_bytes([*wp, *wp.add(1)])));
+        let mw_v = vdupq_n_f32(f16_to_f32(u16::from_le_bytes([*wp.add(2), *wp.add(3)])));
+        let qh = vreinterpretq_u8_u32(vdupq_n_u32(core::ptr::read_unaligned(
+            wp.add(4) as *const u32
+        )));
+        let qs = vld1q_u8(wp.add(8));
+        let wl = vreinterpretq_s8_u8(vorrq_u8(
+            vandq_u8(qs, mask0f),
+            vandq_u8(vtstq_u8(vqtbl1q_u8(qh, tbl_lo), bit_mask), mask10),
+        ));
+        let wh = vreinterpretq_s8_u8(vorrq_u8(
+            vshrq_n_u8::<4>(qs),
+            vandq_u8(vtstq_u8(vqtbl1q_u8(qh, tbl_hi), bit_mask), mask10),
+        ));
+        macro_rules! act_dot_q5_1 {
+            ($ab:expr) => {{
+                let x0 = vld1q_s8($ab.qs.as_ptr());
+                let x1 = vld1q_s8($ab.qs.as_ptr().add(16));
+                vdotq_s32(vdotq_s32(z, wl, x0), wh, x1)
+            }};
+        }
+        let d0 = act_dot_q5_1!(acts[0][b]);
+        let d1 = act_dot_q5_1!(acts[1][b]);
+        let d2 = act_dot_q5_1!(acts[2][b]);
+        let d3 = act_dot_q5_1!(acts[3][b]);
+        let d4 = act_dot_q5_1!(acts[4][b]);
+        let d5 = act_dot_q5_1!(acts[5][b]);
+        let d6 = act_dot_q5_1!(acts[6][b]);
+        let d7 = act_dot_q5_1!(acts[7][b]);
+        let s_lo = vpaddq_s32(vpaddq_s32(d0, d1), vpaddq_s32(d2, d3));
+        let s_hi = vpaddq_s32(vpaddq_s32(d4, d5), vpaddq_s32(d6, d7));
+        let da_lo = vld1q_f32([acts[0][b].d, acts[1][b].d, acts[2][b].d, acts[3][b].d].as_ptr());
+        let da_hi = vld1q_f32([acts[4][b].d, acts[5][b].d, acts[6][b].d, acts[7][b].d].as_ptr());
+        let ds_lo = vld1q_f32(
+            [
+                acts[0][b].d_sum,
+                acts[1][b].d_sum,
+                acts[2][b].d_sum,
+                acts[3][b].d_sum,
+            ]
+            .as_ptr(),
+        );
+        let ds_hi = vld1q_f32(
+            [
+                acts[4][b].d_sum,
+                acts[5][b].d_sum,
+                acts[6][b].d_sum,
+                acts[7][b].d_sum,
+            ]
+            .as_ptr(),
+        );
+        sum_lo = vfmaq_f32(sum_lo, vcvtq_f32_s32(s_lo), vmulq_f32(dw_v, da_lo));
+        sum_lo = vfmaq_f32(sum_lo, mw_v, ds_lo);
+        sum_hi = vfmaq_f32(sum_hi, vcvtq_f32_s32(s_hi), vmulq_f32(dw_v, da_hi));
+        sum_hi = vfmaq_f32(sum_hi, mw_v, ds_hi);
+    }
+
+    let mut out = [0.0f32; 8];
+    vst1q_f32(out.as_mut_ptr(), sum_lo);
+    vst1q_f32(out.as_mut_ptr().add(4), sum_hi);
+    out
 }
 
 #[cfg(target_arch = "aarch64")]

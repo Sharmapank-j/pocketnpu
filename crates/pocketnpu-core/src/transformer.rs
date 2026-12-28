@@ -13,7 +13,8 @@ use crate::gguf::{GgufError, RopeStyle, TransformerConfig};
 use crate::kernels::{
     compute_parity_stats, dequantize_row_to_f32, quantize_row_to_gguf_q4_k,
     quantize_row_to_gguf_q5_k, quantize_row_to_gguf_q6_k, quantize_row_to_gguf_q8_0,
-    quantized_gemm_batch_shared, ActivationScratch, FusedProjection, KernelError,
+    quantized_gemm_batch_decode_fused, quantized_gemm_batch_shared, ActivationScratch,
+    DecodeActivation, FusedProjection, KernelError,
 };
 use crate::kv_cache::{KvCache, KvCacheError};
 use crate::loader::{LoaderError, MappedGgufFile, MemoryGatePolicy};
@@ -415,12 +416,32 @@ fn forward_pair_or_triple<B: PrefillGemmBackend + ?Sized>(
     }
     #[cfg(target_arch = "aarch64")]
     if m_rows == 1 {
-        if let [gate, up] = weights {
-            if let (Some(g), Some(u)) = (gate.active_stripes(), up.active_stripes()) {
-                if crate::kernels::stripes::project([g, u], act_m, outs, act_scratch, pool) {
-                    return Ok(());
+        match weights {
+            [gate, up] => {
+                if let (Some(g), Some(u)) = (gate.active_stripes(), up.active_stripes()) {
+                    if crate::kernels::stripes::project([g, u], act_m, outs, act_scratch, pool) {
+                        return Ok(());
+                    }
                 }
             }
+            [w0, w1, w2] => {
+                if let (Some(m0), Some(m1), Some(m2)) = (
+                    w0.active_stripes(),
+                    w1.active_stripes(),
+                    w2.active_stripes(),
+                ) {
+                    if crate::kernels::stripes::project(
+                        [m0, m1, m2],
+                        act_m,
+                        outs,
+                        act_scratch,
+                        pool,
+                    ) {
+                        return Ok(());
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if !weights.is_empty() && weights.len() == outs.len() && weights.iter().all(|w| w.precise_q8) {
@@ -466,6 +487,105 @@ fn forward_pair_or_triple<B: PrefillGemmBackend + ?Sized>(
         (w, o) => {
             return Err(TransformerError::ShapeMismatch {
                 tensor: "fused_projection".to_string(),
+                expected: "1, 2, or 3 projections".to_string(),
+                actual: format!("{} weights / {} outs", w.len(), o.len()),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn forward_fused_decode(
+    weights: &[&LinearWeight<'_>],
+    outs: &mut [&mut [f32]],
+    src: DecodeActivation<'_>,
+    cols: usize,
+    act_scratch: &mut ActivationScratch,
+    pool: Option<&ClusterPool>,
+    core_weights: Option<&[u32]>,
+) -> Result<(), TransformerError> {
+    let _prof = match weights.len() {
+        3 => crate::stage_profile::guard(crate::stage_profile::Stage::QkvProj),
+        2 => crate::stage_profile::guard(crate::stage_profile::Stage::FfnGateUp),
+        1 if weights[0].rows > weights[0].cols.saturating_mul(4) => {
+            crate::stage_profile::guard(crate::stage_profile::Stage::LmHead)
+        }
+        1 => crate::stage_profile::guard(crate::stage_profile::Stage::FfnDown),
+        _ => None,
+    };
+    #[cfg(target_arch = "aarch64")]
+    match weights {
+        [w0] => {
+            if let Some(m0) = w0.active_stripes() {
+                if crate::kernels::stripes::project_fused([m0], src, outs, act_scratch, pool) {
+                    return Ok(());
+                }
+            }
+        }
+        [w0, w1] => {
+            if let (Some(m0), Some(m1)) = (w0.active_stripes(), w1.active_stripes()) {
+                if crate::kernels::stripes::project_fused([m0, m1], src, outs, act_scratch, pool) {
+                    return Ok(());
+                }
+            }
+        }
+        [w0, w1, w2] => {
+            if let (Some(m0), Some(m1), Some(m2)) = (
+                w0.active_stripes(),
+                w1.active_stripes(),
+                w2.active_stripes(),
+            ) {
+                if crate::kernels::stripes::project_fused(
+                    [m0, m1, m2],
+                    src,
+                    outs,
+                    act_scratch,
+                    pool,
+                ) {
+                    return Ok(());
+                }
+            }
+        }
+        _ => {}
+    }
+    match (weights, outs) {
+        ([w0], [o0]) => {
+            let mut fused = [w0.as_fused(o0)];
+            quantized_gemm_batch_decode_fused(
+                src,
+                cols,
+                &mut fused,
+                act_scratch,
+                pool,
+                core_weights,
+            )?;
+        }
+        ([w0, w1], [o0, o1]) => {
+            let mut fused = [w0.as_fused(o0), w1.as_fused(o1)];
+            quantized_gemm_batch_decode_fused(
+                src,
+                cols,
+                &mut fused,
+                act_scratch,
+                pool,
+                core_weights,
+            )?;
+        }
+        ([w0, w1, w2], [o0, o1, o2]) => {
+            let mut fused = [w0.as_fused(o0), w1.as_fused(o1), w2.as_fused(o2)];
+            quantized_gemm_batch_decode_fused(
+                src,
+                cols,
+                &mut fused,
+                act_scratch,
+                pool,
+                core_weights,
+            )?;
+        }
+        (w, o) => {
+            return Err(TransformerError::ShapeMismatch {
+                tensor: "fused_decode_projection".to_string(),
                 expected: "1, 2, or 3 projections".to_string(),
                 actual: format!("{} weights / {} outs", w.len(), o.len()),
             });
@@ -1019,33 +1139,53 @@ impl<'a> TransformerModel<'a> {
             });
         }
 
-        let x_norm = &mut scratch.x_norm[..m_rows * d];
-        for m in 0..m_rows {
-            rmsnorm_into(
-                &hidden[m * d..(m + 1) * d],
-                &layer.attn_norm,
-                self.config.rms_norm_eps,
-                &mut x_norm[m * d..(m + 1) * d],
-            )?;
-        }
-
         let q_len = m_rows * scratch.q_dim;
         let kv_len = m_rows * scratch.kv_dim;
         let q = &mut scratch.q[..q_len];
         let k = &mut scratch.k[..kv_len];
         let v = &mut scratch.v[..kv_len];
 
-        forward_pair_or_triple(
-            &[&layer.wq, &layer.wk, &layer.wv],
-            &mut [q, k, v],
-            x_norm,
-            d,
-            m_rows,
-            &mut scratch.act_scratch,
-            pool,
-            core_weights,
-            backend.as_deref_mut(),
-        )?;
+        let fuse_qkv = m_rows == 1
+            && d.is_multiple_of(256)
+            && !layer.wq.precise_q8
+            && !layer.wk.precise_q8
+            && !layer.wv.precise_q8;
+        if fuse_qkv {
+            forward_fused_decode(
+                &[&layer.wq, &layer.wk, &layer.wv],
+                &mut [q, k, v],
+                DecodeActivation::RmsNorm {
+                    x: &hidden[..d],
+                    weight: &layer.attn_norm,
+                    eps: self.config.rms_norm_eps,
+                },
+                d,
+                &mut scratch.act_scratch,
+                pool,
+                core_weights,
+            )?;
+        } else {
+            let x_norm = &mut scratch.x_norm[..m_rows * d];
+            for m in 0..m_rows {
+                rmsnorm_into(
+                    &hidden[m * d..(m + 1) * d],
+                    &layer.attn_norm,
+                    self.config.rms_norm_eps,
+                    &mut x_norm[m * d..(m + 1) * d],
+                )?;
+            }
+            forward_pair_or_triple(
+                &[&layer.wq, &layer.wk, &layer.wv],
+                &mut [q, k, v],
+                x_norm,
+                d,
+                m_rows,
+                &mut scratch.act_scratch,
+                pool,
+                core_weights,
+                backend.as_deref_mut(),
+            )?;
+        }
 
         if let Some(bq) = &layer.bq {
             for m in 0..m_rows {
@@ -1129,40 +1269,86 @@ impl<'a> TransformerModel<'a> {
         )?;
         add_assign_pool(hidden, proj, elem_pool)?;
 
-        for m in 0..m_rows {
-            rmsnorm_into(
-                &hidden[m * d..(m + 1) * d],
-                &layer.ffn_norm,
-                self.config.rms_norm_eps,
-                &mut x_norm[m * d..(m + 1) * d],
+        let ffn_len = m_rows * scratch.ffn_dim;
+        let fuse_ffn_in = m_rows == 1
+            && d.is_multiple_of(256)
+            && !layer.w_gate.precise_q8
+            && !layer.w_up.precise_q8;
+        if fuse_ffn_in {
+            let gate = &mut scratch.gate[..ffn_len];
+            let up = &mut scratch.up[..ffn_len];
+            forward_fused_decode(
+                &[&layer.w_gate, &layer.w_up],
+                &mut [gate, up],
+                DecodeActivation::RmsNorm {
+                    x: &hidden[..d],
+                    weight: &layer.ffn_norm,
+                    eps: self.config.rms_norm_eps,
+                },
+                d,
+                &mut scratch.act_scratch,
+                pool,
+                core_weights,
+            )?;
+        } else {
+            let x_norm = &mut scratch.x_norm[..m_rows * d];
+            for m in 0..m_rows {
+                rmsnorm_into(
+                    &hidden[m * d..(m + 1) * d],
+                    &layer.ffn_norm,
+                    self.config.rms_norm_eps,
+                    &mut x_norm[m * d..(m + 1) * d],
+                )?;
+            }
+            let gate = &mut scratch.gate[..ffn_len];
+            let up = &mut scratch.up[..ffn_len];
+            forward_pair_or_triple(
+                &[&layer.w_gate, &layer.w_up],
+                &mut [gate, up],
+                x_norm,
+                d,
+                m_rows,
+                &mut scratch.act_scratch,
+                pool,
+                core_weights,
+                backend.as_deref_mut(),
             )?;
         }
 
-        let ffn_len = m_rows * scratch.ffn_dim;
-        let gate = &mut scratch.gate[..ffn_len];
-        let up = &mut scratch.up[..ffn_len];
-        forward_pair_or_triple(
-            &[&layer.w_gate, &layer.w_up],
-            &mut [gate, up],
-            x_norm,
-            d,
-            m_rows,
-            &mut scratch.act_scratch,
-            pool,
-            core_weights,
-            backend.as_deref_mut(),
-        )?;
-        silu_mul_inplace_pool(gate, up, elem_pool, elem_weights)?;
-        layer.w_down.forward_with_scratch(
-            gate,
-            m_rows,
-            proj,
-            &mut scratch.act_scratch,
-            pool,
-            core_weights,
-            backend,
-        )?;
-        add_assign_pool(hidden, proj, elem_pool)?;
+        let fuse_ffn_down =
+            m_rows == 1 && scratch.ffn_dim.is_multiple_of(256) && !layer.w_down.precise_q8;
+        if fuse_ffn_down {
+            let gate_ro = &scratch.gate[..ffn_len];
+            let up_ro = &scratch.up[..ffn_len];
+            let proj = &mut scratch.proj[..m_rows * d];
+            forward_fused_decode(
+                &[&layer.w_down],
+                &mut [proj],
+                DecodeActivation::SiluMul {
+                    gate: gate_ro,
+                    up: up_ro,
+                },
+                scratch.ffn_dim,
+                &mut scratch.act_scratch,
+                pool,
+                core_weights,
+            )?;
+        } else {
+            let gate = &mut scratch.gate[..ffn_len];
+            let up = &mut scratch.up[..ffn_len];
+            silu_mul_inplace_pool(gate, up, elem_pool, elem_weights)?;
+            let proj = &mut scratch.proj[..m_rows * d];
+            layer.w_down.forward_with_scratch(
+                gate,
+                m_rows,
+                proj,
+                &mut scratch.act_scratch,
+                pool,
+                core_weights,
+                backend,
+            )?;
+        }
+        add_assign_pool(hidden, &scratch.proj[..m_rows * d], elem_pool)?;
         Ok(())
     }
 
@@ -1492,27 +1678,43 @@ impl<'a> TransformerModel<'a> {
             1
         };
         let offset = (last_chunk_m - rows) * d;
-        for (x, norm) in scratch.x[offset..last_chunk_m * d]
-            .chunks_exact(d)
-            .zip(scratch.x_norm[..rows * d].chunks_exact_mut(d))
-        {
-            rmsnorm_into(x, &self.output_norm, self.config.rms_norm_eps, norm)?;
-        }
         let (lm_pool, lm_weights) = if fast_pool.is_some() && rows == 1 {
             (fast_pool, None)
         } else {
             (pool, core_weights)
         };
-        self.lm_head
-            .forward_with_scratch::<dyn PrefillGemmBackend>(
-                &scratch.x_norm[..rows * d],
-                rows,
-                &mut logits_out[..rows * self.config.vocab_size],
+        if rows == 1 && d.is_multiple_of(256) && !self.lm_head.precise_q8 {
+            forward_fused_decode(
+                &[&self.lm_head],
+                &mut [&mut logits_out[..self.config.vocab_size]],
+                DecodeActivation::RmsNorm {
+                    x: &scratch.x[offset..last_chunk_m * d],
+                    weight: &self.output_norm,
+                    eps: self.config.rms_norm_eps,
+                },
+                d,
                 &mut scratch.act_scratch,
                 lm_pool,
                 lm_weights,
-                None,
             )?;
+        } else {
+            for (x, norm) in scratch.x[offset..last_chunk_m * d]
+                .chunks_exact(d)
+                .zip(scratch.x_norm[..rows * d].chunks_exact_mut(d))
+            {
+                rmsnorm_into(x, &self.output_norm, self.config.rms_norm_eps, norm)?;
+            }
+            self.lm_head
+                .forward_with_scratch::<dyn PrefillGemmBackend>(
+                    &scratch.x_norm[..rows * d],
+                    rows,
+                    &mut logits_out[..rows * self.config.vocab_size],
+                    &mut scratch.act_scratch,
+                    lm_pool,
+                    lm_weights,
+                    None,
+                )?;
+        }
         Ok(true)
     }
 

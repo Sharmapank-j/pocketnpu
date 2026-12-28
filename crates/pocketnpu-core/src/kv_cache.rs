@@ -1087,27 +1087,47 @@ fn attention_exp(x: f32) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct HalfSplitPartial {
+    peak: [f32; 8],
+    denom: [f32; 8],
+    sum: [[f32; 128]; 8],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl HalfSplitPartial {
+    const EMPTY: Self = Self {
+        peak: [f32::NEG_INFINITY; 8],
+        denom: [0.0f32; 8],
+        sum: [[0.0f32; 128]; 8],
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 #[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
-unsafe fn half_attention_group_x86(
+unsafe fn half_attention_group_x86_core(
     kv: &KvCache,
     layer: usize,
     kvh: usize,
     q_group: &[f32],
     head_dim: usize,
-    group_size: usize,
-    limit: usize,
+    g_start: usize,
+    g_end: usize,
+    t_start: usize,
+    t_end: usize,
     scale: f32,
-    out_ptr: *mut f32,
+    partial_out: Option<&mut HalfSplitPartial>,
+    final_out: Option<*mut f32>,
 ) {
     use std::arch::x86_64::*;
-    debug_assert!(head_dim <= 128 && group_size <= 8 && head_dim.is_multiple_of(16));
+    debug_assert!(head_dim <= 128 && g_start <= g_end && g_end <= 8 && head_dim.is_multiple_of(16));
     let mut query = [[0u16; 128]; 8];
     let mut sum = [[0u16; 128]; 8];
     let mut peak = [f32::NEG_INFINITY; 8];
     let mut denom = [0.0f32; 8];
 
-    for g in 0..group_size {
+    for g in g_start..g_end {
         let qp = q_group.as_ptr().add(g * head_dim);
         for i in (0..head_dim).step_by(8) {
             _mm_storeu_si128(
@@ -1117,8 +1137,7 @@ unsafe fn half_attention_group_x86(
         }
     }
 
-    let stride_u16 = head_dim * 2;
-    for t in 0..limit {
+    for t in t_start..t_end {
         let off = kv.slot_offset(layer, kvh, t);
         let keys = kv.k_buf.as_ptr().add(off);
         let values = kv.v_buf.as_ptr().add(off);
@@ -1133,7 +1152,7 @@ unsafe fn half_attention_group_x86(
             let k1 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 8) * 2).cast()));
             let k2 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 16) * 2).cast()));
             let k3 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 24) * 2).cast()));
-            for g in 0..group_size {
+            for g in g_start..g_end {
                 let qp = query[g].as_ptr().add(i);
                 p0[g] = _mm256_fmadd_ps(k0, _mm256_cvtph_ps(_mm_loadu_si128(qp.cast())), p0[g]);
                 p1[g] = _mm256_fmadd_ps(
@@ -1157,7 +1176,7 @@ unsafe fn half_attention_group_x86(
         while i < head_dim {
             let k0 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add(i * 2).cast()));
             let k1 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 8) * 2).cast()));
-            for g in 0..group_size {
+            for g in g_start..g_end {
                 let qp = query[g].as_ptr().add(i);
                 p0[g] = _mm256_fmadd_ps(k0, _mm256_cvtph_ps(_mm_loadu_si128(qp.cast())), p0[g]);
                 p1[g] = _mm256_fmadd_ps(
@@ -1171,7 +1190,7 @@ unsafe fn half_attention_group_x86(
 
         let mut shifts = [1.0f32; 8];
         let mut ws = [0.0f32; 8];
-        for g in 0..group_size {
+        for g in g_start..g_end {
             let r = _mm256_add_ps(_mm256_add_ps(p0[g], p2[g]), _mm256_add_ps(p1[g], p3[g]));
             let r = _mm_add_ps(_mm256_castps256_ps128(r), _mm256_extractf128_ps::<1>(r));
             let r = _mm_hadd_ps(r, r);
@@ -1190,7 +1209,7 @@ unsafe fn half_attention_group_x86(
 
         for i in (0..head_dim).step_by(8) {
             let val = _mm256_cvtph_ps(_mm_loadu_si128(values.add(i * 2).cast()));
-            for g in 0..group_size {
+            for g in g_start..g_end {
                 let dst = sum[g].as_mut_ptr().add(i).cast::<__m128i>();
                 let mut cur = _mm256_cvtph_ps(_mm_loadu_si128(dst));
                 if shifts[g] != 1.0 {
@@ -1206,22 +1225,117 @@ unsafe fn half_attention_group_x86(
             }
         }
     }
-    let _ = stride_u16;
 
-    for g in 0..group_size {
-        let inv = if denom[g] > 0.0 { 1.0 / denom[g] } else { 0.0 };
-        let vinv = _mm256_set1_ps(inv);
-        let dst = out_ptr.add(g * head_dim);
-        for i in (0..head_dim).step_by(8) {
-            _mm256_storeu_ps(
-                dst.add(i),
-                _mm256_mul_ps(
+    if let Some(out) = partial_out {
+        out.peak[g_start..g_end].copy_from_slice(&peak[g_start..g_end]);
+        out.denom[g_start..g_end].copy_from_slice(&denom[g_start..g_end]);
+        for g in g_start..g_end {
+            for i in (0..head_dim).step_by(8) {
+                _mm256_storeu_ps(
+                    out.sum[g].as_mut_ptr().add(i),
                     _mm256_cvtph_ps(_mm_loadu_si128(sum[g].as_ptr().add(i).cast())),
-                    vinv,
-                ),
-            );
+                );
+            }
         }
     }
+    if let Some(out_ptr) = final_out {
+        for g in g_start..g_end {
+            let inv = if denom[g] > 0.0 { 1.0 / denom[g] } else { 0.0 };
+            let vinv = _mm256_set1_ps(inv);
+            let dst = out_ptr.add(g * head_dim);
+            for i in (0..head_dim).step_by(8) {
+                _mm256_storeu_ps(
+                    dst.add(i),
+                    _mm256_mul_ps(
+                        _mm256_cvtph_ps(_mm_loadu_si128(sum[g].as_ptr().add(i).cast())),
+                        vinv,
+                    ),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+unsafe fn half_attention_group_x86_range(
+    kv: &KvCache,
+    layer: usize,
+    kvh: usize,
+    q_group: &[f32],
+    head_dim: usize,
+    g_start: usize,
+    g_end: usize,
+    t_start: usize,
+    t_end: usize,
+    scale: f32,
+    out: &mut HalfSplitPartial,
+) {
+    half_attention_group_x86_core(
+        kv,
+        layer,
+        kvh,
+        q_group,
+        head_dim,
+        g_start,
+        g_end,
+        t_start,
+        t_end,
+        scale,
+        Some(out),
+        None,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+unsafe fn half_attention_group_x86_heads(
+    kv: &KvCache,
+    layer: usize,
+    kvh: usize,
+    q_group: &[f32],
+    head_dim: usize,
+    g_start: usize,
+    g_end: usize,
+    limit: usize,
+    scale: f32,
+    out_ptr: *mut f32,
+) {
+    half_attention_group_x86_core(
+        kv,
+        layer,
+        kvh,
+        q_group,
+        head_dim,
+        g_start,
+        g_end,
+        0,
+        limit,
+        scale,
+        None,
+        Some(out_ptr),
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma,f16c")]
+#[allow(clippy::needless_range_loop, clippy::too_many_arguments)]
+unsafe fn half_attention_group_x86(
+    kv: &KvCache,
+    layer: usize,
+    kvh: usize,
+    q_group: &[f32],
+    head_dim: usize,
+    group_size: usize,
+    limit: usize,
+    scale: f32,
+    out_ptr: *mut f32,
+) {
+    half_attention_group_x86_heads(
+        kv, layer, kvh, q_group, head_dim, 0, group_size, limit, scale, out_ptr,
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1603,7 +1717,6 @@ pub(crate) fn attention_with_fresh_kv(
         && group_size <= 8
         && head_dim <= 128
         && head_dim.is_multiple_of(16)
-        && (total_kv_groups >= worker_n * 2 || worker_n <= 1)
         && crate::kernels_x86::has_avx2_fma()
         && std::arch::is_x86_feature_detected!("f16c")
     {
@@ -1632,11 +1745,129 @@ pub(crate) fn attention_with_fresh_kv(
             }
         };
         if let Some(p) = pool {
-            if total_kv_groups >= p.worker_count() * 2 {
-                let uniform = [100u32; 64];
+            let uniform = [100u32; 64];
+            if total_kv_groups >= p.worker_count() {
                 let w = core_weights.unwrap_or(&uniform[..p.worker_count().clamp(1, 64)]);
                 p.execute_weighted(total_kv_groups, w, |_idx, range| run_half_group(range));
                 return Ok(());
+            }
+            if m_rows == 1 && total_kv_groups >= 1 {
+                let causal_limit = start_pos + 1;
+                let sub_groups = (p.worker_count() / total_kv_groups).min(group_size).max(1);
+                if sub_groups > 1 {
+                    let total_tasks = total_kv_groups * sub_groups;
+                    p.execute_weighted(
+                        total_tasks,
+                        &uniform[..p.worker_count().min(64)],
+                        |_idx, range| {
+                            let out_ptr_base = out_addr as *mut f32;
+                            for task in range {
+                                let kvh = task / sub_groups;
+                                let sub = task % sub_groups;
+                                let g_start = (sub * group_size) / sub_groups;
+                                let g_end = ((sub + 1) * group_size) / sub_groups;
+                                if g_start < g_end {
+                                    let q_off = kvh * group_size * head_dim;
+                                    let q_group = &q[q_off..q_off + group_size * head_dim];
+                                    unsafe {
+                                        half_attention_group_x86_heads(
+                                            kv,
+                                            layer,
+                                            kvh,
+                                            q_group,
+                                            head_dim,
+                                            g_start,
+                                            g_end,
+                                            causal_limit,
+                                            attn_scale,
+                                            out_ptr_base.add(q_off),
+                                        );
+                                    }
+                                }
+                            }
+                        },
+                    );
+                    return Ok(());
+                }
+                let max_splits = (8 / total_kv_groups).max(1);
+                let splits = (p.worker_count() / total_kv_groups)
+                    .min(causal_limit / 512)
+                    .clamp(1, max_splits);
+                if splits > 1 {
+                    let total_tasks = total_kv_groups * splits;
+                    let mut partials = [HalfSplitPartial::EMPTY; 8];
+                    let partials_addr = partials.as_mut_ptr() as usize;
+                    p.execute_weighted(
+                        total_tasks,
+                        &uniform[..p.worker_count().min(64)],
+                        |_idx, range| {
+                            for task in range {
+                                let kvh = task / splits;
+                                let split = task % splits;
+                                let t_start = (split * causal_limit) / splits;
+                                let t_end = ((split + 1) * causal_limit) / splits;
+                                let qh_base = kvh * group_size;
+                                let q_off = qh_base * head_dim;
+                                let q_group = &q[q_off..q_off + group_size * head_dim];
+                                let part = unsafe {
+                                    &mut *(partials_addr as *mut HalfSplitPartial).add(task)
+                                };
+                                unsafe {
+                                    half_attention_group_x86_range(
+                                        kv, layer, kvh, q_group, head_dim, 0, group_size, t_start,
+                                        t_end, attn_scale, part,
+                                    );
+                                }
+                            }
+                        },
+                    );
+                    let out_ptr = out_addr as *mut f32;
+                    for kvh in 0..n_kv_heads {
+                        let base = kvh * splits;
+                        let q_off = kvh * group_size * head_dim;
+                        for g in 0..group_size {
+                            let mut peak = partials[base].peak[g];
+                            let mut denom = partials[base].denom[g];
+                            let mut acc = [0.0f32; 128];
+                            acc[..head_dim].copy_from_slice(&partials[base].sum[g][..head_dim]);
+                            for part in &partials[base + 1..base + splits] {
+                                if part.denom[g] == 0.0 {
+                                    continue;
+                                }
+                                let np = peak.max(part.peak[g]);
+                                let sh_cur = attention_exp(peak - np);
+                                let sh_new = attention_exp(part.peak[g] - np);
+                                denom = denom.mul_add(sh_cur, part.denom[g] * sh_new);
+                                peak = np;
+                                for (a, &p_val) in acc[..head_dim]
+                                    .iter_mut()
+                                    .zip(part.sum[g][..head_dim].iter())
+                                {
+                                    *a = a.mul_add(sh_cur, p_val * sh_new);
+                                }
+                            }
+                            let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                            unsafe {
+                                let dst = std::slice::from_raw_parts_mut(
+                                    out_ptr.add(q_off + g * head_dim),
+                                    head_dim,
+                                );
+                                for (d, &a) in dst.iter_mut().zip(acc[..head_dim].iter()) {
+                                    *d = a * inv;
+                                }
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                if total_kv_groups >= 2 {
+                    p.execute_weighted(
+                        total_kv_groups,
+                        &uniform[..p.worker_count().min(64)],
+                        |_idx, range| run_half_group(range),
+                    );
+                    return Ok(());
+                }
             }
         }
         run_half_group(0..total_kv_groups);

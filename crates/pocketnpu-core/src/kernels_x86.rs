@@ -193,24 +193,17 @@ pub unsafe fn f32_dot_row_4m_avx2_fma(
     out
 }
 
-/// AVX2 + FMA `rmsnorm` kernel matching scalar FP32 tolerances.
-///
-/// # Safety
-/// Caller must guarantee `x.len() == weight.len() == out.len()` and `avx2`+`fma` CPU features.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
-pub unsafe fn rmsnorm_avx2_fma(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+pub(crate) unsafe fn rmsnorm_inv_rms_avx2_fma(x: &[f32], eps: f32) -> f32 {
     use std::arch::x86_64::*;
     let n = x.len();
     let px = x.as_ptr();
-    let pw = weight.as_ptr();
-    let po = out.as_mut_ptr();
-
     let mut sum = _mm256_setzero_pd();
     let mut i = 0;
     while i + 8 <= n {
-        let x = _mm256_loadu_ps(px.add(i));
-        let sq = _mm256_mul_ps(x, x);
+        let vx = _mm256_loadu_ps(px.add(i));
+        let sq = _mm256_mul_ps(vx, vx);
         sum = _mm256_add_pd(sum, _mm256_cvtps_pd(_mm256_castps256_ps128(sq)));
         sum = _mm256_add_pd(sum, _mm256_cvtps_pd(_mm256_extractf128_ps::<1>(sq)));
         i += 8;
@@ -221,9 +214,24 @@ pub unsafe fn rmsnorm_avx2_fma(x: &[f32], weight: &[f32], eps: f32, out: &mut [f
     for &v in &x[i..] {
         ss += f64::from(v * v);
     }
-    let inv_rms = 1.0 / ((ss / n as f64) as f32 + eps).sqrt();
+    1.0 / ((ss / n as f64) as f32 + eps).sqrt()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub(crate) unsafe fn rmsnorm_scale_avx2_fma(
+    x: &[f32],
+    weight: &[f32],
+    inv_rms: f32,
+    out: &mut [f32],
+) {
+    use std::arch::x86_64::*;
+    let n = x.len();
+    let px = x.as_ptr();
+    let pw = weight.as_ptr();
+    let po = out.as_mut_ptr();
     let vinv = _mm256_set1_ps(inv_rms);
-    i = 0;
+    let mut i = 0;
     while i + 8 <= n {
         let vx = _mm256_loadu_ps(px.add(i));
         let vw = _mm256_loadu_ps(pw.add(i));
@@ -234,6 +242,17 @@ pub unsafe fn rmsnorm_avx2_fma(x: &[f32], weight: &[f32], eps: f32, out: &mut [f
         *po.add(i) = *px.add(i) * inv_rms * *pw.add(i);
         i += 1;
     }
+}
+
+/// AVX2 + FMA `rmsnorm` kernel matching scalar FP32 tolerances.
+///
+/// # Safety
+/// Caller must guarantee `x.len() == weight.len() == out.len()` and `avx2`+`fma` CPU features.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+pub unsafe fn rmsnorm_avx2_fma(x: &[f32], weight: &[f32], eps: f32, out: &mut [f32]) {
+    let inv_rms = rmsnorm_inv_rms_avx2_fma(x, eps);
+    rmsnorm_scale_avx2_fma(x, weight, inv_rms, out);
 }
 
 /// AVX2 integer `Q8_0 × Q8_0` dot product (`sign_epi8` + `maddubs_epi16` + `madd_epi16`).
@@ -1772,9 +1791,7 @@ unsafe fn prefetch_block<const Q: u8>(strip: &[u8], index: usize) {
     _mm_prefetch::<_MM_HINT_T0>(ptr.cast());
     _mm_prefetch::<_MM_HINT_T0>(ptr.add(64).cast());
     _mm_prefetch::<_MM_HINT_T0>(ptr.add(128).cast());
-    if Q == 6 {
-        _mm_prefetch::<_MM_HINT_T0>(ptr.add(192).cast());
-    }
+    _mm_prefetch::<_MM_HINT_T0>(ptr.add(bytes - 1).cast());
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2281,8 +2298,6 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                 };
                 let mut acc0 = _mm256_setzero_si256();
                 let mut acc1 = _mm256_setzero_si256();
-                // Keep independent VNNI dependency chains for each half of the
-                // activation pair. Merge exactly before the floating-point FMA.
                 let mut upper0 = _mm256_setzero_si256();
                 let mut upper1 = _mm256_setzero_si256();
                 for chunk in 0..4 {
@@ -2365,8 +2380,6 @@ unsafe fn decode_k_strip<const Q: u8, const VNNI: bool>(
                     acc1 = _mm256_add_epi32(acc1, upper1);
                 }
                 let small = _mm_loadu_si128(a.sums32.as_ptr().cast());
-                // The two rows consume the same activation sums. Keep their
-                // minimum corrections in adjacent SIMD lanes across blocks.
                 let correction = _mm256_madd_epi16(_mm256_broadcastsi128_si256(small), offsets);
                 let pairs = _mm_hadd_epi32(
                     _mm256_castsi256_si128(correction),
@@ -2690,6 +2703,63 @@ unsafe fn decode_q80_family<const FMT: u8, const VNNI: bool>(
     let n_rows = weights.len() / row_bytes;
     let ones = _mm256_set1_epi16(1);
     let mut j = 0usize;
+    while j + 4 <= n_rows {
+        let r0 = weights.as_ptr().add(j * row_bytes);
+        let r1 = r0.add(row_bytes);
+        let r2 = r1.add(row_bytes);
+        let r3 = r2.add(row_bytes);
+        let mut lanes0 = _mm256_setzero_ps();
+        let mut lanes1 = _mm256_setzero_ps();
+        let mut lanes2 = _mm256_setzero_ps();
+        let mut lanes3 = _mm256_setzero_ps();
+        let mut corr0 = 0.0f32;
+        let mut corr1 = 0.0f32;
+        let mut corr2 = 0.0f32;
+        let mut corr3 = 0.0f32;
+        for b in 0..nb {
+            for index in [
+                j * nb + b + 4,
+                (j + 1) * nb + b + 4,
+                (j + 2) * nb + b + 4,
+                (j + 3) * nb + b + 4,
+            ] {
+                if index < n_rows * nb {
+                    _mm_prefetch::<_MM_HINT_T0>(weights.as_ptr().add(index * blk_bytes).cast());
+                }
+            }
+            let a = input.get_unchecked(b);
+            let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
+            let (d0, m0, w0) = load_q80_family_block::<FMT>(r0.add(b * blk_bytes));
+            let (d1, m1, w1) = load_q80_family_block::<FMT>(r1.add(b * blk_bytes));
+            let (d2, m2, w2) = load_q80_family_block::<FMT>(r2.add(b * blk_bytes));
+            let (d3, m3, w3) = load_q80_family_block::<FMT>(r3.add(b * blk_bytes));
+            let i0 = dot_q80_fmt::<FMT, VNNI>(w0, va, ones);
+            let i1 = dot_q80_fmt::<FMT, VNNI>(w1, va, ones);
+            let i2 = dot_q80_fmt::<FMT, VNNI>(w2, va, ones);
+            let i3 = dot_q80_fmt::<FMT, VNNI>(w3, va, ones);
+            lanes0 = _mm256_fmadd_ps(_mm256_set1_ps(d0 * a.d), _mm256_cvtepi32_ps(i0), lanes0);
+            lanes1 = _mm256_fmadd_ps(_mm256_set1_ps(d1 * a.d), _mm256_cvtepi32_ps(i1), lanes1);
+            lanes2 = _mm256_fmadd_ps(_mm256_set1_ps(d2 * a.d), _mm256_cvtepi32_ps(i2), lanes2);
+            lanes3 = _mm256_fmadd_ps(_mm256_set1_ps(d3 * a.d), _mm256_cvtepi32_ps(i3), lanes3);
+            if FMT == Q80_FMT_Q5_0 {
+                let bs = (a.bsum << 4) as f32;
+                corr0 = (-d0 * a.d).mul_add(bs, corr0);
+                corr1 = (-d1 * a.d).mul_add(bs, corr1);
+                corr2 = (-d2 * a.d).mul_add(bs, corr2);
+                corr3 = (-d3 * a.d).mul_add(bs, corr3);
+            } else if FMT == Q80_FMT_Q5_1 {
+                corr0 = m0.mul_add(a.d_sum, corr0);
+                corr1 = m1.mul_add(a.d_sum, corr1);
+                corr2 = m2.mul_add(a.d_sum, corr2);
+                corr3 = m3.mul_add(a.d_sum, corr3);
+            }
+        }
+        *out.add(j) = reduce_k(lanes0) + corr0;
+        *out.add(j + 1) = reduce_k(lanes1) + corr1;
+        *out.add(j + 2) = reduce_k(lanes2) + corr2;
+        *out.add(j + 3) = reduce_k(lanes3) + corr3;
+        j += 4;
+    }
     while j + 2 <= n_rows {
         let r0 = weights.as_ptr().add(j * row_bytes);
         let r1 = r0.add(row_bytes);
@@ -2819,7 +2889,7 @@ unsafe fn prefill_q80_family<const FMT: u8, const VNNI: bool>(
     corr_ptr: *mut f32,
 ) {
     use std::arch::x86_64::*;
-    const BK: usize = 32;
+    const BK: usize = 8;
     let nb = cols.div_ceil(32);
     let blk_bytes = match FMT {
         Q80_FMT_Q5_0 => 22,

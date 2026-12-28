@@ -235,23 +235,13 @@ pub(crate) fn project<const N: usize>(
     scratch: &mut ActivationScratch,
     pool: Option<&ClusterPool>,
 ) -> bool {
-    let Some(pool) = pool.filter(|p| p.narrow_k_quant_decode) else {
+    let Some(pool) = validate_project_inputs(&mats, outputs, pool) else {
         return false;
     };
-    if N == 0 || outputs.len() != N || !std::arch::is_aarch64_feature_detected!("dotprod") {
-        return false;
-    }
-    let rows = mats[0].rows();
     let blocks = mats[0].blocks();
-    if input.len() < blocks * 256
-        || mats
-            .iter()
-            .zip(outputs.iter())
-            .any(|(m, o)| m.rows() != rows || m.blocks() != blocks || o.len() < rows)
-    {
+    if input.len() < blocks * 256 {
         return false;
     }
-    let ptrs: [usize; N] = std::array::from_fn(|i| outputs[i].as_mut_ptr() as usize);
     let q5 = mats.iter().any(|m| matches!(m, StripesRef::Q5 { .. }));
     let quantize = crate::stage_profile::guard(crate::stage_profile::Stage::Q8Quant);
     let input = &input[..blocks * 256];
@@ -263,35 +253,117 @@ pub(crate) fn project<const N: usize>(
         prepare_k_decode::<false>(input, &mut scratch.k_decode);
     }
     drop(quantize);
+    project_prepared(&mats, blocks, outputs, &scratch.k_decode[..blocks], pool);
+    true
+}
+
+pub(crate) fn project_fused<const N: usize>(
+    mats: [StripesRef<'_>; N],
+    src: crate::kernels::DecodeActivation<'_>,
+    outputs: &mut [&mut [f32]],
+    scratch: &mut ActivationScratch,
+    pool: Option<&ClusterPool>,
+) -> bool {
+    let Some(pool) = validate_project_inputs(&mats, outputs, pool) else {
+        return false;
+    };
+    let blocks = mats[0].blocks();
+    let cols = blocks * 256;
+    if src.len() < cols {
+        return false;
+    }
+    let q5 = mats.iter().any(|m| matches!(m, StripesRef::Q5 { .. }));
+    let quantize = crate::stage_profile::guard(crate::stage_profile::Stage::Q8Quant);
+    if prepare_k_decode_fused(src, cols, &mut scratch.k_decode, q5).is_err() {
+        return false;
+    }
+    drop(quantize);
+    project_prepared(&mats, blocks, outputs, &scratch.k_decode[..blocks], pool);
+    true
+}
+
+fn validate_project_inputs<'a, const N: usize>(
+    mats: &[StripesRef<'_>; N],
+    outputs: &[&mut [f32]],
+    pool: Option<&'a ClusterPool>,
+) -> Option<&'a ClusterPool> {
+    let pool = pool.filter(|p| p.narrow_k_quant_decode)?;
+    if N == 0 || outputs.len() != N || !std::arch::is_aarch64_feature_detected!("dotprod") {
+        return None;
+    }
+    let blocks = mats[0].blocks();
+    if mats
+        .iter()
+        .zip(outputs.iter())
+        .any(|(m, o)| m.blocks() != blocks || m.rows() == 0 || o.len() < m.rows())
+    {
+        return None;
+    }
+    Some(pool)
+}
+
+fn project_prepared<const N: usize>(
+    mats: &[StripesRef<'_>; N],
+    blocks: usize,
+    outputs: &mut [&mut [f32]],
+    act: &[KDecodeBlock],
+    pool: &ClusterPool,
+) {
+    let same_rows = mats.iter().all(|m| m.rows() == mats[0].rows());
+    let ptrs: [usize; N] = std::array::from_fn(|i| outputs[i].as_mut_ptr() as usize);
+    let tile_counts: [usize; N] = std::array::from_fn(|i| mats[i].rows() / 4);
+    let total_tiles: usize = tile_counts.iter().sum();
     crate::stage_profile::record_workers_meta(pool.worker_count());
-    let act = &scratch.k_decode[..blocks];
+    let run_tile_mat = |mat: StripesRef<'_>, ptr: usize, start_tile: usize, end_tile: usize| {
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(
+                (ptr as *mut [f32; 4]).add(start_tile),
+                end_tile - start_tile,
+            )
+        };
+        let src = start_tile * blocks..end_tile * blocks;
+        // SAFETY: DOTPROD was checked above. Each worker owns a validated
+        // strip of complete tiles and one output vector for every tile.
+        unsafe {
+            match mat {
+                StripesRef::Q5 { tiles, .. } => stripe_dot_q5(&tiles[src], act, dst),
+                StripesRef::Q6 { tiles, .. } => stripe_dot_q6(&tiles[src], act, dst),
+            }
+        }
+    };
     let worker = |_: usize, range: std::ops::Range<usize>| {
         let _worker = crate::stage_profile::guard(crate::stage_profile::Stage::GemmWorkerCpu);
         // The synchronous pool assigns disjoint whole four-row tiles. Every
         // pointer comes from an exclusive output with at least rows entries.
-        for (mat, ptr) in mats.iter().zip(ptrs) {
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut((ptr as *mut [f32; 4]).add(range.start), range.len())
-            };
-            let src = range.start * blocks..range.end * blocks;
-            // SAFETY: DOTPROD was checked above. Each worker owns a validated
-            // strip of complete tiles and one output vector for every tile.
-            unsafe {
-                match *mat {
-                    StripesRef::Q5 { tiles, .. } => stripe_dot_q5(&tiles[src], act, dst),
-                    StripesRef::Q6 { tiles, .. } => stripe_dot_q6(&tiles[src], act, dst),
+        if same_rows {
+            for (mat, ptr) in mats.iter().zip(ptrs) {
+                run_tile_mat(*mat, ptr, range.start, range.end);
+            }
+        } else {
+            let mut offset = 0usize;
+            for ((mat, ptr), &count) in mats.iter().zip(ptrs).zip(tile_counts.iter()) {
+                let mat_end = offset + count;
+                let s = range.start.max(offset);
+                let e = range.end.min(mat_end);
+                if s < e {
+                    run_tile_mat(*mat, ptr, s - offset, e - offset);
                 }
+                offset = mat_end;
             }
         }
+    };
+    let work_tiles = if same_rows {
+        tile_counts[0]
+    } else {
+        total_tiles
     };
     // Final-position vocabulary projection may use the mixed-core prompt
     // pool. Keep the two big decode cores on contiguous, equal ranges.
     if pool.worker_count() > 2 {
-        pool.execute_dynamic_aligned(rows / 4, 4, worker);
+        pool.execute_dynamic_aligned(work_tiles, 4, worker);
     } else {
-        pool.execute_weighted(rows / 4, &[], worker);
+        pool.execute_weighted(work_tiles, &[], worker);
     }
-    true
 }
 
 // Look across adjacent four-row tiles, but never outside this worker's
@@ -835,6 +907,55 @@ mod tests {
                         Some(&pool)
                     ));
                 }
+                let q_rows = 24;
+                let kv_rows = 8;
+                let q_raw: Vec<u8> = (0..q_rows * cols / 256)
+                    .flat_map(|_| encode(&std::array::from_fn::<_, 256, _>(|_| value())))
+                    .collect();
+                let k_raw: Vec<u8> = (0..kv_rows * cols / 256)
+                    .flat_map(|_| encode(&std::array::from_fn::<_, 256, _>(|_| value())))
+                    .collect();
+                let v_raw: Vec<u8> = (0..kv_rows * cols / 256)
+                    .flat_map(|_| encode(&std::array::from_fn::<_, 256, _>(|_| value())))
+                    .collect();
+                let qp = Stripes::prepare(quant, &q_raw, q_rows, cols, usize::MAX, None).unwrap();
+                let kp = Stripes::prepare(quant, &k_raw, kv_rows, cols, usize::MAX, None).unwrap();
+                let vp = Stripes::prepare(quant, &v_raw, kv_rows, cols, usize::MAX, None).unwrap();
+                let (mut eq, mut ek, mut ev) =
+                    (vec![0.; q_rows], vec![0.; kv_rows], vec![0.; kv_rows]);
+                let (mut gq, mut gk, mut gv) =
+                    (vec![0.; q_rows], vec![0.; kv_rows], vec![0.; kv_rows]);
+                assert!(project(
+                    [qp.as_ref()],
+                    &sample,
+                    &mut [&mut eq],
+                    &mut scratch,
+                    Some(&pool)
+                ));
+                assert!(project(
+                    [kp.as_ref()],
+                    &sample,
+                    &mut [&mut ek],
+                    &mut scratch,
+                    Some(&pool)
+                ));
+                assert!(project(
+                    [vp.as_ref()],
+                    &sample,
+                    &mut [&mut ev],
+                    &mut scratch,
+                    Some(&pool)
+                ));
+                assert!(project(
+                    [qp.as_ref(), kp.as_ref(), vp.as_ref()],
+                    &sample,
+                    &mut [&mut gq, &mut gk, &mut gv],
+                    &mut scratch,
+                    Some(&pool),
+                ));
+                assert_eq!(eq, gq);
+                assert_eq!(ek, gk);
+                assert_eq!(ev, gv);
             }
         }
     }
