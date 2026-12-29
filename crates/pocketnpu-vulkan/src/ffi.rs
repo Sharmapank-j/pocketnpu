@@ -49,6 +49,9 @@ pub const VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO: u32 = 39;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR: u32 =
+    1_000_280_000;
 
 pub const VK_PHYSICAL_DEVICE_TYPE_OTHER: u32 = 0;
 pub const VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: u32 = 1;
@@ -261,6 +264,27 @@ pub struct VkPhysicalDeviceSparseProperties {
     pub residency_standard_3d_block_shape: u32,
     pub residency_aligned_mip_size: u32,
     pub residency_non_resident_strict: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkExtensionProperties {
+    pub extension_name: [u8; 256],
+    pub spec_version: u32,
+}
+
+#[repr(C)]
+pub struct VkPhysicalDeviceFeatures2 {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub features: [u32; 55],
+}
+
+#[repr(C)]
+pub struct VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub shader_integer_dot_product: u32,
 }
 
 #[repr(C)]
@@ -512,6 +536,14 @@ pub type PfnGetPhysicalDeviceQueueFamilyProperties =
     unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
 pub type PfnGetPhysicalDeviceMemoryProperties =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
+pub type PfnEnumerateDeviceExtensionProperties = unsafe extern "system" fn(
+    VkPhysicalDevice,
+    *const c_char,
+    *mut u32,
+    *mut VkExtensionProperties,
+) -> VkResult;
+pub type PfnGetPhysicalDeviceFeatures2 =
+    unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceFeatures2);
 pub type PfnCreateDevice = unsafe extern "system" fn(
     VkPhysicalDevice,
     *const VkDeviceCreateInfo,
@@ -662,6 +694,8 @@ pub struct InstanceFns {
     pub get_physical_device_properties: PfnGetPhysicalDeviceProperties,
     pub get_physical_device_queue_family_properties: PfnGetPhysicalDeviceQueueFamilyProperties,
     pub get_physical_device_memory_properties: PfnGetPhysicalDeviceMemoryProperties,
+    pub enumerate_device_extension_properties: Option<PfnEnumerateDeviceExtensionProperties>,
+    pub get_physical_device_features2: Option<PfnGetPhysicalDeviceFeatures2>,
     pub create_device: PfnCreateDevice,
     pub get_device_proc_addr: PfnGetDeviceProcAddr,
 }
@@ -813,6 +847,28 @@ impl InstanceFns {
                 c"vkGetPhysicalDeviceMemoryProperties",
                 PfnGetPhysicalDeviceMemoryProperties
             ),
+            enumerate_device_extension_properties: {
+                let p = get_proc(inst, c"vkEnumerateDeviceExtensionProperties".as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<
+                        *mut c_void,
+                        PfnEnumerateDeviceExtensionProperties,
+                    >(p))
+                }
+            },
+            get_physical_device_features2: {
+                let p = get_proc(inst, c"vkGetPhysicalDeviceFeatures2".as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<
+                        *mut c_void,
+                        PfnGetPhysicalDeviceFeatures2,
+                    >(p))
+                }
+            },
             create_device: inst_sym!(c"vkCreateDevice", PfnCreateDevice),
             get_device_proc_addr: inst_sym!(c"vkGetDeviceProcAddr", PfnGetDeviceProcAddr),
         };

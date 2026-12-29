@@ -1489,6 +1489,145 @@ pub fn vec_dot4_iq4_xs_q8_k(
     ]
 }
 
+pub fn vec_dot_iq4_xs_q8_k_m2(
+    w_raw: &[u8],
+    a0: &[Q8_KActivationBlock],
+    a1: &[Q8_KActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    [
+        vec_dot_iq4_xs_q8_k(w_raw, a0, cols),
+        vec_dot_iq4_xs_q8_k(w_raw, a1, cols),
+    ]
+}
+
+/// Clean-room compatibility alias for unsloth dynamic `UD-IQ4_XS` 136-byte superblocks.
+pub fn vec_dot_ud_iq4_xs_q8_k(w_raw: &[u8], act: &[Q8_KActivationBlock], cols: usize) -> f32 {
+    vec_dot_iq4_xs_q8_k(w_raw, act, cols)
+}
+
+/// Clean-room signed-Hadamard `Q2_0` block format (2.5 bpw: 2-byte `f16` scale + 8 bytes of 2-bit
+/// symmetric levels `{-1.5, -0.5, +0.5, +1.5}` per 32 weights in the Rademacher-Hadamard basis).
+pub const HADAMARD_Q2_0_BLOCK_BYTES: usize = 10;
+pub const HADAMARD_Q2_0_BLOCK_ELEMS: usize = 32;
+
+#[inline(always)]
+fn rademacher_sign(seed: u64, idx: usize) -> f32 {
+    let mut x = seed ^ (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    if ((x ^ (x >> 31)) & 1) == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+
+/// In-place normalized Fast Walsh-Hadamard Transform over a 32-element block (`1 / sqrt(32)`).
+pub fn fwht32_inplace(x: &mut [f32; 32]) {
+    let mut len = 1usize;
+    while len < 32 {
+        let step = len * 2;
+        let mut i = 0usize;
+        while i < 32 {
+            for j in 0..len {
+                let u = x[i + j];
+                let v = x[i + j + len];
+                x[i + j] = u + v;
+                x[i + j + len] = u - v;
+            }
+            i += step;
+        }
+        len = step;
+    }
+    let inv_sqrt_32 = 1.0f32 / (32.0f32).sqrt();
+    for v in x.iter_mut() {
+        *v *= inv_sqrt_32;
+    }
+}
+
+/// Quantize `src` (multiple of 32 elements) using deterministic signed-Hadamard `Q2_0`.
+pub fn quantize_row_hadamard_q2_0(src: &[f32], seed: u64) -> Vec<u8> {
+    let nb = src.len().div_ceil(32);
+    let mut out = Vec::with_capacity(nb * HADAMARD_Q2_0_BLOCK_BYTES);
+    for (b, chunk) in src.chunks(32).enumerate() {
+        let mut rot = [0.0f32; 32];
+        for (j, &v) in chunk.iter().enumerate() {
+            rot[j] = v * rademacher_sign(seed, b * 32 + j);
+        }
+        fwht32_inplace(&mut rot);
+        let amax = rot.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+        let d_bits = f32_to_f16(amax / 1.5);
+        let d = f16_to_f32(d_bits);
+        let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+        out.extend_from_slice(&d_bits.to_le_bytes());
+        let mut qs = [0u8; 8];
+        for (j, &val) in rot.iter().enumerate() {
+            let scaled = val * inv_d;
+            let code: u8 = if scaled < -1.0 {
+                0
+            } else if scaled < 0.0 {
+                1
+            } else if scaled < 1.0 {
+                2
+            } else {
+                3
+            };
+            qs[j / 4] |= code << (2 * (j % 4));
+        }
+        out.extend_from_slice(&qs);
+    }
+    out
+}
+
+/// Dequantize a signed-Hadamard `Q2_0` row back into `out[..numel]`.
+pub fn dequant_hadamard_q2_0(raw: &[u8], numel: usize, seed: u64, out: &mut [f32]) {
+    let nb = numel.div_ceil(32);
+    const LEVELS: [f32; 4] = [-1.5, -0.5, 0.5, 1.5];
+    for b in 0..nb {
+        let blk = &raw[b * HADAMARD_Q2_0_BLOCK_BYTES..(b + 1) * HADAMARD_Q2_0_BLOCK_BYTES];
+        let d = f16_to_f32(read_u16(&blk[0..2]));
+        let qs = &blk[2..10];
+        let mut rot = [0.0f32; 32];
+        for (j, r) in rot.iter_mut().enumerate() {
+            let code = (qs[j / 4] >> (2 * (j % 4))) & 0x03;
+            *r = d * LEVELS[code as usize];
+        }
+        // FWHT is self-inverse up to scaling (already normalized by 1/sqrt(32)).
+        fwht32_inplace(&mut rot);
+        let base = b * 32;
+        for j in 0..32 {
+            if base + j < numel {
+                out[base + j] = rot[j] * rademacher_sign(seed, base + j);
+            }
+        }
+    }
+}
+
+/// Compute `⟨w, x⟩` directly in the orthogonal signed-Hadamard domain without materializing `w`.
+pub fn vec_dot_hadamard_q2_0_f32(w_raw: &[u8], act: &[f32], seed: u64) -> f32 {
+    const LEVELS: [f32; 4] = [-1.5, -0.5, 0.5, 1.5];
+    let nb = act.len().div_ceil(32);
+    let mut sum = 0.0f32;
+    for (b, chunk) in act.chunks(32).enumerate().take(nb) {
+        let blk = &w_raw[b * HADAMARD_Q2_0_BLOCK_BYTES..(b + 1) * HADAMARD_Q2_0_BLOCK_BYTES];
+        let d = f16_to_f32(read_u16(&blk[0..2]));
+        let qs = &blk[2..10];
+        let mut x_rot = [0.0f32; 32];
+        for (j, &v) in chunk.iter().enumerate() {
+            x_rot[j] = v * rademacher_sign(seed, b * 32 + j);
+        }
+        fwht32_inplace(&mut x_rot);
+        let mut bdot = 0.0f32;
+        for (j, &xr) in x_rot.iter().enumerate() {
+            let code = (qs[j / 4] >> (2 * (j % 4))) & 0x03;
+            bdot += LEVELS[code as usize] * xr;
+        }
+        sum += d * bdot;
+    }
+    sum
+}
+
 pub fn vec_dot_iq4_xs_q8_k_m4(
     w_raw: &[u8],
     a0: &[Q8_KActivationBlock],
@@ -2307,5 +2446,103 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn hadamard_q2_0_orthogonality_dot_and_outlier_resilience() {
+        let cols = 512usize;
+        let seed = 0x51A7_E020u64;
+        let mut w: Vec<f32> = (0..cols)
+            .map(|i| (((i * 37 + 11) % 197) as f32 - 98.0) * 0.015)
+            .collect();
+        // Inject sparse outliers that severely distort naive 2-bit absmax quantization.
+        w[17] = 6.5;
+        w[143] = -5.8;
+        w[401] = 7.1;
+        let act: Vec<f32> = (0..cols)
+            .map(|i| (((i * 23 + 5) % 151) as f32 - 75.0) * 0.019)
+            .collect();
+
+        let packed = quantize_row_hadamard_q2_0(&w, seed);
+        assert_eq!(packed.len(), (cols / 32) * HADAMARD_Q2_0_BLOCK_BYTES);
+
+        let mut deq = vec![0.0f32; cols];
+        dequant_hadamard_q2_0(&packed, cols, seed, &mut deq);
+        let dot_deq: f32 = deq.iter().zip(act.iter()).map(|(a, b)| a * b).sum();
+        let dot_ortho = vec_dot_hadamard_q2_0_f32(&packed, &act, seed);
+        assert!(
+            (dot_deq - dot_ortho).abs() <= 1e-4,
+            "Hadamard dot mismatch: deq={dot_deq} ortho={dot_ortho}"
+        );
+        let cos_w = cosine(&w, &deq);
+        assert!(
+            cos_w > 0.90,
+            "Hadamard Q2_0 outlier cosine too low: {cos_w}"
+        );
+    }
+
+    #[test]
+    fn ud_iq4_xs_alias_and_m2_match_iq4_xs_scalar() {
+        let cols = 512usize;
+        let w: Vec<f32> = (0..cols)
+            .map(|i| (((i * 41 + 3) % 181) as f32 - 90.0) * 0.014)
+            .collect();
+        let a0: Vec<f32> = (0..cols)
+            .map(|i| (((i * 19 + 7) % 137) as f32 - 68.0) * 0.017)
+            .collect();
+        let a1: Vec<f32> = (0..cols)
+            .map(|i| (((i * 29 + 1) % 139) as f32 - 69.0) * 0.013)
+            .collect();
+        let mut raw = Vec::with_capacity((cols / 256) * 136);
+        for blk in w.as_chunks::<256>().0 {
+            let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let d_bits = f32_to_f16(amax / 127.0);
+            let d = f16_to_f32(d_bits);
+            raw.extend_from_slice(&d_bits.to_le_bytes());
+            let mut scales_h: u16 = 0;
+            let mut scales_l = [0u8; 4];
+            let mut qs = [0u8; 128];
+            for ib in 0..8 {
+                let sub = &blk[ib * 32..(ib + 1) * 32];
+                let sub_max = sub.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let sc_i = if d > 0.0 {
+                    ((sub_max / (d * 127.0)).round() as i32).clamp(-32, 31)
+                } else {
+                    0
+                };
+                let sc_u = (sc_i + 32) as u16;
+                scales_l[ib / 2] |= ((sc_u & 0x0F) as u8) << (4 * (ib % 2));
+                scales_h |= ((sc_u >> 4) & 3) << (2 * ib);
+                let dl = d * (sc_i as f32);
+                for j in 0..16 {
+                    let v0 = sub[j];
+                    let v1 = sub[j + 16];
+                    let best = |v: f32| -> u8 {
+                        if dl == 0.0 {
+                            return 0;
+                        }
+                        (0..16u8)
+                            .min_by(|&a, &b| {
+                                ((dl * KVALUES_IQ4NL[a as usize] as f32) - v)
+                                    .abs()
+                                    .total_cmp(&((dl * KVALUES_IQ4NL[b as usize] as f32) - v).abs())
+                            })
+                            .unwrap_or(0)
+                    };
+                    qs[ib * 16 + j] = best(v0) | (best(v1) << 4);
+                }
+            }
+            raw.extend_from_slice(&scales_h.to_le_bytes());
+            raw.extend_from_slice(&scales_l);
+            raw.extend_from_slice(&qs);
+        }
+        let mut q0 = vec![Q8_KActivationBlock::default(); cols / 256];
+        let mut q1 = vec![Q8_KActivationBlock::default(); cols / 256];
+        crate::kernels::quantize_row_q8_k_into(&a0, &mut q0);
+        crate::kernels::quantize_row_q8_k_into(&a1, &mut q1);
+        let s0 = vec_dot_ud_iq4_xs_q8_k(&raw, &q0, cols);
+        let s1 = vec_dot_ud_iq4_xs_q8_k(&raw, &q1, cols);
+        let m2 = vec_dot_iq4_xs_q8_k_m2(&raw, &q0, &q1, cols);
+        assert!((m2[0] - s0).abs() <= 1e-5 && (m2[1] - s1).abs() <= 1e-5);
     }
 }

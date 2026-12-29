@@ -84,10 +84,46 @@ impl Default for ServeConfig {
     }
 }
 
+/// KV-preserving reasoning effort level selectable via `/effort off|low|high|xhigh`
+/// or the optional `"reasoning_effort"` field in `/v1/chat/completions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReasoningEffort {
+    Off,
+    Low,
+    High,
+    XHigh,
+}
+
+impl ReasoningEffort {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(Self::Off),
+            "low" => Some(Self::Low),
+            "high" | "medium" => Some(Self::High),
+            "xhigh" | "max" => Some(Self::XHigh),
+            _ => None,
+        }
+    }
+
+    pub fn enable_thinking(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn default_max_tokens(self, fallback: usize) -> usize {
+        match self {
+            Self::Off => fallback.min(256),
+            Self::Low => fallback.max(256),
+            Self::High => fallback.max(512),
+            Self::XHigh => fallback.max(1024),
+        }
+    }
+}
+
 pub struct ServerState {
     model_id: String,
     hw: HardwareProfile,
     session: Option<Mutex<BundleInferenceSession>>,
+    effort: Mutex<ReasoningEffort>,
     cfg: ServeConfig,
 }
 
@@ -105,6 +141,8 @@ struct RequestSampling {
     seed: Option<u64>,
     #[serde(default)]
     stream: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +281,11 @@ impl ServerState {
                 model_id,
                 hw,
                 session: Some(Mutex::new(session)),
+                effort: Mutex::new(if cfg.enable_thinking {
+                    ReasoningEffort::High
+                } else {
+                    ReasoningEffort::Off
+                }),
                 cfg,
             })
         } else if cfg.self_test {
@@ -250,6 +293,11 @@ impl ServerState {
                 model_id: "pocketnpu-synthetic-qwen2".to_string(),
                 hw,
                 session: None,
+                effort: Mutex::new(if cfg.enable_thinking {
+                    ReasoningEffort::High
+                } else {
+                    ReasoningEffort::Off
+                }),
                 cfg,
             })
         } else {
@@ -346,6 +394,14 @@ impl ServerState {
         }
     }
 
+    fn set_reasoning_effort(&self, effort: ReasoningEffort) {
+        *self.effort.lock().unwrap() = effort;
+        if let Some(ref sess_lock) = self.session {
+            // Preserves valid KV prefixes: adjusts generation thinking mode without clearing cache.
+            sess_lock.lock().unwrap().cfg.enable_thinking = effort.enable_thinking();
+        }
+    }
+
     fn make_gen_config(
         &self,
         prompt: String,
@@ -354,6 +410,16 @@ impl ServerState {
         raw_prompt: bool,
         req_sampling: &RequestSampling,
     ) -> GenerationConfig {
+        let effort = if let Some(ref raw_effort) = req_sampling.reasoning_effort {
+            if let Some(parsed) = ReasoningEffort::parse(raw_effort) {
+                self.set_reasoning_effort(parsed);
+                parsed
+            } else {
+                *self.effort.lock().unwrap()
+            }
+        } else {
+            *self.effort.lock().unwrap()
+        };
         let mut sampling = match req_sampling.temperature {
             Some(t) if t <= 0.0 => SamplingParams::greedy(),
             Some(t) => SamplingParams {
@@ -379,7 +445,7 @@ impl ServerState {
             raw_prompt: raw_prompt || self.session.is_none(),
             max_tokens: req_sampling
                 .max_tokens
-                .unwrap_or(self.cfg.default_max_tokens)
+                .unwrap_or_else(|| effort.default_max_tokens(self.cfg.default_max_tokens))
                 .clamp(1, 2048),
             context_len: self.cfg.context_len.clamp(16, 32768),
             kv_dtype: self.cfg.kv_dtype,
@@ -463,6 +529,19 @@ impl ServerState {
                     serde_json::json!({ "error": "messages must include user content" })
                         .to_string(),
                 ));
+            }
+            // Support inline `/effort off|low|high|xhigh` on the latest user message without clearing KV.
+            if let Some(last_user) = messages.iter_mut().rev().find(|m| m.role == "user") {
+                if let Some(rest) = last_user.content.trim().strip_prefix("/effort ") {
+                    let level_str = rest.split_whitespace().next().unwrap_or("");
+                    if let Some(parsed) = ReasoningEffort::parse(level_str) {
+                        self.set_reasoning_effort(parsed);
+                        let remainder = rest[level_str.len()..].trim().to_string();
+                        if !remainder.is_empty() {
+                            last_user.content = remainder;
+                        }
+                    }
+                }
             }
             let stream = req.sampling.stream.unwrap_or(false);
             let fallback_prompt = messages
@@ -1585,5 +1664,38 @@ mod tests {
         assert_eq!(code_noauth, 401);
 
         handle.join().expect("server finishes cleanly");
+    }
+
+    #[test]
+    fn reasoning_effort_parses_and_updates_without_resetting_state() {
+        let cfg = ServeConfig {
+            self_test: true,
+            default_max_tokens: 64,
+            ..ServeConfig::default()
+        };
+        let state = ServerState::initialize(cfg).unwrap();
+        assert_eq!(ReasoningEffort::parse("off"), Some(ReasoningEffort::Off));
+        assert_eq!(ReasoningEffort::parse("low"), Some(ReasoningEffort::Low));
+        assert_eq!(ReasoningEffort::parse("high"), Some(ReasoningEffort::High));
+        assert_eq!(
+            ReasoningEffort::parse("xhigh"),
+            Some(ReasoningEffort::XHigh)
+        );
+        assert_eq!(ReasoningEffort::parse("bogus"), None);
+
+        let body = br#"{"messages":[{"role":"user","content":"/effort xhigh explain gravity"}]}"#;
+        let parsed = state
+            .parse_endpoint_request("/v1/chat/completions", body)
+            .unwrap();
+        assert_eq!(*state.effort.lock().unwrap(), ReasoningEffort::XHigh);
+        assert!(parsed.gen_cfg.max_tokens >= 1024);
+        assert_eq!(parsed.chat_messages[0].content, "explain gravity");
+
+        let body_off = br#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off"}"#;
+        let parsed_off = state
+            .parse_endpoint_request("/v1/chat/completions", body_off)
+            .unwrap();
+        assert_eq!(*state.effort.lock().unwrap(), ReasoningEffort::Off);
+        assert_eq!(parsed_off.gen_cfg.max_tokens, 64);
     }
 }

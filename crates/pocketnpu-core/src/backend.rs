@@ -326,6 +326,35 @@ impl BackendRegistry {
     pub fn get(&self, kind: BackendKind) -> Option<&BackendDescriptor> {
         self.backends.iter().find(|b| b.kind == kind)
     }
+
+    /// Promotes `VulkanCompute` to [`BackendSupportLevel::VerifiedExecution`] only after a
+    /// live runtime kernel parity self-test has passed. Loader presence alone never qualifies.
+    pub fn promote_verified_vulkan(
+        &mut self,
+        device_name: &str,
+        parity_passed: bool,
+        dp4a_supported: bool,
+        parity_summary: &str,
+        activate_by_default: bool,
+    ) -> bool {
+        if !parity_passed || parity_summary.trim().is_empty() {
+            return false;
+        }
+        let Some(entry) = self
+            .backends
+            .iter_mut()
+            .find(|b| b.kind == BackendKind::VulkanCompute)
+        else {
+            return false;
+        };
+        let is_sm6375_adreno619 = device_name.contains("619");
+        entry.support = BackendSupportLevel::VerifiedExecution;
+        entry.active_by_default = activate_by_default && !is_sm6375_adreno619;
+        entry.detail = format!(
+            "{device_name} verified via live self-test (dp4a={dp4a_supported}): {parity_summary}"
+        );
+        true
+    }
 }
 
 #[cfg(test)]
@@ -368,5 +397,36 @@ mod tests {
         if let Some(qnn) = reg.get(BackendKind::QualcommQnn) {
             assert_ne!(qnn.support, BackendSupportLevel::VerifiedExecution);
         }
+    }
+
+    #[test]
+    fn vulkan_promotion_requires_passing_live_parity_self_test() {
+        let mut hw = HardwareProfile::collect();
+        hw.accel.vulkan_available = true;
+        hw.accel.vulkan_device = None;
+        let mut reg = BackendRegistry::discover(&hw);
+        assert!(!reg.promote_verified_vulkan("RTX 3050", false, true, "failed cos=0.5", true));
+        assert_eq!(
+            reg.get(BackendKind::VulkanCompute).unwrap().support,
+            BackendSupportLevel::HardwarePresentProbeOnly
+        );
+        assert!(reg.promote_verified_vulkan(
+            "NVIDIA GeForce RTX 3050 6GB Laptop GPU",
+            true,
+            true,
+            "q8_0/q4_k/q5_k cos>=0.9999",
+            true
+        ));
+        let vk = reg.get(BackendKind::VulkanCompute).unwrap();
+        assert_eq!(vk.support, BackendSupportLevel::VerifiedExecution);
+        assert!(vk.active_by_default);
+
+        // SM6375 Adreno 619 stays gated off by default even after passing self-test.
+        assert!(reg.promote_verified_vulkan("Adreno (TM) 619", true, true, "parity ok", true));
+        assert!(
+            !reg.get(BackendKind::VulkanCompute)
+                .unwrap()
+                .active_by_default
+        );
     }
 }

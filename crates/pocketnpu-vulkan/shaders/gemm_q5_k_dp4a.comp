@@ -1,0 +1,167 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufA {
+    float data_a[];
+};
+
+layout(set = 0, binding = 1) readonly buffer BufB {
+    uint words_b[];
+};
+
+layout(set = 0, binding = 2) writeonly buffer BufC {
+    float data_c[];
+};
+
+shared float s_part[32];
+
+uint load_u8(uint byte_off) {
+    uint word = words_b[byte_off >> 2u];
+    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
+}
+
+float load_f16(uint byte_off) {
+    uint lo = load_u8(byte_off);
+    uint hi = load_u8(byte_off + 1u);
+    return unpackHalf2x16(lo | (hi << 8u)).x;
+}
+
+void get_scale_min_k4(uint j, uint scales_off, out uint sc, out uint mn) {
+    if (j < 4u) {
+        sc = load_u8(scales_off + j) & 63u;
+        mn = load_u8(scales_off + j + 4u) & 63u;
+    } else {
+        uint s_j4 = load_u8(scales_off + j + 4u);
+        uint s_jm4 = load_u8(scales_off + j - 4u);
+        uint s_j = load_u8(scales_off + j);
+        sc = (s_j4 & 0x0Fu) | ((s_jm4 >> 6u) << 4u);
+        mn = (s_j4 >> 4u) | ((s_j >> 6u) << 4u);
+    }
+}
+
+int pack_i8x4(int q0, int q1, int q2, int q3) {
+    return (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
+}
+
+// Compiled to SPV_KHR_integer_dot_product OpSDot (PackedVectorFormat4x8Bit) in *_dp4a.spv.
+int pnpu_sdot4(int w_pack, int a_pack) {
+    return bitfieldExtract(w_pack, 0, 8) * bitfieldExtract(a_pack, 0, 8)
+        + bitfieldExtract(w_pack, 8, 8) * bitfieldExtract(a_pack, 8, 8)
+        + bitfieldExtract(w_pack, 16, 8) * bitfieldExtract(a_pack, 16, 8)
+        + bitfieldExtract(w_pack, 24, 8) * bitfieldExtract(a_pack, 24, 8);
+}
+
+void main() {
+    uint n = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    if (m >= pc.M || n >= pc.N) {
+        return;
+    }
+
+    uint blocks_per_row = pc.K / 256u;
+    uint row_bytes = blocks_per_row * 176u;
+    float acc = 0.0;
+
+    for (uint blk = tid; blk < blocks_per_row; blk += 32u) {
+        uint b_base = n * row_bytes + blk * 176u;
+        float d_w = load_f16(b_base);
+        float dmin_w = load_f16(b_base + 2u);
+        uint scales_off = b_base + 4u;
+        uint qh_off = b_base + 16u;
+        uint qs_off = b_base + 48u;
+        uint a_blk = m * pc.K + blk * 256u;
+
+        float amax = 0.0;
+        for (uint i = 0u; i < 256u; ++i) {
+            amax = max(amax, abs(data_a[a_blk + i]));
+        }
+        float d_a = amax / 127.0;
+        float inv_a = (d_a > 0.0) ? (1.0 / d_a) : 0.0;
+
+        int sumi_sc = 0;
+        int sumi_m = 0;
+        for (uint chunk = 0u; chunk < 4u; ++chunk) {
+            uint sc0, mn0, sc1, mn1;
+            get_scale_min_k4(2u * chunk, scales_off, sc0, mn0);
+            get_scale_min_k4(2u * chunk + 1u, scales_off, sc1, mn1);
+            uint u1 = 1u << (2u * chunk);
+            uint u2 = 2u << (2u * chunk);
+            uint cq = qs_off + chunk * 32u;
+            uint ca0 = a_blk + chunk * 64u;
+            uint ca1 = ca0 + 32u;
+
+            int dot0 = 0;
+            int dot1 = 0;
+            int bsum0 = 0;
+            int bsum1 = 0;
+            for (uint l = 0u; l < 32u; l += 4u) {
+                uint q0 = load_u8(cq + l);
+                uint q1 = load_u8(cq + l + 1u);
+                uint q2 = load_u8(cq + l + 2u);
+                uint q3 = load_u8(cq + l + 3u);
+                uint h0 = load_u8(qh_off + l);
+                uint h1 = load_u8(qh_off + l + 1u);
+                uint h2 = load_u8(qh_off + l + 2u);
+                uint h3 = load_u8(qh_off + l + 3u);
+
+                int w_lo = pack_i8x4(
+                    int((q0 & 0x0Fu) | (((h0 & u1) != 0u) ? 16u : 0u)),
+                    int((q1 & 0x0Fu) | (((h1 & u1) != 0u) ? 16u : 0u)),
+                    int((q2 & 0x0Fu) | (((h2 & u1) != 0u) ? 16u : 0u)),
+                    int((q3 & 0x0Fu) | (((h3 & u1) != 0u) ? 16u : 0u))
+                );
+                int w_hi = pack_i8x4(
+                    int((q0 >> 4u) | (((h0 & u2) != 0u) ? 16u : 0u)),
+                    int((q1 >> 4u) | (((h1 & u2) != 0u) ? 16u : 0u)),
+                    int((q2 >> 4u) | (((h2 & u2) != 0u) ? 16u : 0u)),
+                    int((q3 >> 4u) | (((h3 & u2) != 0u) ? 16u : 0u))
+                );
+
+                int a00 = clamp(int(roundEven(data_a[ca0 + l] * inv_a)), -127, 127);
+                int a01 = clamp(int(roundEven(data_a[ca0 + l + 1u] * inv_a)), -127, 127);
+                int a02 = clamp(int(roundEven(data_a[ca0 + l + 2u] * inv_a)), -127, 127);
+                int a03 = clamp(int(roundEven(data_a[ca0 + l + 3u] * inv_a)), -127, 127);
+                dot0 += pnpu_sdot4(w_lo, pack_i8x4(a00, a01, a02, a03));
+                bsum0 += a00 + a01 + a02 + a03;
+
+                int a10 = clamp(int(roundEven(data_a[ca1 + l] * inv_a)), -127, 127);
+                int a11 = clamp(int(roundEven(data_a[ca1 + l + 1u] * inv_a)), -127, 127);
+                int a12 = clamp(int(roundEven(data_a[ca1 + l + 2u] * inv_a)), -127, 127);
+                int a13 = clamp(int(roundEven(data_a[ca1 + l + 3u] * inv_a)), -127, 127);
+                dot1 += pnpu_sdot4(w_hi, pack_i8x4(a10, a11, a12, a13));
+                bsum1 += a10 + a11 + a12 + a13;
+            }
+            sumi_sc += int(sc0) * dot0 + int(sc1) * dot1;
+            sumi_m += int(mn0) * bsum0 + int(mn1) * bsum1;
+        }
+        acc += (d_w * d_a) * float(sumi_sc) - (dmin_w * d_a) * float(sumi_m);
+    }
+
+    float sg_sum = subgroupAdd(acc);
+    if (gl_NumSubgroups == 1u) {
+        if (tid == 0u) {
+            data_c[m * pc.N + n] = sg_sum;
+        }
+        return;
+    }
+    if (subgroupElect()) {
+        s_part[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            total += s_part[s];
+        }
+        data_c[m * pc.N + n] = total;
+    }
+}

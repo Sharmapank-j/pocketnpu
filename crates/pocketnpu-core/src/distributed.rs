@@ -8,6 +8,117 @@
 use serde::Serialize;
 
 use crate::backend::{BackendKind, BackendRegistry};
+use crate::storage_provider::StorageTier;
+
+/// Storage-tier placement plan for hybrid VRAM + host RAM + internal flash 35B-class MoE execution.
+#[derive(Debug, Clone, Serialize)]
+pub struct HybridMoeTierPlan {
+    pub vram_budget_mib: usize,
+    pub vram_assigned_mib: usize,
+    pub vram_pinned: Vec<String>,
+    pub host_ram_cache_budget_mib: usize,
+    pub host_ram_cache_assigned_mib: usize,
+    pub cold_backing_tier: StorageTier,
+    pub cold_store_mib: usize,
+    pub ple_table_mib: usize,
+    pub total_routed_experts_mib: usize,
+    pub notes: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HybridMoeTierRequest {
+    pub vram_total_mib: usize,
+    pub vram_free_mib: usize,
+    pub host_ram_free_mib: usize,
+    pub dense_trunk_mib: usize,
+    pub attention_and_router_mib: usize,
+    pub kv_cache_mib: usize,
+    pub shared_experts_mib: usize,
+    pub routed_experts_mib: usize,
+    pub ple_table_mib: usize,
+    pub cold_backing_tier: StorageTier,
+}
+
+/// Plans hybrid 35B-class MoE placement across VRAM (dense/attention/KV/router/shared <= 5.0 GiB on
+/// 6 GB GPUs), host DDR5 (`ExpertCachePool` <= ~10 GiB), and internal flash (`PNPUEXP1` / PLE).
+/// Strictly rejects `StorageTier::ExternalRemovable` (USB pendrives / SD cards) for live streaming.
+pub fn plan_hybrid_moe_tiers(req: HybridMoeTierRequest) -> Result<HybridMoeTierPlan, String> {
+    if req.cold_backing_tier == StorageTier::ExternalRemovable {
+        return Err(
+            "Live MoE expert or PLE streaming from ExternalRemovable storage (USB/SD) is forbidden; stage .pnpu-exp and PLE shards onto InternalFlash (NVMe/UFS)".to_string(),
+        );
+    }
+    if req.cold_backing_tier != StorageTier::InternalFlash {
+        return Err(format!(
+            "Cold live streaming tier {:?} is unsupported; stage shards on InternalFlash",
+            req.cold_backing_tier
+        ));
+    }
+
+    // Reserve headroom for driver/OS on 6 GB laptop GPUs (target <= 5,120 MiB VRAM budget).
+    let vram_ceiling = if req.vram_total_mib <= 6_144 {
+        5_120
+    } else {
+        req.vram_total_mib.saturating_sub(1_024)
+    };
+    let vram_budget_mib = req.vram_free_mib.min(vram_ceiling);
+
+    // Reserve ~4 GiB host RAM for OS + runtime working sets; cap ExpertCachePool at 10,240 MiB.
+    let host_ram_cache_budget_mib = req.host_ram_free_mib.saturating_sub(2_048).min(10_240);
+
+    let mut vram_assigned_mib = 0usize;
+    let mut vram_pinned = Vec::new();
+    let mut spilled_to_ram_mib = 0usize;
+
+    for (label, mib) in [
+        ("attention_and_router", req.attention_and_router_mib),
+        ("kv_cache", req.kv_cache_mib),
+        ("shared_experts", req.shared_experts_mib),
+        ("dense_trunk", req.dense_trunk_mib),
+    ] {
+        if mib == 0 {
+            continue;
+        }
+        if vram_assigned_mib.saturating_add(mib) <= vram_budget_mib {
+            vram_assigned_mib += mib;
+            vram_pinned.push(format!("{label} ({mib} MiB)"));
+        } else {
+            spilled_to_ram_mib = spilled_to_ram_mib.saturating_add(mib);
+        }
+    }
+
+    let ram_for_experts = host_ram_cache_budget_mib.saturating_sub(spilled_to_ram_mib);
+    let host_ram_cache_assigned_mib = req.routed_experts_mib.min(ram_for_experts);
+    let cold_experts_mib = req
+        .routed_experts_mib
+        .saturating_sub(host_ram_cache_assigned_mib);
+    let cold_store_mib = cold_experts_mib.saturating_add(req.ple_table_mib);
+
+    let notes = if spilled_to_ram_mib > 0 {
+        format!(
+            "Spilled {spilled_to_ram_mib} MiB of dense/shared weights into host RAM; {cold_experts_mib} MiB cold experts + {} MiB PLE stream from InternalFlash",
+            req.ple_table_mib
+        )
+    } else {
+        format!(
+            "Pinned {vram_assigned_mib}/{vram_budget_mib} MiB on VRAM; {host_ram_cache_assigned_mib}/{host_ram_cache_budget_mib} MiB warm experts in host RAM; {cold_experts_mib} MiB cold experts + {} MiB PLE on InternalFlash",
+            req.ple_table_mib
+        )
+    };
+
+    Ok(HybridMoeTierPlan {
+        vram_budget_mib,
+        vram_assigned_mib,
+        vram_pinned,
+        host_ram_cache_budget_mib,
+        host_ram_cache_assigned_mib,
+        cold_backing_tier: req.cold_backing_tier,
+        cold_store_mib,
+        ple_table_mib: req.ple_table_mib,
+        total_routed_experts_mib: req.routed_experts_mib,
+        notes,
+    })
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -208,5 +319,43 @@ mod tests {
         assert!(lan_plan.distributed_enabled);
         assert_eq!(lan_plan.strategy, PartitionStrategy::PipelineParallel);
         assert_eq!(lan_plan.assignments.len(), 2);
+    }
+
+    #[test]
+    fn hybrid_moe_tier_planner_pins_vram_ram_nvme_and_rejects_external_removable() {
+        let ok = plan_hybrid_moe_tiers(HybridMoeTierRequest {
+            vram_total_mib: 6_144,
+            vram_free_mib: 5_600,
+            host_ram_free_mib: 12_288,
+            dense_trunk_mib: 2_100,
+            attention_and_router_mib: 900,
+            kv_cache_mib: 512,
+            shared_experts_mib: 768,
+            routed_experts_mib: 18_432,
+            ple_table_mib: 11_264,
+            cold_backing_tier: StorageTier::InternalFlash,
+        })
+        .unwrap();
+        assert_eq!(ok.vram_budget_mib, 5_120);
+        assert_eq!(ok.vram_assigned_mib, 4_280);
+        assert!(ok.vram_assigned_mib <= 5_120);
+        assert_eq!(ok.host_ram_cache_assigned_mib, 10_240);
+        assert_eq!(ok.cold_backing_tier, StorageTier::InternalFlash);
+        assert_eq!(ok.cold_store_mib, 8_192 + 11_264);
+
+        let err = plan_hybrid_moe_tiers(HybridMoeTierRequest {
+            vram_total_mib: 6_144,
+            vram_free_mib: 5_600,
+            host_ram_free_mib: 12_288,
+            dense_trunk_mib: 2_100,
+            attention_and_router_mib: 900,
+            kv_cache_mib: 512,
+            shared_experts_mib: 768,
+            routed_experts_mib: 18_432,
+            ple_table_mib: 11_264,
+            cold_backing_tier: StorageTier::ExternalRemovable,
+        })
+        .unwrap_err();
+        assert!(err.contains("ExternalRemovable"));
     }
 }
