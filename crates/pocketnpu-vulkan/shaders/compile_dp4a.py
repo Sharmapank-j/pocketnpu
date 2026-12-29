@@ -87,7 +87,7 @@ def main() -> int:
     st = find_shader_tools()
     exe = ".exe" if os.name == "nt" else ""
     shader_dir = Path(__file__).resolve().parent
-    names = ["gemv_q8_0_dp4a", "gemm_q4_k_dp4a", "gemm_q5_k_dp4a"]
+    names = ["gemv_q8_0_dp4a", "gemm_q4_k_dp4a", "gemm_q5_k_dp4a", "gemm_q6_k_dp4a"]
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)

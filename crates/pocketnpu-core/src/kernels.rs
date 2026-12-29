@@ -6185,13 +6185,21 @@ fn quantized_gemm_batch_inner(
                         }
                         m += 4;
                     }
-                    while m + 2 <= m_rows && matches!(meta.quant, QuantType::Q4_0 | QuantType::Q8_0)
-                    {
+                    while m + 2 <= m_rows {
                         let a0 = &q8_0_slice[m * stride_q8_0..(m + 1) * stride_q8_0];
                         let a1 = &q8_0_slice[(m + 1) * stride_q8_0..(m + 2) * stride_q8_0];
                         let vals = match meta.quant {
                             QuantType::Q4_0 => vec_dot_q4_0_q8_0_m2(w_row, a0, a1, cols),
+                            QuantType::Q5_0 => {
+                                crate::kernels_iq::vec_dot_q5_0_q8_0_m2(w_row, a0, a1, cols)
+                            }
+                            QuantType::Q5_1 => {
+                                crate::kernels_iq::vec_dot_q5_1_q8_0_m2(w_row, a0, a1, cols)
+                            }
                             QuantType::Q8_0 => vec_dot_q8_0_q8_0_m2(w_row, a0, a1, cols),
+                            QuantType::IQ4_NL => {
+                                crate::kernels_iq::vec_dot_iq4_nl_q8_0_m2(w_row, a0, a1, cols)
+                            }
                             _ => unreachable!(),
                         };
                         for (k, &v) in vals.iter().enumerate() {
@@ -6282,18 +6290,22 @@ fn quantized_gemm_batch_inner(
                         }
                         m += 4;
                     }
-                    while m + 2 <= m_rows
-                        && matches!(
-                            meta.quant,
-                            QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K
-                        )
-                    {
+                    while m + 2 <= m_rows {
                         let a0 = &q8_k_slice[m * stride_q8_k..(m + 1) * stride_q8_k];
                         let a1 = &q8_k_slice[(m + 1) * stride_q8_k..(m + 2) * stride_q8_k];
                         let vals = match meta.quant {
+                            QuantType::Q2_K => {
+                                crate::kernels_iq::vec_dot_q2_k_q8_k_m2(w_row, a0, a1, cols)
+                            }
+                            QuantType::Q3_K => {
+                                crate::kernels_iq::vec_dot_q3_k_q8_k_m2(w_row, a0, a1, cols)
+                            }
                             QuantType::Q4_K => vec_dot_q4_k_q8_k_m2(w_row, a0, a1, cols),
                             QuantType::Q5_K => vec_dot_q5_k_q8_k_m2(w_row, a0, a1, cols),
                             QuantType::Q6_K => vec_dot_q6_k_q8_k_m2(w_row, a0, a1, cols),
+                            QuantType::IQ4_XS => {
+                                crate::kernels_iq::vec_dot_iq4_xs_q8_k_m2(w_row, a0, a1, cols)
+                            }
                             _ => unreachable!(),
                         };
                         for (k, &v) in vals.iter().enumerate() {
@@ -7288,6 +7300,119 @@ mod tests {
                     assert!((pair[0] - want[0]).abs() <= 1e-4 && (pair[1] - want[1]).abs() <= 1e-4);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn mixed_quant_fused_projections_and_non_256_cols_match_single_token() {
+        // Exercises arbitrary new LLM shapes (e.g. non-multiple-of-256 hidden dim 384)
+        // and mixed Q4_K / Q8_0 / Q6_K / Q4_0 projections inside a single batch call.
+        let cols = 384usize;
+        let rows = 8usize;
+        let weights_f32: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 37 + 13) % 191) as f32 - 95.0) * 0.011)
+            .collect();
+        let raw_q4k: Vec<u8> = weights_f32
+            .chunks_exact(cols)
+            .flat_map(quantize_row_to_gguf_q4_k)
+            .collect();
+        let raw_q80: Vec<u8> = weights_f32
+            .chunks_exact(cols)
+            .flat_map(quantize_row_to_gguf_q8_0)
+            .collect();
+        let raw_q6k: Vec<u8> = weights_f32
+            .chunks_exact(cols)
+            .flat_map(quantize_row_to_gguf_q6_k)
+            .collect();
+        let raw_q40: Vec<u8> = weights_f32
+            .chunks_exact(cols)
+            .flat_map(quantize_row_to_gguf_q4_0)
+            .collect();
+        let pool = ClusterPool::for_inference(&[0, 1, 2, 3], false, false);
+        for m_rows in [1usize, 3, 6] {
+            let act: Vec<f32> = (0..m_rows * cols)
+                .map(|i| (((i * 23 + m_rows * 11) % 157) as f32 - 78.0) * 0.015)
+                .collect();
+            let mut scratch = ActivationScratch::new(m_rows, cols);
+            let mut out_q4k = vec![0.0f32; m_rows * rows];
+            let mut out_q80 = vec![0.0f32; m_rows * rows];
+            let mut out_q6k = vec![0.0f32; m_rows * rows];
+            let mut out_q40 = vec![0.0f32; m_rows * rows];
+            let mut fused = [
+                FusedProjection {
+                    quant: QuantType::Q4_K,
+                    weights_raw: &raw_q4k,
+                    packed_payload: None,
+                    packed_stride: 0,
+                    rows,
+                    out_m: &mut out_q4k,
+                },
+                FusedProjection {
+                    quant: QuantType::Q8_0,
+                    weights_raw: &raw_q80,
+                    packed_payload: None,
+                    packed_stride: 0,
+                    rows,
+                    out_m: &mut out_q80,
+                },
+                FusedProjection {
+                    quant: QuantType::Q6_K,
+                    weights_raw: &raw_q6k,
+                    packed_payload: None,
+                    packed_stride: 0,
+                    rows,
+                    out_m: &mut out_q6k,
+                },
+                FusedProjection {
+                    quant: QuantType::Q4_0,
+                    weights_raw: &raw_q40,
+                    packed_payload: None,
+                    packed_stride: 0,
+                    rows,
+                    out_m: &mut out_q40,
+                },
+            ];
+            quantized_gemm_batch_shared(
+                &act,
+                cols,
+                m_rows,
+                &mut fused,
+                &mut scratch,
+                Some(&pool),
+                None,
+            )
+            .unwrap();
+            for (qt, raw, got) in [
+                (QuantType::Q4_K, raw_q4k.as_slice(), out_q4k.as_slice()),
+                (QuantType::Q8_0, raw_q80.as_slice(), out_q80.as_slice()),
+                (QuantType::Q6_K, raw_q6k.as_slice(), out_q6k.as_slice()),
+                (QuantType::Q4_0, raw_q40.as_slice(), out_q40.as_slice()),
+            ] {
+                let mut ref_1 = vec![0.0f32; rows];
+                for m in 0..m_rows {
+                    quantized_gemm(
+                        qt,
+                        raw,
+                        rows,
+                        cols,
+                        &act[m * cols..(m + 1) * cols],
+                        1,
+                        &mut ref_1,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    for r in 0..rows {
+                        let diff = (got[m * rows + r] - ref_1[r]).abs();
+                        assert!(
+                            diff <= 1e-3,
+                            "mixed {qt:?} cols=384 M={m_rows} m={m} r={r}: {} vs {}",
+                            got[m * rows + r],
+                            ref_1[r]
+                        );
+                    }
+                }
             }
         }
     }

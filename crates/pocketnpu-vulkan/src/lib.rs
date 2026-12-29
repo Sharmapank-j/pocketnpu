@@ -16,7 +16,7 @@ use ffi::*;
 use pocketnpu_core::bench::f32_dot_row;
 use pocketnpu_core::kernels::{
     compute_parity_stats, quantize_row_to_gguf_q4_k, quantize_row_to_gguf_q5_k,
-    quantize_row_to_gguf_q8_0, quantized_gemm,
+    quantize_row_to_gguf_q6_k, quantize_row_to_gguf_q8_0, quantized_gemm,
 };
 use pocketnpu_core::ops::rmsnorm_into;
 use pocketnpu_core::pool::ClusterPool;
@@ -32,6 +32,7 @@ const SPIRV_RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
 const SPIRV_GEMV_Q8_0_DP4A: &[u8] = include_bytes!("../shaders/gemv_q8_0_dp4a.spv");
 const SPIRV_GEMM_Q4_K_DP4A: &[u8] = include_bytes!("../shaders/gemm_q4_k_dp4a.spv");
 const SPIRV_GEMM_Q5_K_DP4A: &[u8] = include_bytes!("../shaders/gemm_q5_k_dp4a.spv");
+const SPIRV_GEMM_Q6_K_DP4A: &[u8] = include_bytes!("../shaders/gemm_q6_k_dp4a.spv");
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -57,6 +58,7 @@ enum PipelineKind {
     GemvQ8_0Dp4a,
     GemmQ4KDp4a,
     GemmQ5KDp4a,
+    GemmQ6KDp4a,
 }
 
 impl PipelineKind {
@@ -68,6 +70,7 @@ impl PipelineKind {
             PipelineKind::GemvQ8_0Dp4a => 3,
             PipelineKind::GemmQ4KDp4a => 4,
             PipelineKind::GemmQ5KDp4a => 5,
+            PipelineKind::GemmQ6KDp4a => 6,
         }
     }
 }
@@ -337,8 +340,9 @@ pub struct VulkanContext {
     pipe_gemv_q8_0_dp4a: Option<ComputePipeline>,
     pipe_gemm_q4_k_dp4a: Option<ComputePipeline>,
     pipe_gemm_q5_k_dp4a: Option<ComputePipeline>,
-    desc_sets: [VkDescriptorSet; 6],
-    last_bound: [(VkBuffer, VkBuffer, VkBuffer); 6],
+    pipe_gemm_q6_k_dp4a: Option<ComputePipeline>,
+    desc_sets: [VkDescriptorSet; 7],
+    last_bound: [(VkBuffer, VkBuffer, VkBuffer); 7],
     scratch_a: Option<GpuBuffer>,
     scratch_c: Option<GpuBuffer>,
     weight_cache: LruWeightCache<GpuBuffer>,
@@ -355,7 +359,7 @@ impl Drop for VulkanContext {
         self.scratch_a = None;
         self.scratch_c = None;
         let _ = self.weight_cache.clear();
-        self.last_bound = [(0, 0, 0); 6];
+        self.last_bound = [(0, 0, 0); 7];
         unsafe {
             for p in [
                 Some(&self.pipe_gemm_f32),
@@ -364,6 +368,7 @@ impl Drop for VulkanContext {
                 self.pipe_gemv_q8_0_dp4a.as_ref(),
                 self.pipe_gemm_q4_k_dp4a.as_ref(),
                 self.pipe_gemm_q5_k_dp4a.as_ref(),
+                self.pipe_gemm_q6_k_dp4a.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -681,13 +686,13 @@ impl VulkanContext {
 
             let pool_size = VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptor_count: 18,
+                descriptor_count: 21,
             };
             let dp_info = VkDescriptorPoolCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                 p_next: std::ptr::null(),
                 flags: 0,
-                max_sets: 6,
+                max_sets: 7,
                 pool_size_count: 1,
                 p_pool_sizes: &pool_size,
             };
@@ -748,62 +753,72 @@ impl VulkanContext {
                 std::mem::size_of::<RmsNormPushConstants>() as u32,
             )?;
 
-            let (pipe_gemv_q8_0_dp4a, pipe_gemm_q4_k_dp4a, pipe_gemm_q5_k_dp4a, dp4a_active) =
-                if dp4a_supported {
-                    let q8 = create_compute_pipeline(
-                        device,
-                        &dev_fns,
-                        SPIRV_GEMV_Q8_0_DP4A,
-                        3,
-                        std::mem::size_of::<GemmPushConstants>() as u32,
-                    );
-                    let q4 = create_compute_pipeline(
-                        device,
-                        &dev_fns,
-                        SPIRV_GEMM_Q4_K_DP4A,
-                        3,
-                        std::mem::size_of::<GemmPushConstants>() as u32,
-                    );
-                    let q5 = create_compute_pipeline(
-                        device,
-                        &dev_fns,
-                        SPIRV_GEMM_Q5_K_DP4A,
-                        3,
-                        std::mem::size_of::<GemmPushConstants>() as u32,
-                    );
-                    match (q8, q4, q5) {
-                        (Ok(p8), Ok(p4), Ok(p5)) => (Some(p8), Some(p4), Some(p5), true),
-                        (r8, r4, r5) => {
-                            unsafe {
-                                for p in [r8.ok(), r4.ok(), r5.ok()].into_iter().flatten() {
-                                    (dev_fns.destroy_pipeline)(
-                                        device,
-                                        p.pipeline,
-                                        std::ptr::null(),
-                                    );
-                                    (dev_fns.destroy_pipeline_layout)(
-                                        device,
-                                        p.pipeline_layout,
-                                        std::ptr::null(),
-                                    );
-                                    (dev_fns.destroy_descriptor_set_layout)(
-                                        device,
-                                        p.set_layout,
-                                        std::ptr::null(),
-                                    );
-                                    (dev_fns.destroy_shader_module)(
-                                        device,
-                                        p.shader_module,
-                                        std::ptr::null(),
-                                    );
-                                }
-                            }
-                            (None, None, None, false)
-                        }
+            let (
+                pipe_gemv_q8_0_dp4a,
+                pipe_gemm_q4_k_dp4a,
+                pipe_gemm_q5_k_dp4a,
+                pipe_gemm_q6_k_dp4a,
+                dp4a_active,
+            ) = if dp4a_supported {
+                let q8 = create_compute_pipeline(
+                    device,
+                    &dev_fns,
+                    SPIRV_GEMV_Q8_0_DP4A,
+                    3,
+                    std::mem::size_of::<GemmPushConstants>() as u32,
+                );
+                let q4 = create_compute_pipeline(
+                    device,
+                    &dev_fns,
+                    SPIRV_GEMM_Q4_K_DP4A,
+                    3,
+                    std::mem::size_of::<GemmPushConstants>() as u32,
+                );
+                let q5 = create_compute_pipeline(
+                    device,
+                    &dev_fns,
+                    SPIRV_GEMM_Q5_K_DP4A,
+                    3,
+                    std::mem::size_of::<GemmPushConstants>() as u32,
+                );
+                let q6 = create_compute_pipeline(
+                    device,
+                    &dev_fns,
+                    SPIRV_GEMM_Q6_K_DP4A,
+                    3,
+                    std::mem::size_of::<GemmPushConstants>() as u32,
+                );
+                match (q8, q4, q5, q6) {
+                    (Ok(p8), Ok(p4), Ok(p5), Ok(p6)) => {
+                        (Some(p8), Some(p4), Some(p5), Some(p6), true)
                     }
-                } else {
-                    (None, None, None, false)
-                };
+                    (r8, r4, r5, r6) => {
+                        unsafe {
+                            for p in [r8.ok(), r4.ok(), r5.ok(), r6.ok()].into_iter().flatten() {
+                                (dev_fns.destroy_pipeline)(device, p.pipeline, std::ptr::null());
+                                (dev_fns.destroy_pipeline_layout)(
+                                    device,
+                                    p.pipeline_layout,
+                                    std::ptr::null(),
+                                );
+                                (dev_fns.destroy_descriptor_set_layout)(
+                                    device,
+                                    p.set_layout,
+                                    std::ptr::null(),
+                                );
+                                (dev_fns.destroy_shader_module)(
+                                    device,
+                                    p.shader_module,
+                                    std::ptr::null(),
+                                );
+                            }
+                        }
+                        (None, None, None, None, false)
+                    }
+                }
+            } else {
+                (None, None, None, None, false)
+            };
 
             let mut set_layouts = vec![
                 pipe_gemm_f32.set_layout,
@@ -814,8 +829,9 @@ impl VulkanContext {
                 set_layouts.push(pipe_gemv_q8_0_dp4a.as_ref().unwrap().set_layout);
                 set_layouts.push(pipe_gemm_q4_k_dp4a.as_ref().unwrap().set_layout);
                 set_layouts.push(pipe_gemm_q5_k_dp4a.as_ref().unwrap().set_layout);
+                set_layouts.push(pipe_gemm_q6_k_dp4a.as_ref().unwrap().set_layout);
             }
-            let mut desc_sets = [VK_NULL_HANDLE; 6];
+            let mut desc_sets = [VK_NULL_HANDLE; 7];
             let alloc_info = VkDescriptorSetAllocateInfo {
                 s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                 p_next: std::ptr::null(),
@@ -835,6 +851,7 @@ impl VulkanContext {
                         pipe_gemv_q8_0_dp4a.as_ref(),
                         pipe_gemm_q4_k_dp4a.as_ref(),
                         pipe_gemm_q5_k_dp4a.as_ref(),
+                        pipe_gemm_q6_k_dp4a.as_ref(),
                     ]
                     .into_iter()
                     .flatten()
@@ -885,8 +902,9 @@ impl VulkanContext {
                 pipe_gemv_q8_0_dp4a,
                 pipe_gemm_q4_k_dp4a,
                 pipe_gemm_q5_k_dp4a,
+                pipe_gemm_q6_k_dp4a,
                 desc_sets,
-                last_bound: [(0, 0, 0); 6],
+                last_bound: [(0, 0, 0); 7],
                 scratch_a: None,
                 scratch_c: None,
                 weight_cache: LruWeightCache::new(cache_max_bytes, cache_max_entries),
@@ -1011,6 +1029,10 @@ impl VulkanContext {
                 .pipe_gemm_q5_k_dp4a
                 .as_ref()
                 .expect("DP4A Q5_K pipeline unavailable"),
+            PipelineKind::GemmQ6KDp4a => self
+                .pipe_gemm_q6_k_dp4a
+                .as_ref()
+                .expect("DP4A Q6_K pipeline unavailable"),
         }
     }
 
@@ -1279,6 +1301,7 @@ impl VulkanContext {
             QuantType::Q8_0 if k.is_multiple_of(32) => PipelineKind::GemvQ8_0Dp4a,
             QuantType::Q4_K if k.is_multiple_of(256) => PipelineKind::GemmQ4KDp4a,
             QuantType::Q5_K if k.is_multiple_of(256) => PipelineKind::GemmQ5KDp4a,
+            QuantType::Q6_K if k.is_multiple_of(256) => PipelineKind::GemmQ6KDp4a,
             _ => return Err(format!("Unsupported DP4A quant/shape: {quant:?} k={k}")),
         };
         let buf_a = self.create_storage_buffer(a.len() * 4)?;
@@ -1295,7 +1318,7 @@ impl VulkanContext {
         buf_c.download_f32(m * n)
     }
 
-    /// Live runtime parity self-test verifying `Q8_0`, `Q4_K`, and `Q5_K` DP4A kernels against CPU.
+    /// Live runtime parity self-test verifying `Q8_0`, `Q4_K`, `Q5_K`, and `Q6_K` DP4A kernels against CPU.
     pub fn verify_dp4a_self_test(&mut self) -> Result<Vec<VulkanParityCheck>, String> {
         if !self.dp4a_supported {
             return Ok(Vec::new());
@@ -1305,7 +1328,7 @@ impl VulkanContext {
         let k = 512usize;
         let act = deterministic_vec(m * k, 13);
         let w_f32 = deterministic_vec(n * k, 29);
-        let mut checks = Vec::with_capacity(3);
+        let mut checks = Vec::with_capacity(4);
         type Enc = fn(&[f32]) -> Vec<u8>;
         for (name, qt, enc) in [
             (
@@ -1322,6 +1345,11 @@ impl VulkanContext {
                 "gemm_q5_k_dp4a",
                 QuantType::Q5_K,
                 quantize_row_to_gguf_q5_k as Enc,
+            ),
+            (
+                "gemm_q6_k_dp4a",
+                QuantType::Q6_K,
+                quantize_row_to_gguf_q6_k as Enc,
             ),
         ] {
             let mut w_raw = Vec::new();
@@ -1524,9 +1552,10 @@ impl VulkanContext {
             k: k as u32,
         };
         let groups = match kind {
-            PipelineKind::GemvQ8_0Dp4a | PipelineKind::GemmQ4KDp4a | PipelineKind::GemmQ5KDp4a => {
-                [n as u32, m as u32, 1]
-            }
+            PipelineKind::GemvQ8_0Dp4a
+            | PipelineKind::GemmQ4KDp4a
+            | PipelineKind::GemmQ5KDp4a
+            | PipelineKind::GemmQ6KDp4a => [n as u32, m as u32, 1],
             _ => [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
         };
         self.dispatch_3buf_handles(
@@ -1808,6 +1837,9 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
             QuantType::Q5_K if cols.is_multiple_of(256) && self.ctx.dp4a_supported => {
                 PipelineKind::GemmQ5KDp4a
             }
+            QuantType::Q6_K if cols.is_multiple_of(256) && self.ctx.dp4a_supported => {
+                PipelineKind::GemmQ6KDp4a
+            }
             QuantType::F32 => PipelineKind::GemmF32,
             _ => return None,
         };
@@ -1817,6 +1849,7 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
             }
             PipelineKind::GemmQ4KDp4a => rows.checked_mul(cols / 256)?.checked_mul(144)?,
             PipelineKind::GemmQ5KDp4a => rows.checked_mul(cols / 256)?.checked_mul(176)?,
+            PipelineKind::GemmQ6KDp4a => rows.checked_mul(cols / 256)?.checked_mul(210)?,
             PipelineKind::GemmF32 => rows.checked_mul(cols)?.checked_mul(4)?,
             PipelineKind::RmsNorm => return None,
         };
@@ -2357,6 +2390,7 @@ mod tests {
             ("gemv_q8_0_dp4a", SPIRV_GEMV_Q8_0_DP4A),
             ("gemm_q4_k_dp4a", SPIRV_GEMM_Q4_K_DP4A),
             ("gemm_q5_k_dp4a", SPIRV_GEMM_Q5_K_DP4A),
+            ("gemm_q6_k_dp4a", SPIRV_GEMM_Q6_K_DP4A),
         ] {
             assert!(!bytes.is_empty(), "{name} SPIR-V empty");
             assert_eq!(bytes.len() % 4, 0, "{name} SPIR-V length not multiple of 4");
@@ -2372,7 +2406,7 @@ mod tests {
         };
         if ctx.dp4a_supported {
             let checks = ctx.verify_dp4a_self_test().unwrap();
-            assert_eq!(checks.len(), 3);
+            assert_eq!(checks.len(), 4);
             for c in &checks {
                 eprintln!(
                     "DP4A parity {}: cos={:.6} max_err={:.6} pass={}",

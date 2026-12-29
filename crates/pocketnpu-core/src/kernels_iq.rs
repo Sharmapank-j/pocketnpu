@@ -209,6 +209,18 @@ pub fn vec_dot4_q5_0_q8_0(
     [a[0], a[1], b[0], b[1]]
 }
 
+pub fn vec_dot_q5_0_q8_0_m2(
+    w_raw: &[u8],
+    a0: &[Q8_0ActivationBlock],
+    a1: &[Q8_0ActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    [
+        vec_dot_q5_0_q8_0(w_raw, a0, cols),
+        vec_dot_q5_0_q8_0(w_raw, a1, cols),
+    ]
+}
+
 pub fn vec_dot_q5_0_q8_0_m4(
     w_raw: &[u8],
     a0: &[Q8_0ActivationBlock],
@@ -754,6 +766,18 @@ pub fn vec_dot4_q5_1_q8_0(
     [a[0], a[1], b[0], b[1]]
 }
 
+pub fn vec_dot_q5_1_q8_0_m2(
+    w_raw: &[u8],
+    a0: &[Q8_0ActivationBlock],
+    a1: &[Q8_0ActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    [
+        vec_dot_q5_1_q8_0(w_raw, a0, cols),
+        vec_dot_q5_1_q8_0(w_raw, a1, cols),
+    ]
+}
+
 pub fn vec_dot_q5_1_q8_0_m4(
     w_raw: &[u8],
     a0: &[Q8_0ActivationBlock],
@@ -1249,6 +1273,18 @@ pub fn vec_dot4_iq4_nl_q8_0(
         vec_dot_iq4_nl_q8_0(w1, act, cols),
         vec_dot_iq4_nl_q8_0(w2, act, cols),
         vec_dot_iq4_nl_q8_0(w3, act, cols),
+    ]
+}
+
+pub fn vec_dot_iq4_nl_q8_0_m2(
+    w_raw: &[u8],
+    a0: &[Q8_0ActivationBlock],
+    a1: &[Q8_0ActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    [
+        vec_dot_iq4_nl_q8_0(w_raw, a0, cols),
+        vec_dot_iq4_nl_q8_0(w_raw, a1, cols),
     ]
 }
 
@@ -1853,6 +1889,18 @@ pub fn vec_dot4_q2_k_q8_k(
     ]
 }
 
+pub fn vec_dot_q2_k_q8_k_m2(
+    w_raw: &[u8],
+    a0: &[Q8_KActivationBlock],
+    a1: &[Q8_KActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    [
+        vec_dot_q2_k_q8_k(w_raw, a0, cols),
+        vec_dot_q2_k_q8_k(w_raw, a1, cols),
+    ]
+}
+
 pub fn vec_dot_q2_k_q8_k_m4(
     w_raw: &[u8],
     a0: &[Q8_KActivationBlock],
@@ -2066,6 +2114,18 @@ pub fn vec_dot4_q3_k_q8_k(
         vec_dot_q3_k_q8_k(w1, act, cols),
         vec_dot_q3_k_q8_k(w2, act, cols),
         vec_dot_q3_k_q8_k(w3, act, cols),
+    ]
+}
+
+pub fn vec_dot_q3_k_q8_k_m2(
+    w_raw: &[u8],
+    a0: &[Q8_KActivationBlock],
+    a1: &[Q8_KActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    [
+        vec_dot_q3_k_q8_k(w_raw, a0, cols),
+        vec_dot_q3_k_q8_k(w_raw, a1, cols),
     ]
 }
 

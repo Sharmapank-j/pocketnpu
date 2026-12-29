@@ -858,10 +858,9 @@ impl<'a> TransformerModel<'a> {
             config.vocab_size,
             config.embed_dim,
         )?;
-        // A dense Q8 model already quantizes the weights. Avoid quantizing
-        // activations a second time in its precision path.
-        if config.arch == "qwen2"
-            && lm_head.quant == QuantType::Q8_0
+        // A dense Q8_0 model already quantizes weights across every projection;
+        // avoid quantizing activations a second time regardless of architecture name.
+        if lm_head.quant == QuantType::Q8_0
             && layers.iter().all(|l| {
                 [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]
                     .iter()

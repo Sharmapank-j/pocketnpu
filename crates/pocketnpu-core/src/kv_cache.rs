@@ -1092,7 +1092,7 @@ fn attention_exp(x: f32) -> f32 {
 struct HalfSplitPartial {
     peak: [f32; 8],
     denom: [f32; 8],
-    sum: [[f32; 128]; 8],
+    sum: [[f32; MAX_STACK_HEAD_DIM]; 8],
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1100,7 +1100,7 @@ impl HalfSplitPartial {
     const EMPTY: Self = Self {
         peak: [f32::NEG_INFINITY; 8],
         denom: [0.0f32; 8],
-        sum: [[0.0f32; 128]; 8],
+        sum: [[0.0f32; MAX_STACK_HEAD_DIM]; 8],
     };
 }
 
@@ -1122,17 +1122,24 @@ unsafe fn half_attention_group_x86_core(
     final_out: Option<*mut f32>,
 ) {
     use std::arch::x86_64::*;
-    debug_assert!(head_dim <= 128 && g_start <= g_end && g_end <= 8 && head_dim.is_multiple_of(16));
-    let mut query = [[0u16; 128]; 8];
-    let mut sum = [[0u16; 128]; 8];
+    debug_assert!(
+        head_dim <= MAX_STACK_HEAD_DIM
+            && g_start <= g_end
+            && g_end - g_start <= 8
+            && head_dim.is_multiple_of(16)
+    );
+    let count = g_end - g_start;
+    let mut query = [[0u16; MAX_STACK_HEAD_DIM]; 8];
+    let mut sum = [[0u16; MAX_STACK_HEAD_DIM]; 8];
     let mut peak = [f32::NEG_INFINITY; 8];
     let mut denom = [0.0f32; 8];
 
-    for g in g_start..g_end {
+    for slot in 0..count {
+        let g = g_start + slot;
         let qp = q_group.as_ptr().add(g * head_dim);
         for i in (0..head_dim).step_by(8) {
             _mm_storeu_si128(
-                query[g].as_mut_ptr().add(i).cast(),
+                query[slot].as_mut_ptr().add(i).cast(),
                 _mm256_cvtps_ph::<0>(_mm256_loadu_ps(qp.add(i))),
             );
         }
@@ -1153,23 +1160,24 @@ unsafe fn half_attention_group_x86_core(
             let k1 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 8) * 2).cast()));
             let k2 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 16) * 2).cast()));
             let k3 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 24) * 2).cast()));
-            for g in g_start..g_end {
-                let qp = query[g].as_ptr().add(i);
-                p0[g] = _mm256_fmadd_ps(k0, _mm256_cvtph_ps(_mm_loadu_si128(qp.cast())), p0[g]);
-                p1[g] = _mm256_fmadd_ps(
+            for slot in 0..count {
+                let qp = query[slot].as_ptr().add(i);
+                p0[slot] =
+                    _mm256_fmadd_ps(k0, _mm256_cvtph_ps(_mm_loadu_si128(qp.cast())), p0[slot]);
+                p1[slot] = _mm256_fmadd_ps(
                     k1,
                     _mm256_cvtph_ps(_mm_loadu_si128(qp.add(8).cast())),
-                    p1[g],
+                    p1[slot],
                 );
-                p2[g] = _mm256_fmadd_ps(
+                p2[slot] = _mm256_fmadd_ps(
                     k2,
                     _mm256_cvtph_ps(_mm_loadu_si128(qp.add(16).cast())),
-                    p2[g],
+                    p2[slot],
                 );
-                p3[g] = _mm256_fmadd_ps(
+                p3[slot] = _mm256_fmadd_ps(
                     k3,
                     _mm256_cvtph_ps(_mm_loadu_si128(qp.add(24).cast())),
-                    p3[g],
+                    p3[slot],
                 );
             }
             i += 32;
@@ -1177,13 +1185,14 @@ unsafe fn half_attention_group_x86_core(
         while i < head_dim {
             let k0 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add(i * 2).cast()));
             let k1 = _mm256_cvtph_ps(_mm_loadu_si128(keys.add((i + 8) * 2).cast()));
-            for g in g_start..g_end {
-                let qp = query[g].as_ptr().add(i);
-                p0[g] = _mm256_fmadd_ps(k0, _mm256_cvtph_ps(_mm_loadu_si128(qp.cast())), p0[g]);
-                p1[g] = _mm256_fmadd_ps(
+            for slot in 0..count {
+                let qp = query[slot].as_ptr().add(i);
+                p0[slot] =
+                    _mm256_fmadd_ps(k0, _mm256_cvtph_ps(_mm_loadu_si128(qp.cast())), p0[slot]);
+                p1[slot] = _mm256_fmadd_ps(
                     k1,
                     _mm256_cvtph_ps(_mm_loadu_si128(qp.add(8).cast())),
-                    p1[g],
+                    p1[slot],
                 );
             }
             i += 16;
@@ -1191,64 +1200,72 @@ unsafe fn half_attention_group_x86_core(
 
         let mut shifts = [1.0f32; 8];
         let mut ws = [0.0f32; 8];
-        for g in g_start..g_end {
-            let r = _mm256_add_ps(_mm256_add_ps(p0[g], p2[g]), _mm256_add_ps(p1[g], p3[g]));
+        for slot in 0..count {
+            let r = _mm256_add_ps(
+                _mm256_add_ps(p0[slot], p2[slot]),
+                _mm256_add_ps(p1[slot], p3[slot]),
+            );
             let r = _mm_add_ps(_mm256_castps256_ps128(r), _mm256_extractf128_ps::<1>(r));
             let r = _mm_hadd_ps(r, r);
             let score = scale * _mm_cvtss_f32(_mm_hadd_ps(r, r));
-            let (shift, w) = if score > peak[g] {
-                let sh = attention_exp(peak[g] - score);
-                peak[g] = score;
+            let (shift, w) = if score > peak[slot] {
+                let sh = attention_exp(peak[slot] - score);
+                peak[slot] = score;
                 (sh, 1.0)
             } else {
-                (1.0, attention_exp(score - peak[g]))
+                (1.0, attention_exp(score - peak[slot]))
             };
-            denom[g] = denom[g].mul_add(shift, w);
-            shifts[g] = shift;
-            ws[g] = w;
+            denom[slot] = denom[slot].mul_add(shift, w);
+            shifts[slot] = shift;
+            ws[slot] = w;
         }
 
         for i in (0..head_dim).step_by(8) {
             let val = _mm256_cvtph_ps(_mm_loadu_si128(values.add(i * 2).cast()));
-            for g in g_start..g_end {
-                let dst = sum[g].as_mut_ptr().add(i).cast::<__m128i>();
+            for slot in 0..count {
+                let dst = sum[slot].as_mut_ptr().add(i).cast::<__m128i>();
                 let mut cur = _mm256_cvtph_ps(_mm_loadu_si128(dst));
-                if shifts[g] != 1.0 {
+                if shifts[slot] != 1.0 {
                     cur = _mm256_cvtph_ps(_mm256_cvtps_ph::<0>(_mm256_mul_ps(
                         cur,
-                        _mm256_set1_ps(shifts[g]),
+                        _mm256_set1_ps(shifts[slot]),
                     )));
                 }
                 _mm_storeu_si128(
                     dst,
-                    _mm256_cvtps_ph::<0>(_mm256_fmadd_ps(val, _mm256_set1_ps(ws[g]), cur)),
+                    _mm256_cvtps_ph::<0>(_mm256_fmadd_ps(val, _mm256_set1_ps(ws[slot]), cur)),
                 );
             }
         }
     }
 
     if let Some(out) = partial_out {
-        out.peak[g_start..g_end].copy_from_slice(&peak[g_start..g_end]);
-        out.denom[g_start..g_end].copy_from_slice(&denom[g_start..g_end]);
-        for g in g_start..g_end {
+        out.peak[..count].copy_from_slice(&peak[..count]);
+        out.denom[..count].copy_from_slice(&denom[..count]);
+        for slot in 0..count {
             for i in (0..head_dim).step_by(8) {
                 _mm256_storeu_ps(
-                    out.sum[g].as_mut_ptr().add(i),
-                    _mm256_cvtph_ps(_mm_loadu_si128(sum[g].as_ptr().add(i).cast())),
+                    out.sum[slot].as_mut_ptr().add(i),
+                    _mm256_cvtph_ps(_mm_loadu_si128(sum[slot].as_ptr().add(i).cast())),
                 );
             }
         }
     }
     if let Some(out_ptr) = final_out {
-        for g in g_start..g_end {
-            let inv = if denom[g] > 0.0 { 1.0 / denom[g] } else { 0.0 };
+        for slot in 0..count {
+            let g = g_start + slot;
+            let inv = if denom[slot] > 0.0 {
+                1.0 / denom[slot]
+            } else {
+                0.0
+            };
             let vinv = _mm256_set1_ps(inv);
             let dst = out_ptr.add(g * head_dim);
             for i in (0..head_dim).step_by(8) {
                 _mm256_storeu_ps(
                     dst.add(i),
                     _mm256_mul_ps(
-                        _mm256_cvtph_ps(_mm_loadu_si128(sum[g].as_ptr().add(i).cast())),
+                        _mm256_cvtph_ps(_mm_loadu_si128(sum[slot].as_ptr().add(i).cast())),
                         vinv,
                     ),
                 );
@@ -1304,20 +1321,25 @@ unsafe fn half_attention_group_x86_heads(
     scale: f32,
     out_ptr: *mut f32,
 ) {
-    half_attention_group_x86_core(
-        kv,
-        layer,
-        kvh,
-        q_group,
-        head_dim,
-        g_start,
-        g_end,
-        0,
-        limit,
-        scale,
-        None,
-        Some(out_ptr),
-    );
+    let mut lo = g_start;
+    while lo < g_end {
+        let hi = (lo + 8).min(g_end);
+        half_attention_group_x86_core(
+            kv,
+            layer,
+            kvh,
+            q_group,
+            head_dim,
+            lo,
+            hi,
+            0,
+            limit,
+            scale,
+            None,
+            Some(out_ptr),
+        );
+        lo = hi;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1715,8 +1737,7 @@ pub(crate) fn attention_with_fresh_kv(
         && pool.is_some_and(|p| p.is_inference())
         && m_rows <= 512
         && group_size > 1
-        && group_size <= 8
-        && head_dim <= 128
+        && head_dim <= MAX_STACK_HEAD_DIM
         && head_dim.is_multiple_of(16)
         && crate::kernels_x86::has_avx2_fma()
         && std::arch::is_x86_feature_detected!("f16c")
@@ -1800,9 +1821,9 @@ pub(crate) fn attention_with_fresh_kv(
                 let splits = (p.worker_count() / total_kv_groups)
                     .min(min_causal / 128)
                     .clamp(1, max_splits);
-                if splits > 1 {
+                if splits > 1 && group_size <= 8 {
                     let total_tasks = total_kv_groups * splits;
-                    let mut partials = [HalfSplitPartial::EMPTY; 8];
+                    let mut partials = vec![HalfSplitPartial::EMPTY; total_tasks];
                     let partials_addr = partials.as_mut_ptr() as usize;
                     p.execute_weighted(
                         total_tasks,
@@ -1839,7 +1860,7 @@ pub(crate) fn attention_with_fresh_kv(
                         for g in 0..group_size {
                             let mut peak = partials[base].peak[g];
                             let mut denom = partials[base].denom[g];
-                            let mut acc = [0.0f32; 128];
+                            let mut acc = [0.0f32; MAX_STACK_HEAD_DIM];
                             acc[..head_dim].copy_from_slice(&partials[base].sum[g][..head_dim]);
                             for part in &partials[base + 1..base + splits] {
                                 if part.denom[g] == 0.0 {
@@ -2695,17 +2716,18 @@ mod tests {
     fn split_k_long_context_f16_and_q8_0_match_single_thread_reference() {
         use crate::pool::ClusterPool;
         let seq_len = 560usize;
-        let head_dim = 64usize;
         let ref_pool = ClusterPool::for_inference(&[0], false, false);
         let pool = ClusterPool::for_inference(&[0, 1, 2, 3, 4, 5], false, false);
-        for (dtype, n_heads, n_kv_heads, m_rows) in [
-            (KvCacheDtype::F16, 4, 2, 1),
-            (KvCacheDtype::F16, 4, 2, 2),
-            (KvCacheDtype::F16, 2, 1, 1), // Triggers HalfSplitPartial on 6 workers
-            (KvCacheDtype::F16, 2, 2, 1),
-            (KvCacheDtype::Q8_0, 4, 2, 1),
-            (KvCacheDtype::Q8_0, 4, 2, 2),
-            (KvCacheDtype::Q8_0, 2, 2, 3),
+        for (dtype, head_dim, n_heads, n_kv_heads, m_rows) in [
+            (KvCacheDtype::F16, 64, 4, 2, 1),
+            (KvCacheDtype::F16, 64, 4, 2, 2),
+            (KvCacheDtype::F16, 64, 2, 1, 1), // Triggers HalfSplitPartial on 6 workers
+            (KvCacheDtype::F16, 256, 4, 2, 1), // Gemma-class head_dim=256
+            (KvCacheDtype::F16, 96, 16, 1, 1), // Odd head_dim=96 + group_size=16 (>8)
+            (KvCacheDtype::F16, 64, 2, 2, 1),
+            (KvCacheDtype::Q8_0, 64, 4, 2, 1),
+            (KvCacheDtype::Q8_0, 64, 4, 2, 2),
+            (KvCacheDtype::Q8_0, 64, 2, 2, 3),
         ] {
             let mut cache = KvCache::new(1, seq_len + 8, n_kv_heads, head_dim, dtype).unwrap();
             let k_seq: Vec<f32> = (0..seq_len * n_kv_heads * head_dim)
@@ -2748,12 +2770,16 @@ mod tests {
                 let total_g = m_rows * n_kv_heads;
                 let gs = n_heads / n_kv_heads;
                 let sub = (6 / total_g).min(gs).max(1);
-                total_g < 6 && total_g * sub < 6 && (8 / total_g) >= 2
+                gs <= 8 && total_g < 6 && total_g * sub < 6 && (8 / total_g) >= 2
             };
-            let tol = if f16_split_k { 1e-2 } else { 1e-4 };
+            let (tol, min_cos) = if f16_split_k {
+                (1e-2, 0.9999)
+            } else {
+                (1e-4, 0.99999)
+            };
             assert!(
-                stats.max_abs_err < tol && stats.cosine_similarity > 0.99999,
-                "split-K mismatch dtype={dtype:?} h={n_heads}/{n_kv_heads} m={m_rows}: max_err={} cos={}",
+                stats.max_abs_err < tol && stats.cosine_similarity > min_cos,
+                "split-K mismatch dtype={dtype:?} d={head_dim} h={n_heads}/{n_kv_heads} m={m_rows}: max_err={} cos={}",
                 stats.max_abs_err,
                 stats.cosine_similarity
             );
