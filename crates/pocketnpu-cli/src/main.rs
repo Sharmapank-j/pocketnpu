@@ -1440,6 +1440,8 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
     let mut mtp_policy = MtpPolicy::Auto;
     let mut mtp_overridden = false;
     let mut enable_thinking = true;
+    let mut effort_override: Option<serve::ReasoningEffort> = None;
+    let mut max_tokens_overridden = false;
     let mut offline_only = false;
     let mut self_test = false;
     let mut use_pack = false;
@@ -1478,9 +1480,10 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
             "--show-special" => show_special = true,
             "--json" => json = true,
             "--model" | "--pack" | "--mmproj" | "--mtp" | "--ple" | "--exp-store"
-            | "--cache-dir" | "--profile" | "--mtp-policy" | "--prompt" | "--prompt-file"
-            | "--image" | "--system" | "--max-tokens" | "--ctx" | "--context-len" | "--kv"
-            | "--temp" | "--top-k" | "--top-p" | "--repeat-penalty" | "--seed" | "--temp-dir" => {
+            | "--cache-dir" | "--profile" | "--mtp-policy" | "--effort" | "--prompt"
+            | "--prompt-file" | "--image" | "--system" | "--max-tokens" | "--ctx"
+            | "--context-len" | "--kv" | "--temp" | "--top-k" | "--top-p" | "--repeat-penalty"
+            | "--seed" | "--temp-dir" => {
                 i += 1;
                 let Some(val) = args.get(i) else {
                     eprintln!("Missing value for flag: {flag}");
@@ -1540,8 +1543,23 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
                     },
                     "--system" => system = Some(val.clone()),
                     "--temp-dir" => temp_dir = Some(PathBuf::from(val)),
+                    "--effort" => match serve::ReasoningEffort::parse(val) {
+                        Some(e) => {
+                            effort_override = Some(e);
+                            enable_thinking = e.enable_thinking();
+                        }
+                        None => {
+                            eprintln!(
+                                "Invalid --effort '{val}' (expected off | low | high | xhigh)"
+                            );
+                            return ExitCode::from(2);
+                        }
+                    },
                     "--max-tokens" => match val.parse::<usize>() {
-                        Ok(v) if v > 0 => max_tokens = v,
+                        Ok(v) if v > 0 => {
+                            max_tokens = v;
+                            max_tokens_overridden = true;
+                        }
                         _ => {
                             eprintln!("Invalid --max-tokens: {val}");
                             return ExitCode::from(2);
@@ -1743,6 +1761,23 @@ fn run_generate_cmd(args: &[String]) -> ExitCode {
                 default_prompt.to_string()
             }
         });
+        if let Some(rest) = user_prompt.trim().strip_prefix("/effort ") {
+            let level = rest.split_whitespace().next().unwrap_or("");
+            if let Some(parsed) = serve::ReasoningEffort::parse(level) {
+                effort_override = Some(parsed);
+                // Preserve KV prefixes: update thinking mode without resetting cache.
+                session.cfg.enable_thinking = parsed.enable_thinking();
+                let rem = rest[level.len()..].trim().to_string();
+                if !rem.is_empty() {
+                    user_prompt = rem;
+                }
+            }
+        }
+        if let Some(e) = effort_override {
+            if !max_tokens_overridden {
+                max_tokens = e.default_max_tokens(max_tokens);
+            }
+        }
         if let Some(ref ipath) = image_path {
             if session.bundle.mmproj().is_some() {
                 match image_input::read_rgb_image(ipath) {
@@ -1990,6 +2025,7 @@ fn print_run_usage() {
            --profile <NAME>       max-performance | balanced | battery-saver | low-ram | ultra-low-ram | storage-streaming | offline-only | cloud-assisted\n\
            --mtp-policy <MODE>    auto | enable | disable (default: auto)\n\
            --no-thinking          Disable Qwen4 <think> reasoning tags\n\
+           --effort <LEVEL>       off | low | high | xhigh (KV-preserving thinking mode)\n\
            --offline              Force offline-only mode (deny remote fetches)\n\
            --pack <PATH>          Optional .pnpu-pack sidecar (auto-detects <model>.pnpu-pack)\n\
            --self-test            Run offline Qwen2 synthetic GGUF end-to-end streaming self-test\n\
