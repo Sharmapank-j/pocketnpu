@@ -1972,4 +1972,101 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn speculative_batch_m2_to_m4_matches_sequential_with_partial_accept_and_q8_0_kv() {
+        let dir = std::env::temp_dir().join("pnpu_mtp_m2_m4_q8_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (trunk_p, mtp_p) = build_trunk_and_mtp_files(&dir, false, true);
+        let bundle = Arc::new(
+            ModelBundle::discover_and_validate(&BundleInputSpec {
+                model_inputs: vec![trunk_p.to_string_lossy().into_owned()],
+                mtp_input: mtp_p.map(|p| p.to_string_lossy().into_owned()),
+                discover_siblings: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let trunk = HybridMoeModel::load_from_bundle(
+            Arc::clone(&bundle),
+            ExpertCacheConfig::default(),
+            None,
+            OutOfCoreMemoryMode::HybridResidentTrunk,
+        )
+        .unwrap();
+        let mtp =
+            MtpDraftModel::open_from_trunk(&trunk, ExpertCacheConfig::default(), false).unwrap();
+        let prompt = [2usize, 5, 9, 14, 21];
+
+        for kv_dtype in [KvCacheDtype::F16, KvCacheDtype::Q8_0] {
+            let mut st_base = trunk.new_state(32, kv_dtype).unwrap();
+            let mut ctl_off = MtpController::new(
+                MtpPolicy::ForceDisable,
+                evaluate_mtp_policy(
+                    &bundle,
+                    OutOfCoreMemoryMode::HybridResidentTrunk,
+                    16384,
+                    MtpPolicy::ForceDisable,
+                ),
+                0,
+            );
+            let base = generate_speculative_greedy(
+                &trunk,
+                &mut st_base,
+                &prompt,
+                10,
+                None,
+                None,
+                &mut ctl_off,
+                ThermalRegime::Normal,
+                None,
+                None,
+                || false,
+            )
+            .unwrap();
+            assert_eq!(base.generated_tokens.len(), 10);
+
+            // draft_k = 1, 2, 3 exercises verify batch sizes M = 2, 3, 4 and rollback commits.
+            for draft_k in [1usize, 2, 3] {
+                let mut st_spec = trunk.new_state(32, kv_dtype).unwrap();
+                let mut mtp_st = mtp.new_state(32, kv_dtype).unwrap();
+                let mut ctl_on = MtpController::new(
+                    MtpPolicy::ForceEnable,
+                    evaluate_mtp_policy(
+                        &bundle,
+                        OutOfCoreMemoryMode::HybridResidentTrunk,
+                        16384,
+                        MtpPolicy::ForceEnable,
+                    ),
+                    draft_k,
+                );
+                let spec = generate_speculative_greedy(
+                    &trunk,
+                    &mut st_spec,
+                    &prompt,
+                    10,
+                    None,
+                    Some((&mtp, &mut mtp_st)),
+                    &mut ctl_on,
+                    ThermalRegime::Normal,
+                    None,
+                    None,
+                    || false,
+                )
+                .unwrap();
+                assert_eq!(
+                    spec.generated_tokens, base.generated_tokens,
+                    "MTP parity mismatch for kv={kv_dtype:?} draft_k={draft_k}"
+                );
+                assert!(
+                    ctl_on.verification_rounds > 0,
+                    "expected speculative rounds for draft_k={draft_k}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

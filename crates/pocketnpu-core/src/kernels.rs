@@ -1527,6 +1527,25 @@ pub fn vec_dot2_q8_0_q8_0(
     ]
 }
 
+/// 2-token batched `Q8_0 × Q8_0` dot product amortizing weight loads across speculative tokens.
+pub fn vec_dot_q8_0_q8_0_m2(
+    w_raw: &[u8],
+    a0: &[Q8_0ActivationBlock],
+    a1: &[Q8_0ActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { vec_dot_q8_0_q8_0_mn_dotprod(w_raw, [a0, a1], cols) };
+        }
+    }
+    [
+        vec_dot_q8_0_q8_0(w_raw, a0, cols),
+        vec_dot_q8_0_q8_0(w_raw, a1, cols),
+    ]
+}
+
 /// 4-token batched `Q8_0 × Q8_0` dot product amortizing weight loads across prefill tokens.
 pub fn vec_dot_q8_0_q8_0_m4(
     w_raw: &[u8],
@@ -1539,7 +1558,7 @@ pub fn vec_dot_q8_0_q8_0_m4(
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { vec_dot_q8_0_q8_0_m4_dotprod(w_raw, a0, a1, a2, a3, cols) };
+            return unsafe { vec_dot_q8_0_q8_0_mn_dotprod(w_raw, [a0, a1, a2, a3], cols) };
         }
     }
     [
@@ -2027,17 +2046,15 @@ unsafe fn vec_dot2_q8_0_q8_0_dotprod(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-unsafe fn vec_dot_q8_0_q8_0_m4_dotprod(
+#[allow(clippy::needless_range_loop)]
+unsafe fn vec_dot_q8_0_q8_0_mn_dotprod<const M: usize>(
     w_raw: &[u8],
-    a0: &[Q8_0ActivationBlock],
-    a1: &[Q8_0ActivationBlock],
-    a2: &[Q8_0ActivationBlock],
-    a3: &[Q8_0ActivationBlock],
+    acts: [&[Q8_0ActivationBlock]; M],
     cols: usize,
-) -> [f32; 4] {
+) -> [f32; M] {
     use core::arch::aarch64::*;
     let nb = cols.div_ceil(32);
-    let mut s = [0.0f32; 4];
+    let mut s = [0.0f32; M];
     let wp = w_raw.as_ptr();
     for b in 0..nb {
         let blk_ptr = wp.add(b * 34);
@@ -2048,15 +2065,15 @@ unsafe fn vec_dot_q8_0_q8_0_m4_dotprod(
         let qp = blk_ptr.add(2).cast::<i8>();
         let vw0 = vld1q_s8(qp);
         let vw1 = vld1q_s8(qp.add(16));
-        let acts = [&a0[b], &a1[b], &a2[b], &a3[b]];
-        for t in 0..4 {
-            let ap = acts[t].qs.as_ptr();
+        for t in 0..M {
+            let a = &acts[t][b];
+            let ap = a.qs.as_ptr();
             let acc = vdotq_s32(
                 vdotq_s32(vdupq_n_s32(0), vw0, vld1q_s8(ap)),
                 vw1,
                 vld1q_s8(ap.add(16)),
             );
-            s[t] += d_w * acts[t].d * (vaddvq_s32(acc) as f32);
+            s[t] += d_w * a.d * (vaddvq_s32(acc) as f32);
         }
     }
     s
@@ -2127,6 +2144,25 @@ pub fn vec_dot2_q4_0_q8_0(
     ]
 }
 
+/// 2-token batched `Q4_0 × Q8_0` dot product amortizing nibble unpacking across speculative tokens.
+pub fn vec_dot_q4_0_q8_0_m2(
+    w_raw: &[u8],
+    a0: &[Q8_0ActivationBlock],
+    a1: &[Q8_0ActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { vec_dot_q4_0_q8_0_mn_dotprod(w_raw, [a0, a1], cols) };
+        }
+    }
+    [
+        vec_dot_q4_0_q8_0(w_raw, a0, cols),
+        vec_dot_q4_0_q8_0(w_raw, a1, cols),
+    ]
+}
+
 /// 4-token batched `Q4_0 × Q8_0` dot product amortizing nibble unpacking across prefill tokens.
 pub fn vec_dot_q4_0_q8_0_m4(
     w_raw: &[u8],
@@ -2139,7 +2175,7 @@ pub fn vec_dot_q4_0_q8_0_m4(
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { vec_dot_q4_0_q8_0_m4_dotprod(w_raw, a0, a1, a2, a3, cols) };
+            return unsafe { vec_dot_q4_0_q8_0_mn_dotprod(w_raw, [a0, a1, a2, a3], cols) };
         }
     }
     [
@@ -2397,17 +2433,15 @@ unsafe fn vec_dot2_q4_0_q8_0_dotprod(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-unsafe fn vec_dot_q4_0_q8_0_m4_dotprod(
+#[allow(clippy::needless_range_loop)]
+unsafe fn vec_dot_q4_0_q8_0_mn_dotprod<const M: usize>(
     w_raw: &[u8],
-    a0: &[Q8_0ActivationBlock],
-    a1: &[Q8_0ActivationBlock],
-    a2: &[Q8_0ActivationBlock],
-    a3: &[Q8_0ActivationBlock],
+    acts: [&[Q8_0ActivationBlock]; M],
     cols: usize,
-) -> [f32; 4] {
+) -> [f32; M] {
     use core::arch::aarch64::*;
     let nb = cols.div_ceil(32);
-    let mut s = [0.0f32; 4];
+    let mut s = [0.0f32; M];
     let wp = w_raw.as_ptr();
     let mask0f = vdupq_n_u8(0x0F);
     let bias8 = vdupq_n_s8(8);
@@ -2420,15 +2454,15 @@ unsafe fn vec_dot_q4_0_q8_0_m4_dotprod(
         let raw = vld1q_u8(blk_ptr.add(2));
         let lo = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(raw, mask0f)), bias8);
         let hi = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8::<4>(raw)), bias8);
-        let acts = [&a0[b], &a1[b], &a2[b], &a3[b]];
-        for t in 0..4 {
-            let ap = acts[t].qs.as_ptr();
+        for t in 0..M {
+            let a = &acts[t][b];
+            let ap = a.qs.as_ptr();
             let acc = vdotq_s32(
                 vdotq_s32(vdupq_n_s32(0), lo, vld1q_s8(ap)),
                 hi,
                 vld1q_s8(ap.add(16)),
             );
-            s[t] += d_w * acts[t].d * (vaddvq_s32(acc) as f32);
+            s[t] += d_w * a.d * (vaddvq_s32(acc) as f32);
         }
     }
     s
@@ -2501,6 +2535,29 @@ pub fn vec_dot2_q4_k_q8_k(
     ]
 }
 
+/// 2-token batched `Q4_K × Q8_K` dot product amortizing scale & nibble unpacking across tokens.
+pub fn vec_dot_q4_k_q8_k_m2(
+    w_raw: &[u8],
+    a0: &[Q8_KActivationBlock],
+    a1: &[Q8_KActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { vec_dot_q4_k_q8_k_mn_dotprod(w_raw, [a0, a1], cols) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { crate::kernels_x86::dot_q4_batch(w_raw, [a0, a1], cols) };
+    }
+    [
+        vec_dot_q4_k_q8_k(w_raw, a0, cols),
+        vec_dot_q4_k_q8_k(w_raw, a1, cols),
+    ]
+}
+
 /// 4-token batched `Q4_K × Q8_K` dot product amortizing scale & nibble unpacking across tokens.
 pub fn vec_dot_q4_k_q8_k_m4(
     w_raw: &[u8],
@@ -2513,8 +2570,12 @@ pub fn vec_dot_q4_k_q8_k_m4(
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { vec_dot_q4_k_q8_k_m4_dotprod(w_raw, a0, a1, a2, a3, cols) };
+            return unsafe { vec_dot_q4_k_q8_k_mn_dotprod(w_raw, [a0, a1, a2, a3], cols) };
         }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { crate::kernels_x86::dot_q4_batch(w_raw, [a0, a1, a2, a3], cols) };
     }
     [
         vec_dot_q4_k_q8_k(w_raw, a0, cols),
@@ -3037,17 +3098,14 @@ unsafe fn vec_dot2_q4_k_q8_k_dotprod(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-unsafe fn vec_dot_q4_k_q8_k_m4_dotprod(
+unsafe fn vec_dot_q4_k_q8_k_mn_dotprod<const M: usize>(
     w_raw: &[u8],
-    a0: &[Q8_KActivationBlock],
-    a1: &[Q8_KActivationBlock],
-    a2: &[Q8_KActivationBlock],
-    a3: &[Q8_KActivationBlock],
+    acts: [&[Q8_KActivationBlock]; M],
     cols: usize,
-) -> [f32; 4] {
+) -> [f32; M] {
     use core::arch::aarch64::*;
     let nb = cols.div_ceil(256);
-    let mut sumf = [0.0f32; 4];
+    let mut sumf = [0.0f32; M];
     let wp = w_raw.as_ptr();
     let mask0f = vdupq_n_u8(0x0F);
 
@@ -3062,17 +3120,16 @@ unsafe fn vec_dot_q4_k_q8_k_m4_dotprod(
         let sc_hi = vmovl_high_s16(scales);
         let mn_lo = vmovl_s16(vget_low_s16(mins));
         let mn_hi = vmovl_high_s16(mins);
-        let acts = [&a0[b], &a1[b], &a2[b], &a3[b]];
-        let mut min_sums = [0i32; 4];
-        for t in 0..4 {
-            let sums = acts[t].bsums.as_ptr();
+        let mut min_sums = [0i32; M];
+        for t in 0..M {
+            let sums = acts[t][b].bsums.as_ptr();
             let sums_lo = vpaddq_s32(vld1q_s32(sums), vld1q_s32(sums.add(4)));
             let sums_hi = vpaddq_s32(vld1q_s32(sums.add(8)), vld1q_s32(sums.add(12)));
             min_sums[t] = vaddvq_s32(vmlaq_s32(vmulq_s32(sums_lo, mn_lo), sums_hi, mn_hi));
         }
 
         let qp = blk_ptr.add(16);
-        let mut cd = [[vdupq_n_s32(0); 4]; 4];
+        let mut cd = [[vdupq_n_s32(0); M]; 4];
         for (chunk, chunk_slot) in cd.iter_mut().enumerate() {
             let cq = qp.add(chunk * 32);
             let q0 = vld1q_u8(cq);
@@ -3081,8 +3138,8 @@ unsafe fn vec_dot_q4_k_q8_k_m4_dotprod(
             let lo1 = vreinterpretq_s8_u8(vandq_u8(q1, mask0f));
             let hi0 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q0));
             let hi1 = vreinterpretq_s8_u8(vshrq_n_u8::<4>(q1));
-            for t in 0..4 {
-                let ca = acts[t].qs.as_ptr().add(chunk * 64);
+            for t in 0..M {
+                let ca = acts[t][b].qs.as_ptr().add(chunk * 64);
                 let acc_lo = vdotq_s32(
                     vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(ca)),
                     lo1,
@@ -3096,14 +3153,14 @@ unsafe fn vec_dot_q4_k_q8_k_m4_dotprod(
                 chunk_slot[t] = vpaddq_s32(acc_lo, acc_hi);
             }
         }
-        for t in 0..4 {
+        for t in 0..M {
             let dots = vmlaq_s32(
                 vmulq_s32(vpaddq_s32(cd[0][t], cd[1][t]), sc_lo),
                 vpaddq_s32(cd[2][t], cd[3][t]),
                 sc_hi,
             );
-            sumf[t] += d_w * acts[t].d * (vaddvq_s32(dots) as f32)
-                - dmin_w * acts[t].d * (min_sums[t] as f32);
+            sumf[t] += d_w * acts[t][b].d * (vaddvq_s32(dots) as f32)
+                - dmin_w * acts[t][b].d * (min_sums[t] as f32);
         }
     }
     sumf
@@ -3208,6 +3265,29 @@ pub fn vec_dot2_q5_k_q8_k(
     ]
 }
 
+/// 2-token batched `Q5_K × Q8_K` dot product amortizing scale & bit unpacking across tokens.
+pub fn vec_dot_q5_k_q8_k_m2(
+    w_raw: &[u8],
+    a0: &[Q8_KActivationBlock],
+    a1: &[Q8_KActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { vec_dot_q5_k_q8_k_mn_dotprod(w_raw, [a0, a1], cols) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { crate::kernels_x86::dot_q5_batch(w_raw, [a0, a1], cols) };
+    }
+    [
+        vec_dot_q5_k_q8_k(w_raw, a0, cols),
+        vec_dot_q5_k_q8_k(w_raw, a1, cols),
+    ]
+}
+
 /// 4-token batched `Q5_K × Q8_K` dot product amortizing scale & bit unpacking across tokens.
 pub fn vec_dot_q5_k_q8_k_m4(
     w_raw: &[u8],
@@ -3220,7 +3300,7 @@ pub fn vec_dot_q5_k_q8_k_m4(
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { vec_dot_q5_k_q8_k_m4_dotprod(w_raw, a0, a1, a2, a3, cols) };
+            return unsafe { vec_dot_q5_k_q8_k_mn_dotprod(w_raw, [a0, a1, a2, a3], cols) };
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -3681,17 +3761,14 @@ unsafe fn vec_dot4_q5_k_q8_k_dotprod(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-unsafe fn vec_dot_q5_k_q8_k_m4_dotprod(
+unsafe fn vec_dot_q5_k_q8_k_mn_dotprod<const M: usize>(
     w_raw: &[u8],
-    a0: &[Q8_KActivationBlock],
-    a1: &[Q8_KActivationBlock],
-    a2: &[Q8_KActivationBlock],
-    a3: &[Q8_KActivationBlock],
+    acts: [&[Q8_KActivationBlock]; M],
     cols: usize,
-) -> [f32; 4] {
+) -> [f32; M] {
     use core::arch::aarch64::*;
     let nb = cols.div_ceil(256);
-    let mut sumf = [0.0f32; 4];
+    let mut sumf = [0.0f32; M];
     let mask0f = vdupq_n_u8(15);
     let v16 = vdupq_n_u8(16);
     let wp = w_raw.as_ptr();
@@ -3706,10 +3783,9 @@ unsafe fn vec_dot_q5_k_q8_k_m4_dotprod(
         let sc_hi = vmovl_high_s16(scales);
         let mn_lo = vmovl_s16(vget_low_s16(mins));
         let mn_hi = vmovl_high_s16(mins);
-        let acts = [&a0[b], &a1[b], &a2[b], &a3[b]];
-        let mut min_sums = [0i32; 4];
-        for t in 0..4 {
-            let sums = acts[t].bsums.as_ptr();
+        let mut min_sums = [0i32; M];
+        for t in 0..M {
+            let sums = acts[t][b].bsums.as_ptr();
             let sums_lo = vpaddq_s32(vld1q_s32(sums), vld1q_s32(sums.add(4)));
             let sums_hi = vpaddq_s32(vld1q_s32(sums.add(8)), vld1q_s32(sums.add(12)));
             min_sums[t] = vaddvq_s32(vmlaq_s32(vmulq_s32(sums_lo, mn_lo), sums_hi, mn_hi));
@@ -3717,14 +3793,14 @@ unsafe fn vec_dot_q5_k_q8_k_m4_dotprod(
 
         let hi0 = vld1q_u8(bp.add(16));
         let hi1 = vld1q_u8(bp.add(32));
-        let mut c0 = [vdupq_n_s32(0); 4];
-        let mut scaled = [vdupq_n_s32(0); 4];
-        macro_rules! group_m4 {
+        let mut c0 = [vdupq_n_s32(0); M];
+        let mut scaled = [vdupq_n_s32(0); M];
+        macro_rules! group_mn {
             ($g:literal) => {{
                 let [lo0, lo1, up0, up1] =
                     unpack_q5_k_group::<$g>(bp.add(48 + 32 * $g), hi0, hi1, mask0f, v16);
-                for t in 0..4 {
-                    let x = acts[t].qs.as_ptr().add(64 * $g);
+                for t in 0..M {
+                    let x = acts[t][b].qs.as_ptr().add(64 * $g);
                     let lo = vdotq_s32(
                         vdotq_s32(vdupq_n_s32(0), lo0, vld1q_s8(x)),
                         lo1,
@@ -3746,15 +3822,15 @@ unsafe fn vec_dot_q5_k_q8_k_m4_dotprod(
                 }
             }};
         }
-        group_m4!(0);
-        group_m4!(1);
-        group_m4!(2);
-        group_m4!(3);
+        group_mn!(0);
+        group_mn!(1);
+        group_mn!(2);
+        group_mn!(3);
 
         let (d, dmin) = f16_pair_to_f32_hw(bp);
-        for t in 0..4 {
-            sumf[t] += d * acts[t].d * (vaddvq_s32(scaled[t]) as f32)
-                - dmin * acts[t].d * (min_sums[t] as f32);
+        for t in 0..M {
+            sumf[t] += d * acts[t][b].d * (vaddvq_s32(scaled[t]) as f32)
+                - dmin * acts[t][b].d * (min_sums[t] as f32);
         }
     }
     sumf
@@ -3955,6 +4031,29 @@ pub fn vec_dot2_q6_k_q8_k(
     ]
 }
 
+/// 2-token batched `Q6_K × Q8_K` dot product amortizing weight unpacking across tokens.
+pub fn vec_dot_q6_k_q8_k_m2(
+    w_raw: &[u8],
+    a0: &[Q8_KActivationBlock],
+    a1: &[Q8_KActivationBlock],
+    cols: usize,
+) -> [f32; 2] {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("dotprod") {
+            return unsafe { vec_dot_q6_k_q8_k_mn_dotprod(w_raw, [a0, a1], cols) };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { crate::kernels_x86::dot_q6_batch(w_raw, [a0, a1], cols) };
+    }
+    [
+        vec_dot_q6_k_q8_k(w_raw, a0, cols),
+        vec_dot_q6_k_q8_k(w_raw, a1, cols),
+    ]
+}
+
 /// 4-token batched `Q6_K × Q8_K` dot product amortizing weight unpacking across tokens.
 pub fn vec_dot_q6_k_q8_k_m4(
     w_raw: &[u8],
@@ -3967,7 +4066,7 @@ pub fn vec_dot_q6_k_q8_k_m4(
     #[cfg(target_arch = "aarch64")]
     {
         if std::arch::is_aarch64_feature_detected!("dotprod") {
-            return unsafe { vec_dot_q6_k_q8_k_m4_dotprod(w_raw, a0, a1, a2, a3, cols) };
+            return unsafe { vec_dot_q6_k_q8_k_mn_dotprod(w_raw, [a0, a1, a2, a3], cols) };
         }
     }
     #[cfg(target_arch = "x86_64")]
@@ -4296,17 +4395,14 @@ unsafe fn vec_dot4_q6_k_q8_k_dotprod(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "dotprod")]
-unsafe fn vec_dot_q6_k_q8_k_m4_dotprod(
+unsafe fn vec_dot_q6_k_q8_k_mn_dotprod<const M: usize>(
     w_raw: &[u8],
-    a0: &[Q8_KActivationBlock],
-    a1: &[Q8_KActivationBlock],
-    a2: &[Q8_KActivationBlock],
-    a3: &[Q8_KActivationBlock],
+    acts: [&[Q8_KActivationBlock]; M],
     cols: usize,
-) -> [f32; 4] {
+) -> [f32; M] {
     use core::arch::aarch64::*;
     let nb = cols.div_ceil(256);
-    let mut sumf = [0.0f32; 4];
+    let mut sumf = [0.0f32; M];
     let mask0f = vdupq_n_u8(0x0F);
     let mask30 = vdupq_n_u8(0x30);
     let wp = w_raw.as_ptr();
@@ -4317,12 +4413,11 @@ unsafe fn vec_dot_q6_k_q8_k_m4_dotprod(
             prefetch_l1(blk_ptr.add(210));
         }
         let d_w = f16_one_to_f32_hw(blk_ptr.add(208));
-        let acts = [&a0[b], &a1[b], &a2[b], &a3[b]];
-        let mut bsubs = [0i32; 4];
-        for t in 0..4 {
-            bsubs[t] = q6_k_bsum_dot(blk_ptr.add(192), acts[t].bsums.as_ptr());
+        let mut bsubs = [0i32; M];
+        for t in 0..M {
+            bsubs[t] = q6_k_bsum_dot(blk_ptr.add(192), acts[t][b].bsums.as_ptr());
         }
-        let mut totals = [vdupq_n_s32(0); 4];
+        let mut totals = [vdupq_n_s32(0); M];
 
         for half in 0..2 {
             let ql_h = blk_ptr.add(half * 64);
@@ -4336,8 +4431,8 @@ unsafe fn vec_dot_q6_k_q8_k_m4_dotprod(
                 let gs = if sub == 0 { gs0 } else { gs1 };
                 let [q1, q2, q3, q4] = unpack_q6_k_sub_unsigned(ql_h, qh_h, off, mask0f, mask30);
                 let z = vdupq_n_s32(0);
-                for t in 0..4 {
-                    let a_h = acts[t].qs.as_ptr().add(half * 128 + off);
+                for t in 0..M {
+                    let a_h = acts[t][b].qs.as_ptr().add(half * 128 + off);
                     let s0 = vdotq_s32(z, q1, vld1q_s8(a_h));
                     let s1 = vdotq_s32(z, q2, vld1q_s8(a_h.add(32)));
                     let s2 = vdotq_s32(z, q3, vld1q_s8(a_h.add(64)));
@@ -4347,8 +4442,8 @@ unsafe fn vec_dot_q6_k_q8_k_m4_dotprod(
                 }
             }
         }
-        for t in 0..4 {
-            sumf[t] += d_w * acts[t].d * ((vaddvq_s32(totals[t]) - bsubs[t]) as f32);
+        for t in 0..M {
+            sumf[t] += d_w * acts[t][b].d * ((vaddvq_s32(totals[t]) - bsubs[t]) as f32);
         }
     }
     sumf
@@ -6090,6 +6185,20 @@ fn quantized_gemm_batch_inner(
                         }
                         m += 4;
                     }
+                    while m + 2 <= m_rows && matches!(meta.quant, QuantType::Q4_0 | QuantType::Q8_0)
+                    {
+                        let a0 = &q8_0_slice[m * stride_q8_0..(m + 1) * stride_q8_0];
+                        let a1 = &q8_0_slice[(m + 1) * stride_q8_0..(m + 2) * stride_q8_0];
+                        let vals = match meta.quant {
+                            QuantType::Q4_0 => vec_dot_q4_0_q8_0_m2(w_row, a0, a1, cols),
+                            QuantType::Q8_0 => vec_dot_q8_0_q8_0_m2(w_row, a0, a1, cols),
+                            _ => unreachable!(),
+                        };
+                        for (k, &v) in vals.iter().enumerate() {
+                            unsafe { *out_ptr.add((m + k) * meta.rows + r) = v };
+                        }
+                        m += 2;
+                    }
                     while m < m_rows {
                         let a_row = &q8_0_slice[m * stride_q8_0..(m + 1) * stride_q8_0];
                         let val = match meta.quant {
@@ -6172,6 +6281,25 @@ fn quantized_gemm_batch_inner(
                             unsafe { *out_ptr.add((m + k) * meta.rows + r) = v };
                         }
                         m += 4;
+                    }
+                    while m + 2 <= m_rows
+                        && matches!(
+                            meta.quant,
+                            QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K
+                        )
+                    {
+                        let a0 = &q8_k_slice[m * stride_q8_k..(m + 1) * stride_q8_k];
+                        let a1 = &q8_k_slice[(m + 1) * stride_q8_k..(m + 2) * stride_q8_k];
+                        let vals = match meta.quant {
+                            QuantType::Q4_K => vec_dot_q4_k_q8_k_m2(w_row, a0, a1, cols),
+                            QuantType::Q5_K => vec_dot_q5_k_q8_k_m2(w_row, a0, a1, cols),
+                            QuantType::Q6_K => vec_dot_q6_k_q8_k_m2(w_row, a0, a1, cols),
+                            _ => unreachable!(),
+                        };
+                        for (k, &v) in vals.iter().enumerate() {
+                            unsafe { *out_ptr.add((m + k) * meta.rows + r) = v };
+                        }
+                        m += 2;
                     }
                     while m < m_rows {
                         let a_row = &q8_k_slice[m * stride_q8_k..(m + 1) * stride_q8_k];
@@ -6970,6 +7098,196 @@ mod tests {
                         out_1[r]
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn speculative_m2_to_m7_gemm_and_m2_dots_match_single_token_reference() {
+        let cols = 512usize;
+        let rows = 9usize;
+        let mut weights_f32 = vec![0.0f32; rows * cols];
+        for r in 0..rows {
+            for c in 0..cols {
+                weights_f32[r * cols + c] = (((r * 31 + c * 13) % 173) as f32 - 86.0) * 0.012;
+            }
+        }
+        fn enc_q5_0(src: &[f32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity((src.len() / 32) * 22);
+            for blk in src.as_chunks::<32>().0 {
+                let amax = blk.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let d_bits = f32_to_f16(amax / 15.0);
+                let d = f16_to_f32(d_bits);
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                out.extend_from_slice(&d_bits.to_le_bytes());
+                let (mut qh, mut qs) = (0u32, [0u8; 16]);
+                for j in 0..16 {
+                    let q0 = ((blk[j] * inv).round() as i32 + 16).clamp(0, 31) as u32;
+                    let q1 = ((blk[j + 16] * inv).round() as i32 + 16).clamp(0, 31) as u32;
+                    qs[j] = ((q0 & 0x0F) | ((q1 & 0x0F) << 4)) as u8;
+                    qh |= (((q0 >> 4) & 1) << j) | (((q1 >> 4) & 1) << (j + 16));
+                }
+                out.extend_from_slice(&qh.to_le_bytes());
+                out.extend_from_slice(&qs);
+            }
+            out
+        }
+        fn enc_q5_1(src: &[f32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity((src.len() / 32) * 24);
+            for blk in src.as_chunks::<32>().0 {
+                let (lo, hi) = blk
+                    .iter()
+                    .fold((f32::INFINITY, f32::NEG_INFINITY), |(mn, mx), &v| {
+                        (mn.min(v), mx.max(v))
+                    });
+                let d_bits = f32_to_f16((hi - lo) / 31.0);
+                let m_bits = f32_to_f16(lo);
+                let d = f16_to_f32(d_bits);
+                let m = f16_to_f32(m_bits);
+                let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                out.extend_from_slice(&d_bits.to_le_bytes());
+                out.extend_from_slice(&m_bits.to_le_bytes());
+                let (mut qh, mut qs) = (0u32, [0u8; 16]);
+                for j in 0..16 {
+                    let q0 = (((blk[j] - m) * inv).round() as i32).clamp(0, 31) as u32;
+                    let q1 = (((blk[j + 16] - m) * inv).round() as i32).clamp(0, 31) as u32;
+                    qs[j] = ((q0 & 0x0F) | ((q1 & 0x0F) << 4)) as u8;
+                    qh |= (((q0 >> 4) & 1) << j) | (((q1 >> 4) & 1) << (j + 16));
+                }
+                out.extend_from_slice(&qh.to_le_bytes());
+                out.extend_from_slice(&qs);
+            }
+            out
+        }
+        let pool = ClusterPool::for_inference(&[0, 1, 2, 3], false, false);
+        type RowEnc = fn(&[f32]) -> Vec<u8>;
+        for (qtype, enc) in [
+            (QuantType::Q8_0, quantize_row_to_gguf_q8_0 as RowEnc),
+            (QuantType::Q4_0, quantize_row_to_gguf_q4_0 as RowEnc),
+            (QuantType::Q5_0, enc_q5_0 as RowEnc),
+            (QuantType::Q5_1, enc_q5_1 as RowEnc),
+            (QuantType::Q4_K, quantize_row_to_gguf_q4_k as RowEnc),
+            (QuantType::Q5_K, quantize_row_to_gguf_q5_k as RowEnc),
+            (QuantType::Q6_K, quantize_row_to_gguf_q6_k as RowEnc),
+        ] {
+            let mut raw = Vec::new();
+            for r in 0..rows {
+                raw.extend_from_slice(&enc(&weights_f32[r * cols..(r + 1) * cols]));
+            }
+            let row_bytes = raw.len() / rows;
+            for m_rows in [2usize, 3, 4, 5, 6, 7] {
+                let act_m: Vec<f32> = (0..m_rows * cols)
+                    .map(|i| (((i * 29 + m_rows * 7) % 149) as f32 - 74.0) * 0.016)
+                    .collect();
+                let mut scratch = ActivationScratch::new(m_rows, cols);
+                let mut out_m = vec![0.0f32; m_rows * rows];
+                let mut fused = [FusedProjection {
+                    quant: qtype,
+                    weights_raw: &raw,
+                    packed_payload: None,
+                    packed_stride: 0,
+                    rows,
+                    out_m: &mut out_m,
+                }];
+                quantized_gemm_batch_shared(
+                    &act_m,
+                    cols,
+                    m_rows,
+                    &mut fused,
+                    &mut scratch,
+                    Some(&pool),
+                    None,
+                )
+                .unwrap();
+                let mut out_1 = vec![0.0f32; rows];
+                for m in 0..m_rows {
+                    quantized_gemm(
+                        qtype,
+                        &raw,
+                        rows,
+                        cols,
+                        &act_m[m * cols..(m + 1) * cols],
+                        1,
+                        &mut out_1,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                    for r in 0..rows {
+                        let diff = (out_m[m * rows + r] - out_1[r]).abs();
+                        assert!(
+                            diff <= 1e-3,
+                            "{qtype:?} M={m_rows} mismatch at m={m} r={r}: {} vs {} (diff={diff})",
+                            out_m[m * rows + r],
+                            out_1[r]
+                        );
+                    }
+                }
+            }
+            // Directly exercise the exported _m2 dot helpers on row 0.
+            let act0: Vec<f32> = (0..cols)
+                .map(|i| (((i * 19 + 1) % 127) as f32 - 63.0) * 0.019)
+                .collect();
+            let act1: Vec<f32> = (0..cols)
+                .map(|i| (((i * 23 + 5) % 127) as f32 - 63.0) * 0.019)
+                .collect();
+            let r0 = &raw[..row_bytes];
+            match qtype {
+                QuantType::Q8_0 | QuantType::Q4_0 => {
+                    let mut a0 = vec![Q8_0ActivationBlock::default(); cols.div_ceil(32)];
+                    let mut a1 = vec![Q8_0ActivationBlock::default(); cols.div_ceil(32)];
+                    quantize_row_q8_0_into(&act0, &mut a0);
+                    quantize_row_q8_0_into(&act1, &mut a1);
+                    let (pair, want) = if qtype == QuantType::Q8_0 {
+                        (
+                            vec_dot_q8_0_q8_0_m2(r0, &a0, &a1, cols),
+                            [
+                                vec_dot_q8_0_q8_0(r0, &a0, cols),
+                                vec_dot_q8_0_q8_0(r0, &a1, cols),
+                            ],
+                        )
+                    } else {
+                        (
+                            vec_dot_q4_0_q8_0_m2(r0, &a0, &a1, cols),
+                            [
+                                vec_dot_q4_0_q8_0(r0, &a0, cols),
+                                vec_dot_q4_0_q8_0(r0, &a1, cols),
+                            ],
+                        )
+                    };
+                    assert!((pair[0] - want[0]).abs() <= 1e-4 && (pair[1] - want[1]).abs() <= 1e-4);
+                }
+                QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K => {
+                    let mut a0 = vec![Q8_KActivationBlock::default(); cols.div_ceil(256)];
+                    let mut a1 = vec![Q8_KActivationBlock::default(); cols.div_ceil(256)];
+                    quantize_row_q8_k_into(&act0, &mut a0);
+                    quantize_row_q8_k_into(&act1, &mut a1);
+                    let (pair, want) = match qtype {
+                        QuantType::Q4_K => (
+                            vec_dot_q4_k_q8_k_m2(r0, &a0, &a1, cols),
+                            [
+                                vec_dot_q4_k_q8_k(r0, &a0, cols),
+                                vec_dot_q4_k_q8_k(r0, &a1, cols),
+                            ],
+                        ),
+                        QuantType::Q5_K => (
+                            vec_dot_q5_k_q8_k_m2(r0, &a0, &a1, cols),
+                            [
+                                vec_dot_q5_k_q8_k(r0, &a0, cols),
+                                vec_dot_q5_k_q8_k(r0, &a1, cols),
+                            ],
+                        ),
+                        _ => (
+                            vec_dot_q6_k_q8_k_m2(r0, &a0, &a1, cols),
+                            [
+                                vec_dot_q6_k_q8_k(r0, &a0, cols),
+                                vec_dot_q6_k_q8_k(r0, &a1, cols),
+                            ],
+                        ),
+                    };
+                    assert!((pair[0] - want[0]).abs() <= 1e-4 && (pair[1] - want[1]).abs() <= 1e-4);
+                }
+                _ => {}
             }
         }
     }

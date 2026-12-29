@@ -1075,15 +1075,16 @@ fn accum_weighted_f32(acc: &mut [f32], v: &[f32], weight: f32) {
 
 // The Windows F16 flash path rounds the query once and retains a half
 // accumulator across positions. Perform products in F32 and narrow on store.
-#[cfg(target_arch = "x86_64")]
 #[inline]
 fn attention_exp(x: f32) -> f32 {
-    #[cfg(windows)]
+    #[cfg(all(target_arch = "x86_64", windows))]
     {
         crate::ops::windows_math::exp(x)
     }
-    #[cfg(not(windows))]
-    x.exp()
+    #[cfg(not(all(target_arch = "x86_64", windows)))]
+    {
+        x.exp()
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1751,10 +1752,14 @@ pub(crate) fn attention_with_fresh_kv(
                 p.execute_weighted(total_kv_groups, w, |_idx, range| run_half_group(range));
                 return Ok(());
             }
-            if m_rows == 1 && total_kv_groups >= 1 {
-                let causal_limit = start_pos + 1;
+            if m_rows <= 4 && total_kv_groups < p.worker_count() && total_kv_groups >= 1 {
+                let min_causal = start_pos + 1;
                 let sub_groups = (p.worker_count() / total_kv_groups).min(group_size).max(1);
-                if sub_groups > 1 {
+                let max_splits = (8 / total_kv_groups).max(1);
+                let use_split_k = total_kv_groups * sub_groups < p.worker_count()
+                    && (p.worker_count() / total_kv_groups).min(min_causal / 128) >= 2
+                    && max_splits >= 2;
+                if sub_groups > 1 && !use_split_k {
                     let total_tasks = total_kv_groups * sub_groups;
                     p.execute_weighted(
                         total_tasks,
@@ -1762,12 +1767,15 @@ pub(crate) fn attention_with_fresh_kv(
                         |_idx, range| {
                             let out_ptr_base = out_addr as *mut f32;
                             for task in range {
-                                let kvh = task / sub_groups;
+                                let item = task / sub_groups;
                                 let sub = task % sub_groups;
+                                let m = item / n_kv_heads;
+                                let kvh = item % n_kv_heads;
+                                let causal_limit = start_pos + m + 1;
                                 let g_start = (sub * group_size) / sub_groups;
                                 let g_end = ((sub + 1) * group_size) / sub_groups;
                                 if g_start < g_end {
-                                    let q_off = kvh * group_size * head_dim;
+                                    let q_off = m * q_stride + kvh * group_size * head_dim;
                                     let q_group = &q[q_off..q_off + group_size * head_dim];
                                     unsafe {
                                         half_attention_group_x86_heads(
@@ -1789,9 +1797,8 @@ pub(crate) fn attention_with_fresh_kv(
                     );
                     return Ok(());
                 }
-                let max_splits = (8 / total_kv_groups).max(1);
                 let splits = (p.worker_count() / total_kv_groups)
-                    .min(causal_limit / 512)
+                    .min(min_causal / 128)
                     .clamp(1, max_splits);
                 if splits > 1 {
                     let total_tasks = total_kv_groups * splits;
@@ -1802,12 +1809,14 @@ pub(crate) fn attention_with_fresh_kv(
                         &uniform[..p.worker_count().min(64)],
                         |_idx, range| {
                             for task in range {
-                                let kvh = task / splits;
+                                let item = task / splits;
                                 let split = task % splits;
+                                let m = item / n_kv_heads;
+                                let kvh = item % n_kv_heads;
+                                let causal_limit = start_pos + m + 1;
                                 let t_start = (split * causal_limit) / splits;
                                 let t_end = ((split + 1) * causal_limit) / splits;
-                                let qh_base = kvh * group_size;
-                                let q_off = qh_base * head_dim;
+                                let q_off = m * q_stride + kvh * group_size * head_dim;
                                 let q_group = &q[q_off..q_off + group_size * head_dim];
                                 let part = unsafe {
                                     &mut *(partials_addr as *mut HalfSplitPartial).add(task)
@@ -1822,9 +1831,11 @@ pub(crate) fn attention_with_fresh_kv(
                         },
                     );
                     let out_ptr = out_addr as *mut f32;
-                    for kvh in 0..n_kv_heads {
-                        let base = kvh * splits;
-                        let q_off = kvh * group_size * head_dim;
+                    for item in 0..total_kv_groups {
+                        let m = item / n_kv_heads;
+                        let kvh = item % n_kv_heads;
+                        let base = item * splits;
+                        let q_off = m * q_stride + kvh * group_size * head_dim;
                         for g in 0..group_size {
                             let mut peak = partials[base].peak[g];
                             let mut denom = partials[base].denom[g];
@@ -2103,11 +2114,164 @@ pub(crate) fn attention_with_fresh_kv(
     }
 
     if let Some(p) = pool {
-        if total_heads >= p.worker_count() * 2 {
-            let uniform = [100u32; 64];
+        let uniform = [100u32; 64];
+        let min_causal = start_pos + 1;
+        if total_heads >= p.worker_count() * 2
+            || (total_heads >= p.worker_count() && min_causal >= 128)
+        {
             let w = core_weights.unwrap_or(&uniform[..p.worker_count().clamp(1, 64)]);
             p.execute_weighted(total_heads, w, |_idx, range| run_head_range(range));
             return Ok(());
+        }
+        if fresh.is_none()
+            && p.worker_count() > 1
+            && total_heads >= 1
+            && total_heads < p.worker_count()
+            && min_causal >= 128
+        {
+            let max_splits = (32 / total_heads).max(1);
+            let splits = (p.worker_count() / total_heads)
+                .min(min_causal / 128)
+                .clamp(1, max_splits);
+            if splits > 1 {
+                let total_tasks = total_heads * splits;
+                let mut partial_peaks = vec![f32::NEG_INFINITY; total_tasks];
+                let mut partial_denoms = vec![0.0f32; total_tasks];
+                let mut partial_sums = vec![0.0f32; total_tasks * head_dim];
+                let peaks_addr = partial_peaks.as_mut_ptr() as usize;
+                let denoms_addr = partial_denoms.as_mut_ptr() as usize;
+                let sums_addr = partial_sums.as_mut_ptr() as usize;
+                p.execute_weighted(
+                    total_tasks,
+                    &uniform[..p.worker_count().min(64)],
+                    |_idx, range| {
+                        let mut scores = [0.0f32; KV_TILE];
+                        let mut acc_heap = if head_dim > MAX_STACK_HEAD_DIM {
+                            vec![0.0f32; head_dim]
+                        } else {
+                            Vec::new()
+                        };
+                        let mut acc_stack = [0.0f32; MAX_STACK_HEAD_DIM];
+                        let mut q_scaled_stack = [0.0f32; MAX_STACK_HEAD_DIM];
+                        let mut q_scaled_heap = if head_dim > MAX_STACK_HEAD_DIM {
+                            vec![0.0f32; head_dim]
+                        } else {
+                            Vec::new()
+                        };
+                        for task in range {
+                            let item = task / splits;
+                            let split = task % splits;
+                            let m = item / n_heads;
+                            let qh = item % n_heads;
+                            let kvh = qh / group_size;
+                            let causal_limit = start_pos + m + 1;
+                            let t_begin = (split * causal_limit) / splits;
+                            let t_end = ((split + 1) * causal_limit) / splits;
+                            let q_off = m * q_stride + qh * head_dim;
+                            let q_vec = &q[q_off..q_off + head_dim];
+                            let acc: &mut [f32] = if head_dim <= MAX_STACK_HEAD_DIM {
+                                &mut acc_stack[..head_dim]
+                            } else {
+                                &mut acc_heap[..head_dim]
+                            };
+                            acc.fill(0.0);
+                            let mut running_m = f32::NEG_INFINITY;
+                            let mut running_l = 0.0f32;
+                            let (q_cached, q_dot_mu): (&[f32], f32) =
+                                if let Some((scales, mu)) = kv.k_scales_for(layer, kvh) {
+                                    let dst: &mut [f32] = if head_dim <= MAX_STACK_HEAD_DIM {
+                                        &mut q_scaled_stack[..head_dim]
+                                    } else {
+                                        &mut q_scaled_heap
+                                    };
+                                    scale_mul_into(q_vec, scales, dst);
+                                    (dst, f32_dot_row(q_vec, mu))
+                                } else {
+                                    (q_vec, 0.0)
+                                };
+                            let mut t_start = t_begin;
+                            while t_start < t_end {
+                                let tile_len = (t_end - t_start).min(KV_TILE);
+                                let mut tile_max = f32::NEG_INFINITY;
+                                for (offset, slot) in scores[..tile_len].iter_mut().enumerate() {
+                                    let pos = t_start + offset;
+                                    let s = (kv.dot_k_raw(layer, kvh, pos, q_cached) + q_dot_mu)
+                                        * attn_scale;
+                                    *slot = s;
+                                    if s > tile_max {
+                                        tile_max = s;
+                                    }
+                                }
+                                let new_m = running_m.max(tile_max);
+                                let alpha = if running_l > 0.0 {
+                                    attention_exp(running_m - new_m)
+                                } else {
+                                    0.0
+                                };
+                                if alpha != 1.0 {
+                                    for a in acc.iter_mut() {
+                                        *a *= alpha;
+                                    }
+                                }
+                                let mut tile_l = 0.0f32;
+                                for (offset, &s) in scores[..tile_len].iter().enumerate() {
+                                    let p = attention_exp(s - new_m);
+                                    tile_l += p;
+                                    kv.accum_v_raw(layer, kvh, t_start + offset, p, acc);
+                                }
+                                running_l = running_l * alpha + tile_l;
+                                running_m = new_m;
+                                t_start += tile_len;
+                            }
+                            unsafe {
+                                *(peaks_addr as *mut f32).add(task) = running_m;
+                                *(denoms_addr as *mut f32).add(task) = running_l;
+                                std::ptr::copy_nonoverlapping(
+                                    acc.as_ptr(),
+                                    (sums_addr as *mut f32).add(task * head_dim),
+                                    head_dim,
+                                );
+                            }
+                        }
+                    },
+                );
+                let out_ptr = out_addr as *mut f32;
+                let mut acc_buf = vec![0.0f32; head_dim];
+                for item in 0..total_heads {
+                    let m = item / n_heads;
+                    let qh = item % n_heads;
+                    let base = item * splits;
+                    let mut peak = partial_peaks[base];
+                    let mut denom = partial_denoms[base];
+                    acc_buf.copy_from_slice(&partial_sums[base * head_dim..(base + 1) * head_dim]);
+                    for s in 1..splits {
+                        let idx = base + s;
+                        let p_denom = partial_denoms[idx];
+                        if p_denom == 0.0 {
+                            continue;
+                        }
+                        let p_peak = partial_peaks[idx];
+                        let np = peak.max(p_peak);
+                        let sh_cur = attention_exp(peak - np);
+                        let sh_new = attention_exp(p_peak - np);
+                        denom = denom.mul_add(sh_cur, p_denom * sh_new);
+                        peak = np;
+                        let src = &partial_sums[idx * head_dim..(idx + 1) * head_dim];
+                        for (a, &v) in acc_buf.iter_mut().zip(src.iter()) {
+                            *a = a.mul_add(sh_cur, v * sh_new);
+                        }
+                    }
+                    let inv = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+                    let q_off = m * q_stride + qh * head_dim;
+                    unsafe {
+                        let dst = std::slice::from_raw_parts_mut(out_ptr.add(q_off), head_dim);
+                        for (d, &a) in dst.iter_mut().zip(acc_buf.iter()) {
+                            *d = a * inv;
+                        }
+                    }
+                }
+                return Ok(());
+            }
         }
     }
     run_head_range(0..total_heads);
@@ -2525,5 +2689,74 @@ mod tests {
         let balanced = vec![0.5f32; 8 * n_kv_heads * head_dim];
         cache.append_kv(0, 0, 8, &balanced, &balanced).unwrap();
         assert_eq!(cache.k_head_scaled[0], 0);
+    }
+
+    #[test]
+    fn split_k_long_context_f16_and_q8_0_match_single_thread_reference() {
+        use crate::pool::ClusterPool;
+        let seq_len = 560usize;
+        let head_dim = 64usize;
+        let ref_pool = ClusterPool::for_inference(&[0], false, false);
+        let pool = ClusterPool::for_inference(&[0, 1, 2, 3, 4, 5], false, false);
+        for (dtype, n_heads, n_kv_heads, m_rows) in [
+            (KvCacheDtype::F16, 4, 2, 1),
+            (KvCacheDtype::F16, 4, 2, 2),
+            (KvCacheDtype::F16, 2, 1, 1), // Triggers HalfSplitPartial on 6 workers
+            (KvCacheDtype::F16, 2, 2, 1),
+            (KvCacheDtype::Q8_0, 4, 2, 1),
+            (KvCacheDtype::Q8_0, 4, 2, 2),
+            (KvCacheDtype::Q8_0, 2, 2, 3),
+        ] {
+            let mut cache = KvCache::new(1, seq_len + 8, n_kv_heads, head_dim, dtype).unwrap();
+            let k_seq: Vec<f32> = (0..seq_len * n_kv_heads * head_dim)
+                .map(|i| (((i * 29 + 7) % 199) as f32 - 99.0) * 0.011)
+                .collect();
+            let v_seq: Vec<f32> = (0..seq_len * n_kv_heads * head_dim)
+                .map(|i| (((i * 37 + 13) % 197) as f32 - 98.0) * 0.013)
+                .collect();
+            cache.append_kv(0, 0, seq_len, &k_seq, &v_seq).unwrap();
+            let q: Vec<f32> = (0..m_rows * n_heads * head_dim)
+                .map(|i| (((i * 19 + 3) % 131) as f32 - 65.0) * 0.023)
+                .collect();
+            let start_pos = seq_len - m_rows;
+            let mut out_ref = vec![0.0f32; q.len()];
+            let mut out_par = vec![0.0f32; q.len()];
+            tiled_gqa_attention(
+                &cache,
+                0,
+                &q,
+                start_pos,
+                m_rows,
+                n_heads,
+                &mut out_ref,
+                Some(&ref_pool),
+            )
+            .unwrap();
+            tiled_gqa_attention(
+                &cache,
+                0,
+                &q,
+                start_pos,
+                m_rows,
+                n_heads,
+                &mut out_par,
+                Some(&pool),
+            )
+            .unwrap();
+            let stats = compute_parity_stats(&out_ref, &out_par);
+            let f16_split_k = dtype == KvCacheDtype::F16 && {
+                let total_g = m_rows * n_kv_heads;
+                let gs = n_heads / n_kv_heads;
+                let sub = (6 / total_g).min(gs).max(1);
+                total_g < 6 && total_g * sub < 6 && (8 / total_g) >= 2
+            };
+            let tol = if f16_split_k { 1e-2 } else { 1e-4 };
+            assert!(
+                stats.max_abs_err < tol && stats.cosine_similarity > 0.99999,
+                "split-K mismatch dtype={dtype:?} h={n_heads}/{n_kv_heads} m={m_rows}: max_err={} cos={}",
+                stats.max_abs_err,
+                stats.cosine_similarity
+            );
+        }
     }
 }

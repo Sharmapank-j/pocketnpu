@@ -2455,6 +2455,11 @@ unsafe fn small_prefill_k<const Q: u8, const VNNI: bool>(
             tile!(4);
         }
     }
+    if tokens - m == 3 {
+        tile!(3);
+    } else if tokens - m == 2 {
+        tile!(2);
+    }
     while m < tokens {
         tile!(1);
     }
@@ -2974,114 +2979,58 @@ unsafe fn prefill_q80_family<const FMT: u8, const VNNI: bool>(
                 }
             }
             let mut t = 0usize;
-            while t + 8 <= tokens {
-                let mut lanes = [_mm256_setzero_ps(); 8];
-                let mut corr = [0.0f32; 8];
-                for bi in 0..nb {
-                    let d_w = dw_buf[bi];
-                    let m_w = mw_buf[bi];
-                    let vw = w_buf[bi];
-                    let abs_w = abs_buf[bi];
-                    let b_base = input.as_ptr().add(bi * tokens + t);
-                    for k in 0..8 {
-                        let a = &*b_base.add(k);
-                        let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
-                        let pairs = if FMT != Q80_FMT_Q8_0 {
-                            _mm256_maddubs_epi16(vw, va)
-                        } else {
-                            _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(va, vw))
-                        };
-                        let prod = _mm256_madd_epi16(pairs, ones);
-                        lanes[k] = _mm256_fmadd_ps(
-                            _mm256_set1_ps(d_w * a.d),
-                            _mm256_cvtepi32_ps(prod),
-                            lanes[k],
-                        );
-                        if FMT == Q80_FMT_Q5_0 {
-                            corr[k] = (-d_w * a.d).mul_add((a.bsum << 4) as f32, corr[k]);
-                        } else if FMT == Q80_FMT_Q5_1 {
-                            corr[k] = m_w.mul_add(a.d_sum, corr[k]);
+            macro_rules! tile_q80_reg {
+                ($n:literal) => {{
+                    let mut lanes = [_mm256_setzero_ps(); $n];
+                    let mut corr = [0.0f32; $n];
+                    for bi in 0..nb {
+                        let d_w = dw_buf[bi];
+                        let m_w = mw_buf[bi];
+                        let vw = w_buf[bi];
+                        let abs_w = abs_buf[bi];
+                        let b_base = input.as_ptr().add(bi * tokens + t);
+                        for k in 0..$n {
+                            let a = &*b_base.add(k);
+                            let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
+                            let pairs = if FMT != Q80_FMT_Q8_0 {
+                                _mm256_maddubs_epi16(vw, va)
+                            } else {
+                                _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(va, vw))
+                            };
+                            let prod = _mm256_madd_epi16(pairs, ones);
+                            lanes[k] = _mm256_fmadd_ps(
+                                _mm256_set1_ps(d_w * a.d),
+                                _mm256_cvtepi32_ps(prod),
+                                lanes[k],
+                            );
+                            if FMT == Q80_FMT_Q5_0 {
+                                corr[k] = (-d_w * a.d).mul_add((a.bsum << 4) as f32, corr[k]);
+                            } else if FMT == Q80_FMT_Q5_1 {
+                                corr[k] = m_w.mul_add(a.d_sum, corr[k]);
+                            }
                         }
                     }
-                }
-                for k in 0..8 {
-                    *out.add((t + k) * pitch + j) = if FMT != Q80_FMT_Q8_0 {
-                        reduce_k(lanes[k]) + corr[k]
-                    } else {
-                        reduce_k(lanes[k])
-                    };
-                }
-                t += 8;
+                    for k in 0..$n {
+                        *out.add((t + k) * pitch + j) = if FMT != Q80_FMT_Q8_0 {
+                            reduce_k(lanes[k]) + corr[k]
+                        } else {
+                            reduce_k(lanes[k])
+                        };
+                    }
+                    t += $n;
+                }};
+            }
+            while t + 8 <= tokens {
+                tile_q80_reg!(8);
             }
             while t + 4 <= tokens {
-                let mut lanes = [_mm256_setzero_ps(); 4];
-                let mut corr = [0.0f32; 4];
-                for bi in 0..nb {
-                    let d_w = dw_buf[bi];
-                    let m_w = mw_buf[bi];
-                    let vw = w_buf[bi];
-                    let abs_w = abs_buf[bi];
-                    let b_base = input.as_ptr().add(bi * tokens + t);
-                    for k in 0..4 {
-                        let a = &*b_base.add(k);
-                        let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
-                        let pairs = if FMT != Q80_FMT_Q8_0 {
-                            _mm256_maddubs_epi16(vw, va)
-                        } else {
-                            _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(va, vw))
-                        };
-                        let prod = _mm256_madd_epi16(pairs, ones);
-                        lanes[k] = _mm256_fmadd_ps(
-                            _mm256_set1_ps(d_w * a.d),
-                            _mm256_cvtepi32_ps(prod),
-                            lanes[k],
-                        );
-                        if FMT == Q80_FMT_Q5_0 {
-                            corr[k] = (-d_w * a.d).mul_add((a.bsum << 4) as f32, corr[k]);
-                        } else if FMT == Q80_FMT_Q5_1 {
-                            corr[k] = m_w.mul_add(a.d_sum, corr[k]);
-                        }
-                    }
-                }
-                for k in 0..4 {
-                    *out.add((t + k) * pitch + j) = if FMT != Q80_FMT_Q8_0 {
-                        reduce_k(lanes[k]) + corr[k]
-                    } else {
-                        reduce_k(lanes[k])
-                    };
-                }
-                t += 4;
+                tile_q80_reg!(4);
+            }
+            while t + 2 <= tokens {
+                tile_q80_reg!(2);
             }
             while t < tokens {
-                let mut lanes = _mm256_setzero_ps();
-                let mut corr = 0.0f32;
-                for bi in 0..nb {
-                    let d_w = dw_buf[bi];
-                    let m_w = mw_buf[bi];
-                    let vw = w_buf[bi];
-                    let abs_w = abs_buf[bi];
-                    let a = input.get_unchecked(bi * tokens + t);
-                    let va = _mm256_loadu_si256(a.qs.as_ptr().cast());
-                    let pairs = if FMT != Q80_FMT_Q8_0 {
-                        _mm256_maddubs_epi16(vw, va)
-                    } else {
-                        _mm256_maddubs_epi16(abs_w, _mm256_sign_epi8(va, vw))
-                    };
-                    let prod = _mm256_madd_epi16(pairs, ones);
-                    lanes =
-                        _mm256_fmadd_ps(_mm256_set1_ps(d_w * a.d), _mm256_cvtepi32_ps(prod), lanes);
-                    if FMT == Q80_FMT_Q5_0 {
-                        corr = (-d_w * a.d).mul_add((a.bsum << 4) as f32, corr);
-                    } else if FMT == Q80_FMT_Q5_1 {
-                        corr = m_w.mul_add(a.d_sum, corr);
-                    }
-                }
-                *out.add(t * pitch + j) = if FMT != Q80_FMT_Q8_0 {
-                    reduce_k(lanes) + corr
-                } else {
-                    reduce_k(lanes)
-                };
-                t += 1;
+                tile_q80_reg!(1);
             }
         }
         return;
@@ -3115,6 +3064,10 @@ unsafe fn prefill_q80_family<const FMT: u8, const VNNI: bool>(
             while t + 4 <= tokens {
                 tile_q80!(j, t, 4, b_count, b0, first, lanes_ptr, corr_ptr);
                 t += 4;
+            }
+            while t + 2 <= tokens {
+                tile_q80!(j, t, 2, b_count, b0, first, lanes_ptr, corr_ptr);
+                t += 2;
             }
             while t < tokens {
                 tile_q80!(j, t, 1, b_count, b0, first, lanes_ptr, corr_ptr);
