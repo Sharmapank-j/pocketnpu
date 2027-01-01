@@ -713,6 +713,7 @@ pub struct TransformerModel<'a> {
     output_norm: Vec<f32>,
     lm_head: LinearWeight<'a>,
     packed_tensors_bound: usize,
+    evict_source: Option<&'a MappedGgufFile>,
 }
 
 impl<'a> TransformerModel<'a> {
@@ -894,6 +895,7 @@ impl<'a> TransformerModel<'a> {
             output_norm,
             lm_head,
             packed_tensors_bound: packed_count,
+            evict_source: gguf.evict_pages_enabled().then_some(gguf),
         })
     }
 
@@ -1348,6 +1350,19 @@ impl<'a> TransformerModel<'a> {
             )?;
         }
         add_assign_pool(hidden, &scratch.proj[..m_rows * d], elem_pool)?;
+        if let Some(src) = self.evict_source {
+            for w in [
+                &layer.wq,
+                &layer.wk,
+                &layer.wv,
+                &layer.wo,
+                &layer.w_gate,
+                &layer.w_up,
+                &layer.w_down,
+            ] {
+                src.evict_slice(w.raw_bytes);
+            }
+        }
         Ok(())
     }
 
@@ -1713,6 +1728,9 @@ impl<'a> TransformerModel<'a> {
                     lm_weights,
                     None,
                 )?;
+        }
+        if let Some(src) = self.evict_source {
+            src.evict_slice(self.lm_head.raw_bytes);
         }
         Ok(true)
     }

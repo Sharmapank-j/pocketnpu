@@ -207,6 +207,41 @@ impl MappingBacking {
             }
         }
     }
+
+    pub(crate) fn evict_range(&self, start: usize, len: usize) -> bool {
+        let total = self.as_slice().len();
+        if len == 0 || start >= total {
+            return false;
+        }
+        let ps = page_size_bytes();
+        // Align inward so boundary pages shared with adjacent tensors stay resident.
+        let page_start = start.div_ceil(ps).saturating_mul(ps);
+        let page_end = (start.saturating_add(len).min(total) / ps).saturating_mul(ps);
+        if page_end <= page_start {
+            return false;
+        }
+        let page_len = page_end - page_start;
+        #[cfg(unix)]
+        {
+            let Self::Mmap { ptr, .. } = *self;
+            let target = unsafe { ptr.cast::<u8>().add(page_start).cast::<libc::c_void>() };
+            unsafe { libc::madvise(target, page_len, libc::MADV_DONTNEED) == 0 }
+        }
+        #[cfg(windows)]
+        {
+            let Self::WinMmap(ref w) = *self;
+            let target = unsafe { w.ptr.add(page_start).cast::<core::ffi::c_void>() };
+            // Microsoft documents that VirtualUnlock on unlocked pages removes them
+            // from the current process working set (returning 0 with ERROR_NOT_LOCKED=158).
+            let rc = unsafe { win_mem::VirtualUnlock(target, page_len) };
+            rc != 0 || unsafe { win_mem::GetLastError() } == win_mem::ERROR_NOT_LOCKED
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = page_len;
+            false
+        }
+    }
 }
 
 /// Identifies a live mapping without scanning its weights. The token survives
@@ -229,6 +264,9 @@ pub struct MappedGgufFile {
     meta: GgufModelMeta,
     tensor_index: BTreeMap<String, usize>,
     backing: MappingBacking,
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    advise_file: Option<File>,
+    evict_pages: bool,
 }
 
 impl MappedGgufFile {
@@ -261,7 +299,20 @@ impl MappedGgufFile {
         mem: &MemoryProfile,
         policy: MemoryGatePolicy,
     ) -> Result<Self, LoaderError> {
-        Self::open_selected(path, mem, policy, false).map(|m| m.expect("all architectures allowed"))
+        Self::open_selected(path, mem, policy, false, false)
+            .map(|m| m.expect("all architectures allowed"))
+    }
+
+    /// Open a GGUF file on disk with optional streaming eviction (skips eager pre-faulting and
+    /// enables per-layer `MADV_DONTNEED` / `POSIX_FADV_DONTNEED` / `VirtualUnlock` release).
+    pub fn open_streaming(
+        path: &str,
+        mem: &MemoryProfile,
+        policy: MemoryGatePolicy,
+        evict_pages: bool,
+    ) -> Result<Self, LoaderError> {
+        Self::open_selected(path, mem, policy, false, evict_pages)
+            .map(|m| m.expect("all architectures allowed"))
     }
 
     /// Inspect and open a single dense file in one pass. Hybrid models
@@ -271,7 +322,7 @@ impl MappedGgufFile {
         mem: &MemoryProfile,
         policy: MemoryGatePolicy,
     ) -> Result<Option<Self>, LoaderError> {
-        Self::open_selected(path, mem, policy, true)
+        Self::open_selected(path, mem, policy, true, false)
     }
 
     fn open_selected(
@@ -279,6 +330,7 @@ impl MappedGgufFile {
         mem: &MemoryProfile,
         policy: MemoryGatePolicy,
         dense: bool,
+        evict_pages: bool,
     ) -> Result<Option<Self>, LoaderError> {
         let mut file = File::open(path)?;
         let file_len = file.metadata()?.len();
@@ -302,21 +354,31 @@ impl MappedGgufFile {
         Self::check_budget(gated_bytes, mem, policy)?;
 
         let backing = map_file_backing(&mut file, file_len as usize)?;
-        let _ = backing.advise_hugepage();
-        // Dense inference reads all the projection weights. Fault pages in
-        // sequentially during load rather than blocking all GEMM workers on
-        // scattered first touches. Keep metadata probes and large models lazy.
-        #[cfg(windows)]
-        if dense && file_len.div_ceil(1024) <= mem.safe_model_budget_kib / 2 {
-            for page in backing.as_slice().chunks(4096) {
-                std::hint::black_box(page[0]);
+        if evict_pages {
+            let _ = backing.advise_sequential();
+        } else {
+            let _ = backing.advise_hugepage();
+            // Dense inference reads all the projection weights. Fault pages in
+            // sequentially during load rather than blocking all GEMM workers on
+            // scattered first touches. Keep metadata probes and large models lazy.
+            #[cfg(windows)]
+            if dense && file_len.div_ceil(1024) <= mem.safe_model_budget_kib / 2 {
+                for page in backing.as_slice().chunks(4096) {
+                    std::hint::black_box(page[0]);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            if (file_len / 1024) <= (mem.safe_model_budget_kib / 4).max(1) {
+                backing.advise_willneed_all();
             }
         }
-        #[cfg(target_os = "linux")]
-        if (file_len / 1024) <= (mem.safe_model_budget_kib / 4).max(1) {
-            backing.advise_willneed_all();
+        let mut mapped = Self::from_parts(meta, backing);
+        mapped.evict_pages = evict_pages;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if evict_pages {
+            mapped.advise_file = Some(file);
         }
-        Ok(Some(Self::from_parts(meta, backing)))
+        Ok(Some(mapped))
     }
 
     /// Memory-map an already-open Unix/Android file descriptor without closing `raw_fd`.
@@ -362,7 +424,67 @@ impl MappedGgufFile {
             model_sha256: Default::default(),
             fast_guard_sha256: Default::default(),
             backing,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            advise_file: None,
+            evict_pages: false,
         }
+    }
+
+    pub fn evict_pages_enabled(&self) -> bool {
+        self.evict_pages
+    }
+
+    pub fn set_evict_pages(&mut self, evict: bool) {
+        self.evict_pages = evict;
+        if evict {
+            let _ = self.backing.advise_sequential();
+        }
+    }
+
+    /// Release resident OS pages strictly inside `slice` when `slice` belongs to this mapping.
+    /// Aligns inward to page boundaries so neighboring tensors sharing a page are undisturbed.
+    pub fn evict_slice(&self, slice: &[u8]) -> bool {
+        if slice.is_empty() {
+            return false;
+        }
+        let all = self.backing.as_slice();
+        let base = all.as_ptr() as usize;
+        let ptr = slice.as_ptr() as usize;
+        let Some(rel_start) = ptr.checked_sub(base) else {
+            return false;
+        };
+        if rel_start
+            .checked_add(slice.len())
+            .is_none_or(|e| e > all.len())
+        {
+            return false;
+        }
+        let evicted = self.backing.evict_range(rel_start, slice.len());
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(ref f) = self.advise_file {
+            use std::os::unix::io::AsRawFd;
+            let ps = page_size_bytes();
+            let page_start = rel_start.div_ceil(ps).saturating_mul(ps);
+            let page_end =
+                (rel_start.saturating_add(slice.len()).min(all.len()) / ps).saturating_mul(ps);
+            if page_end > page_start {
+                unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        page_start as libc::off_t,
+                        (page_end - page_start) as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+            }
+        }
+        evicted
+    }
+
+    /// Release all clean mapped pages of this GGUF file from the process working set / RSS.
+    pub fn evict_all_pages(&self) -> bool {
+        let all = self.backing.as_slice();
+        self.evict_slice(all)
     }
 
     /// Hash the complete immutable GGUF once when a sidecar needs it.
@@ -924,6 +1046,7 @@ mod win_mem {
     pub(super) const MEM_RESERVE: u32 = 0x2000;
     pub(super) const MEM_RELEASE: u32 = 0x8000;
     pub(super) const MEM_LARGE_PAGES: u32 = 0x2000_0000;
+    pub(super) const ERROR_NOT_LOCKED: u32 = 158;
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -951,6 +1074,8 @@ mod win_mem {
             flProtect: u32,
         ) -> *mut c_void;
         pub(super) fn VirtualFree(lpAddress: *mut c_void, dwSize: usize, dwFreeType: u32) -> i32;
+        pub(super) fn VirtualUnlock(lpAddress: *const c_void, dwSize: usize) -> i32;
+        pub(super) fn GetLastError() -> u32;
         pub(super) fn GetLargePageMinimum() -> usize;
     }
 }
@@ -1642,6 +1767,40 @@ mod tests {
         assert_eq!(report.first_tensor_fnv1a_64, expected_hash);
         assert!(report.checksums_match_across_5_loads);
         assert!(report.arena_aligned_64);
+    }
+
+    #[test]
+    fn evict_slice_validates_bounds_and_releases_pages() {
+        let (bytes, _) = build_synthetic_gguf(64 * 1024);
+        let dir = default_writable_temp_dir();
+        let path = dir.join(format!("pnpu_evict_test_{}.gguf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let _guard = TempFileGuard(path.clone());
+        let mem = sample_mem(3_000_000, 2_000_000);
+        let mapped = MappedGgufFile::open_streaming(
+            path.to_str().unwrap(),
+            &mem,
+            MemoryGatePolicy::Safe,
+            true,
+        )
+        .unwrap();
+        assert!(mapped.evict_pages_enabled());
+        let (_, view) = mapped.first_tensor_view().unwrap();
+        let foreign = [0u8; 8192];
+        assert!(!mapped.evict_slice(&foreign));
+        assert!(!mapped.evict_slice(&[]));
+        let sum_before: u64 = view.bytes.iter().map(|&b| b as u64).sum();
+        assert!(mapped.evict_slice(view.bytes));
+        let sum_after: u64 = view.bytes.iter().map(|&b| b as u64).sum();
+        assert_eq!(sum_before, sum_after);
+        #[cfg(unix)]
+        {
+            let snap = mapped.residency_snapshot();
+            assert!(snap.mincore_supported);
+            assert!(mapped.evict_all_pages());
+            let after = mapped.residency_snapshot();
+            assert!(after.resident_pages <= snap.resident_pages);
+        }
     }
 }
 

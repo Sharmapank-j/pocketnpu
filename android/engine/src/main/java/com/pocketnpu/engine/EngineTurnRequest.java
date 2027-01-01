@@ -13,6 +13,8 @@ public final class EngineTurnRequest {
     public final boolean toolPlan;
     public final boolean trimLowMemory;
     public final Boolean enableThinking;
+    public final String reasoningEffort;
+    public final Boolean enableGpuPrefill;
 
     public EngineTurnRequest(
         String messagesJson,
@@ -24,6 +26,32 @@ public final class EngineTurnRequest {
         boolean trimLowMemory,
         Boolean enableThinking
     ) {
+        this(
+            messagesJson,
+            imagePacket,
+            resetConversation,
+            contextLen,
+            maxTokens,
+            toolPlan,
+            trimLowMemory,
+            enableThinking,
+            null,
+            null
+        );
+    }
+
+    public EngineTurnRequest(
+        String messagesJson,
+        byte[] imagePacket,
+        boolean resetConversation,
+        int contextLen,
+        int maxTokens,
+        boolean toolPlan,
+        boolean trimLowMemory,
+        Boolean enableThinking,
+        String reasoningEffort,
+        Boolean enableGpuPrefill
+    ) {
         this.messagesJson = messagesJson;
         this.imagePacket = imagePacket;
         this.resetConversation = resetConversation;
@@ -32,6 +60,8 @@ public final class EngineTurnRequest {
         this.toolPlan = toolPlan;
         this.trimLowMemory = trimLowMemory;
         this.enableThinking = enableThinking;
+        this.reasoningEffort = reasoningEffort;
+        this.enableGpuPrefill = enableGpuPrefill;
     }
 
     public String toNativeRequestJson() throws JSONException {
@@ -44,6 +74,12 @@ public final class EngineTurnRequest {
             .put("trim_low_memory", trimLowMemory);
         if (enableThinking != null) {
             obj.put("enable_thinking", enableThinking.booleanValue());
+        }
+        if (reasoningEffort != null && !reasoningEffort.isEmpty()) {
+            obj.put("reasoning_effort", reasoningEffort);
+        }
+        if (enableGpuPrefill != null) {
+            obj.put("enable_gpu_prefill", enableGpuPrefill.booleanValue());
         }
         return obj.toString();
     }

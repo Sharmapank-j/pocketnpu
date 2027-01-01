@@ -1,7 +1,7 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : require
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Cooperative BN=32 x BM=8 tiled Q8_0 DP4A GEMM (128 threads, 100% occupancy).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(push_constant) uniform PushConstants {
     uint M;
@@ -21,7 +21,10 @@ layout(set = 0, binding = 2) writeonly buffer BufC {
     float data_c[];
 };
 
-shared float s_part[32];
+shared float s_amax[4][32];
+shared int s_qi[4][32];
+shared float s_da[8];
+shared int s_aq[8][8];
 
 uint load_u8(uint byte_off) {
     uint word = words_b[byte_off >> 2u];
@@ -59,59 +62,88 @@ int pnpu_sdot4(int w_pack, int a_pack) {
 }
 
 void main() {
-    uint n = gl_WorkGroupID.x;
-    uint m = gl_WorkGroupID.y;
-    uint tid = gl_LocalInvocationID.x;
-    if (m >= pc.M || n >= pc.N) {
-        return;
-    }
-
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint n = gl_WorkGroupID.x * 32u + lx;
+    uint m_base = gl_WorkGroupID.y * 8u;
     uint blocks_per_row = pc.K / 32u;
     uint row_bytes = blocks_per_row * 34u;
-    float acc = 0.0;
+    uint r0 = ly;
+    uint r1 = ly + 4u;
+    bool valid_n = n < pc.N;
+    bool valid_r0 = (m_base + r0) < pc.M;
+    bool valid_r1 = (m_base + r1) < pc.M;
 
-    for (uint blk = tid; blk < blocks_per_row; blk += 32u) {
-        uint a_base = m * pc.K + blk * 32u;
-        float amax = 0.0;
-        for (uint i = 0u; i < 32u; ++i) {
-            amax = max(amax, abs(data_a[a_base + i]));
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+
+    for (uint blk = 0u; blk < blocks_per_row; ++blk) {
+        uint k_off = blk * 32u + lx;
+        for (uint step = 0u; step < 2u; ++step) {
+            uint r = ly + step * 4u;
+            uint m_idx = m_base + r;
+            float v = (m_idx < pc.M) ? data_a[m_idx * pc.K + k_off] : 0.0;
+            s_amax[ly][lx] = abs(v);
+            memoryBarrierShared();
+            barrier();
+            for (uint s = 16u; s > 0u; s >>= 1u) {
+                if (lx < s) {
+                    s_amax[ly][lx] = max(s_amax[ly][lx], s_amax[ly][lx + s]);
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+            float da = s_amax[ly][0] / 127.0;
+            float inv_a = (da > 0.0) ? (1.0 / da) : 0.0;
+            if (lx == 0u) {
+                s_da[r] = da;
+            }
+            s_qi[ly][lx] = clamp(int(roundEven(v * inv_a)), -127, 127);
+            memoryBarrierShared();
+            barrier();
+            if ((lx & 3u) == 0u) {
+                s_aq[r][lx >> 2u] = pack_i8x4(
+                    s_qi[ly][lx],
+                    s_qi[ly][lx + 1u],
+                    s_qi[ly][lx + 2u],
+                    s_qi[ly][lx + 3u]
+                );
+            }
+            memoryBarrierShared();
+            barrier();
         }
-        float d_a = amax / 127.0;
-        float inv_a = (d_a > 0.0) ? (1.0 / d_a) : 0.0;
 
-        uint b_base = n * row_bytes + blk * 34u;
-        float d_w = load_f16(b_base);
-        uint q_base = b_base + 2u;
-
-        int isum = 0;
-        for (uint q = 0u; q < 32u; q += 4u) {
-            int a0 = clamp(int(roundEven(data_a[a_base + q] * inv_a)), -127, 127);
-            int a1 = clamp(int(roundEven(data_a[a_base + q + 1u] * inv_a)), -127, 127);
-            int a2 = clamp(int(roundEven(data_a[a_base + q + 2u] * inv_a)), -127, 127);
-            int a3 = clamp(int(roundEven(data_a[a_base + q + 3u] * inv_a)), -127, 127);
-            int a_pack = pack_i8x4(a0, a1, a2, a3);
-            int w_pack = load_packed4(q_base + q);
-            isum += pnpu_sdot4(w_pack, a_pack);
+        if (valid_n) {
+            uint b_base = n * row_bytes + blk * 34u;
+            float d_w = load_f16(b_base);
+            uint q_base = b_base + 2u;
+            int isum0 = 0;
+            int isum1 = 0;
+            for (uint q = 0u; q < 8u; ++q) {
+                int w_p = load_packed4(q_base + q * 4u);
+                if (valid_r0) {
+                    isum0 += pnpu_sdot4(w_p, s_aq[r0][q]);
+                }
+                if (valid_r1) {
+                    isum1 += pnpu_sdot4(w_p, s_aq[r1][q]);
+                }
+            }
+            if (valid_r0) {
+                acc0 += (d_w * s_da[r0]) * float(isum0);
+            }
+            if (valid_r1) {
+                acc1 += (d_w * s_da[r1]) * float(isum1);
+            }
         }
-        acc += (d_w * d_a) * float(isum);
+        barrier();
     }
 
-    float sg_sum = subgroupAdd(acc);
-    if (gl_NumSubgroups == 1u) {
-        if (tid == 0u) {
-            data_c[m * pc.N + n] = sg_sum;
+    if (valid_n) {
+        if (valid_r0) {
+            data_c[(m_base + r0) * pc.N + n] = acc0;
         }
-        return;
-    }
-    if (subgroupElect()) {
-        s_part[gl_SubgroupID] = sg_sum;
-    }
-    barrier();
-    if (tid == 0u) {
-        float total = 0.0;
-        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
-            total += s_part[s];
+        if (valid_r1) {
+            data_c[(m_base + r1) * pc.N + n] = acc1;
         }
-        data_c[m * pc.N + n] = total;
     }
 }

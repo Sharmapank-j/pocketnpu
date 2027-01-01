@@ -163,11 +163,13 @@ fn run_hw_report(args: &[String]) -> ExitCode {
 
 fn run_backends_cmd(args: &[String]) -> ExitCode {
     let mut json = false;
+    let mut verify_vulkan = false;
     for arg in args {
         match arg.as_str() {
             "--json" => json = true,
+            "--verify-vulkan" => verify_vulkan = true,
             "-h" | "--help" => {
-                println!("Usage: pocketnpu backends [--json]");
+                println!("Usage: pocketnpu backends [--json] [--verify-vulkan]");
                 return ExitCode::SUCCESS;
             }
             other => {
@@ -177,7 +179,18 @@ fn run_backends_cmd(args: &[String]) -> ExitCode {
         }
     }
     let hw = HardwareProfile::collect();
-    let registry = BackendRegistry::discover(&hw);
+    let mut registry = BackendRegistry::discover(&hw);
+    if verify_vulkan {
+        match offload::PrefillOffload::verify_and_promote(&mut registry, false) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!("Vulkan live parity self-test did not promote backend.");
+            }
+            Err(err) => {
+                eprintln!("Vulkan self-test unavailable: {err}");
+            }
+        }
+    }
     if json {
         println!(
             "{}",

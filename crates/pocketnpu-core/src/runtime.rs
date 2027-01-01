@@ -285,8 +285,63 @@ impl BundleInferenceSession {
         let primary_meta = &bundle.primary().meta;
 
         if primary_meta.is_hybrid_moe_arch() {
+            let primary_tier = bundle.primary().provider.capabilities().kind;
+            if primary_tier == crate::storage_provider::StorageTier::ExternalRemovable {
+                return Err(RuntimeError::InvalidRequest(
+                    crate::distributed::plan_hybrid_moe_tiers(
+                        crate::distributed::HybridMoeTierRequest {
+                            vram_total_mib: 0,
+                            vram_free_mib: 0,
+                            host_ram_free_mib: (hw.memory.available_kib / 1024) as usize,
+                            dense_trunk_mib: 0,
+                            attention_and_router_mib: 0,
+                            kv_cache_mib: 0,
+                            shared_experts_mib: 0,
+                            routed_experts_mib: 0,
+                            ple_table_mib: 0,
+                            cold_backing_tier: primary_tier,
+                        },
+                    )
+                    .unwrap_err(),
+                ));
+            }
+            let mut expert_budget_bytes = schedule.expert_cache_budget_bytes;
+            if primary_tier == crate::storage_provider::StorageTier::InternalFlash {
+                let total_bytes: u64 = bundle.components.iter().map(|c| c.provider.len()).sum();
+                let trunk_mib = estimate_trunk_non_expert_bytes(&bundle) / (1024 * 1024);
+                let ple_mib = bundle
+                    .ple()
+                    .map(|p| (p.provider.len() / (1024 * 1024)) as usize)
+                    .unwrap_or(0);
+                let routed_mib = ((total_bytes / (1024 * 1024)) as usize)
+                    .saturating_sub(trunk_mib)
+                    .saturating_sub(ple_mib);
+                let (vram_total_mib, vram_free_mib) = (0usize, 0usize);
+                if let Ok(tier_plan) = crate::distributed::plan_hybrid_moe_tiers(
+                    crate::distributed::HybridMoeTierRequest {
+                        vram_total_mib,
+                        vram_free_mib,
+                        host_ram_free_mib: (hw.memory.available_kib / 1024) as usize,
+                        dense_trunk_mib: trunk_mib,
+                        attention_and_router_mib: 0,
+                        kv_cache_mib: 0,
+                        shared_experts_mib: 0,
+                        routed_experts_mib: routed_mib,
+                        ple_table_mib: ple_mib,
+                        cold_backing_tier: primary_tier,
+                    },
+                ) {
+                    let cap_bytes = tier_plan
+                        .host_ram_cache_budget_mib
+                        .saturating_mul(1024 * 1024);
+                    if cap_bytes > 0 {
+                        expert_budget_bytes = expert_budget_bytes.min(cap_bytes);
+                    }
+                    schedule.notes.push(tier_plan.notes);
+                }
+            }
             let cache_cfg = ExpertCacheConfig {
-                budget_bytes: schedule.expert_cache_budget_bytes,
+                budget_bytes: expert_budget_bytes,
                 io_threads: schedule.io_threads,
                 verify_sidecar_checksums: false,
                 enable_prefetch: schedule.enable_prefetch,
@@ -454,13 +509,12 @@ impl BundleInferenceSession {
                     .trim_to_low_memory(&mut h.state, target_expert_bytes, 1024)
             }
             SessionEngine::Classic(c) => {
+                let evicted = c.mapped.evict_all_pages();
                 let had = c.prefix_state.is_some();
                 if had {
                     c.prefix_state = None;
-                    1
-                } else {
-                    0
                 }
+                usize::from(had || evicted)
             }
         }
     }
@@ -1368,7 +1422,7 @@ fn finish_hybrid_report(
 
 fn open_classic_mapped(
     bundle: &ModelBundle,
-    _cfg: &BundleSessionConfig,
+    cfg: &BundleSessionConfig,
     hw: &HardwareProfile,
 ) -> Result<MappedGgufFile, RuntimeError> {
     if bundle.shard_indices.len() > 1 {
@@ -1376,21 +1430,27 @@ fn open_classic_mapped(
             "split shards for dense non-MoE models require out-of-core shard support".into(),
         ));
     }
+    let evict_pages = matches!(
+        cfg.profile,
+        OperatingProfile::UltraLowRam | OperatingProfile::StorageStreaming
+    ) || (cfg.profile == OperatingProfile::LowRam
+        && bundle.primary().provider.len() > hw.memory.available_kib.saturating_mul(1024) / 2);
     #[cfg(unix)]
-    if let Some((_, fd)) = _cfg.spec.unix_fds.first() {
-        if _cfg.spec.model_inputs.is_empty() {
-            return Ok(MappedGgufFile::from_fd(
-                *fd,
-                &hw.memory,
-                MemoryGatePolicy::Safe,
-            )?);
+    if let Some((_, fd)) = cfg.spec.unix_fds.first() {
+        if cfg.spec.model_inputs.is_empty() {
+            let mut mapped = MappedGgufFile::from_fd(*fd, &hw.memory, MemoryGatePolicy::Safe)?;
+            if evict_pages {
+                mapped.set_evict_pages(true);
+            }
+            return Ok(mapped);
         }
     }
     let src = &bundle.primary().source_id;
-    Ok(MappedGgufFile::open(
+    Ok(MappedGgufFile::open_streaming(
         src,
         &hw.memory,
         MemoryGatePolicy::Safe,
+        evict_pages,
     )?)
 }
 

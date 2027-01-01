@@ -1,7 +1,9 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Coalesced K-warp BN=4 x BM=8 tiled Q6_K DP4A GEMM (128 threads, 4 warps = 4 output rows).
+// All 32 lanes read contiguous 32-bit words of ql[0..128].
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(push_constant) uniform PushConstants {
     uint M;
@@ -21,7 +23,10 @@ layout(set = 0, binding = 2) writeonly buffer BufC {
     float data_c[];
 };
 
-shared float s_part[32];
+shared float s_amax[4][32];
+shared float s_da[8];
+shared int s_aq[8][64];
+shared float s_part[4][32];
 
 uint load_u8(uint byte_off) {
     uint word = words_b[byte_off >> 2u];
@@ -38,6 +43,18 @@ float load_f16(uint byte_off) {
     return unpackHalf2x16(lo | (hi << 8u)).x;
 }
 
+uint load_packed4_u(uint byte_off) {
+    uint w_idx = byte_off >> 2u;
+    uint byte_lane = byte_off & 3u;
+    uint w0 = words_b[w_idx];
+    if (byte_lane == 0u) {
+        return w0;
+    }
+    uint w1 = words_b[w_idx + 1u];
+    uint sh = byte_lane * 8u;
+    return (w0 >> sh) | (w1 << (32u - sh));
+}
+
 int pack_i8x4(int q0, int q1, int q2, int q3) {
     return (q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24);
 }
@@ -51,98 +68,129 @@ int pnpu_sdot4(int w_pack, int a_pack) {
 }
 
 void main() {
-    uint n = gl_WorkGroupID.x;
-    uint m = gl_WorkGroupID.y;
-    uint tid = gl_LocalInvocationID.x;
-    if (m >= pc.M || n >= pc.N) {
-        return;
-    }
-
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint n = gl_WorkGroupID.x * 4u + ly;
+    uint m_base = gl_WorkGroupID.y * 8u;
     uint blocks_per_row = pc.K / 256u;
     uint row_bytes = blocks_per_row * 210u;
-    float acc = 0.0;
+    bool valid_n = n < pc.N;
 
-    for (uint blk = tid; blk < blocks_per_row; blk += 32u) {
-        uint b_base = n * row_bytes + blk * 210u;
-        uint ql_off = b_base;
-        uint qh_off = b_base + 128u;
-        uint sc_off = b_base + 192u;
-        float d_w = load_f16(b_base + 208u);
-        uint a_blk = m * pc.K + blk * 256u;
+    uint half_i = lx >> 4u;       // 0..2
+    uint s_pair = (lx >> 3u) & 1u; // 0 (ql0) or 1 (ql1)
+    uint li = lx & 7u;            // 0..8
+    uint sub = li >> 2u;          // 0 or 1
+    uint a_lo_idx = half_i * 32u + s_pair * 8u + li;
+    uint a_hi_idx = a_lo_idx + 16u;
+    uint sh_lo = s_pair * 2u;     // 0 or 2
+    uint sh_hi = sh_lo + 4u;      // 4 or 6
 
-        // Match Q8_K superblock quantization across 256 elements.
-        float amax = 0.0;
-        for (uint i = 0u; i < 256u; ++i) {
-            amax = max(amax, abs(data_a[a_blk + i]));
-        }
-        float d_a = amax / 127.0;
-        float inv_a = (d_a > 0.0) ? (1.0 / d_a) : 0.0;
+    float acc[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        acc[r] = 0.0;
+    }
 
-        int block_sumi = 0;
-        for (uint half_i = 0u; half_i < 2u; ++half_i) {
-            uint ql_h = ql_off + half_i * 64u;
-            uint qh_h = qh_off + half_i * 32u;
-            uint sc_h = sc_off + half_i * 8u;
-            uint a_h = a_blk + half_i * 128u;
-
-            for (uint sub = 0u; sub < 2u; ++sub) {
-                uint off = sub * 16u;
-                int s0 = 0;
-                int s1 = 0;
-                int s2 = 0;
-                int s3 = 0;
-                for (uint l = 0u; l < 16u; l += 4u) {
-                    int w0 = 0, w1 = 0, w2 = 0, w3 = 0;
-                    int a0_a[4], a1_a[4], a2_a[4], a3_a[4];
-                    for (uint k = 0u; k < 4u; ++k) {
-                        uint idx = off + l + k;
-                        uint ql0 = load_u8(ql_h + idx);
-                        uint ql1 = load_u8(ql_h + idx + 32u);
-                        uint qh = load_u8(qh_h + idx);
-                        int q1 = int((ql0 & 0x0Fu) | ((qh & 0x03u) << 4u)) - 32;
-                        int q2 = int((ql1 & 0x0Fu) | (((qh >> 2u) & 0x03u) << 4u)) - 32;
-                        int q3 = int((ql0 >> 4u) | (((qh >> 4u) & 0x03u) << 4u)) - 32;
-                        int q4 = int((ql1 >> 4u) | (((qh >> 6u) & 0x03u) << 4u)) - 32;
-                        uint shift = k * 8u;
-                        w0 |= (q1 & 0xFF) << shift;
-                        w1 |= (q2 & 0xFF) << shift;
-                        w2 |= (q3 & 0xFF) << shift;
-                        w3 |= (q4 & 0xFF) << shift;
-                        a0_a[k] = clamp(int(roundEven(data_a[a_h + idx] * inv_a)), -127, 127);
-                        a1_a[k] = clamp(int(roundEven(data_a[a_h + idx + 32u] * inv_a)), -127, 127);
-                        a2_a[k] = clamp(int(roundEven(data_a[a_h + idx + 64u] * inv_a)), -127, 127);
-                        a3_a[k] = clamp(int(roundEven(data_a[a_h + idx + 96u] * inv_a)), -127, 127);
-                    }
-                    s0 += pnpu_sdot4(w0, pack_i8x4(a0_a[0], a0_a[1], a0_a[2], a0_a[3]));
-                    s1 += pnpu_sdot4(w1, pack_i8x4(a1_a[0], a1_a[1], a1_a[2], a1_a[3]));
-                    s2 += pnpu_sdot4(w2, pack_i8x4(a2_a[0], a2_a[1], a2_a[2], a2_a[3]));
-                    s3 += pnpu_sdot4(w3, pack_i8x4(a3_a[0], a3_a[1], a3_a[2], a3_a[3]));
+    for (uint blk = 0u; blk < blocks_per_row; ++blk) {
+        uint blk_k = blk * 256u + lx * 8u;
+        for (uint step = 0u; step < 2u; ++step) {
+            uint r = ly + step * 4u;
+            uint m_idx = m_base + r;
+            float av[8];
+            float lm = 0.0;
+            if (m_idx < pc.M) {
+                uint ab = m_idx * pc.K + blk_k;
+                for (uint i = 0u; i < 8u; ++i) {
+                    float v = data_a[ab + i];
+                    av[i] = v;
+                    lm = max(lm, abs(v));
                 }
-                block_sumi += load_i8(sc_h + sub) * s0
-                    + load_i8(sc_h + sub + 2u) * s1
-                    + load_i8(sc_h + sub + 4u) * s2
-                    + load_i8(sc_h + sub + 6u) * s3;
+            } else {
+                for (uint i = 0u; i < 8u; ++i) {
+                    av[i] = 0.0;
+                }
+            }
+            s_amax[ly][lx] = lm;
+            memoryBarrierShared();
+            barrier();
+            for (uint s = 16u; s > 0u; s >>= 1u) {
+                if (lx < s) {
+                    s_amax[ly][lx] = max(s_amax[ly][lx], s_amax[ly][lx + s]);
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+            float da = s_amax[ly][0] / 127.0;
+            float inv_a = (da > 0.0) ? (1.0 / da) : 0.0;
+            if (lx == 0u) {
+                s_da[r] = da;
+            }
+            int qv[8];
+            for (uint i = 0u; i < 8u; ++i) {
+                qv[i] = clamp(int(roundEven(av[i] * inv_a)), -127, 127);
+            }
+            s_aq[r][lx * 2u] = pack_i8x4(qv[0], qv[1], qv[2], qv[3]);
+            s_aq[r][lx * 2u + 1u] = pack_i8x4(qv[4], qv[5], qv[6], qv[7]);
+            memoryBarrierShared();
+            barrier();
+        }
+
+        if (valid_n) {
+            uint b_base = n * row_bytes + blk * 210u;
+            uint ql_off = b_base + half_i * 64u + s_pair * 32u + li * 4u;
+            uint qh_off = b_base + 128u + half_i * 32u + li * 4u;
+            uint sc_h = b_base + 192u + half_i * 8u + s_pair * 2u + sub;
+            float d_w = load_f16(b_base + 208u);
+
+            uint ql = load_packed4_u(ql_off);
+            uint qh = load_packed4_u(qh_off);
+            int w_lo = pack_i8x4(
+                int((ql & 0x0Fu) | (((qh >> sh_lo) & 0x03u) << 4u)) - 32,
+                int(((ql >> 8u) & 0x0Fu) | (((qh >> (8u + sh_lo)) & 0x03u) << 4u)) - 32,
+                int(((ql >> 16u) & 0x0Fu) | (((qh >> (16u + sh_lo)) & 0x03u) << 4u)) - 32,
+                int(((ql >> 24u) & 0x0Fu) | (((qh >> (24u + sh_lo)) & 0x03u) << 4u)) - 32
+            );
+            int w_hi = pack_i8x4(
+                int(((ql >> 4u) & 0x0Fu) | (((qh >> sh_hi) & 0x03u) << 4u)) - 32,
+                int(((ql >> 12u) & 0x0Fu) | (((qh >> (8u + sh_hi)) & 0x03u) << 4u)) - 32,
+                int(((ql >> 20u) & 0x0Fu) | (((qh >> (16u + sh_hi)) & 0x03u) << 4u)) - 32,
+                int(((ql >> 28u) & 0x0Fu) | (((qh >> (24u + sh_hi)) & 0x03u) << 4u)) - 32
+            );
+            int sc_lo = load_i8(sc_h);
+            int sc_hi = load_i8(sc_h + 4u);
+
+            for (uint r = 0u; r < 8u; ++r) {
+                if ((m_base + r) < pc.M) {
+                    int s_lo = pnpu_sdot4(w_lo, s_aq[r][a_lo_idx]);
+                    int s_hi = pnpu_sdot4(w_hi, s_aq[r][a_hi_idx]);
+                    acc[r] += (d_w * s_da[r]) * float(sc_lo * s_lo + sc_hi * s_hi);
+                }
             }
         }
-        acc += (d_w * d_a) * float(block_sumi);
+        barrier();
     }
 
-    float sg_sum = subgroupAdd(acc);
-    if (gl_NumSubgroups == 1u) {
-        if (tid == 0u) {
-            data_c[m * pc.N + n] = sg_sum;
+    if (valid_n) {
+        for (uint r = 0u; r < 8u; ++r) {
+            if ((m_base + r) < pc.M) {
+                if (gl_SubgroupSize >= 32u) {
+                    float total = subgroupAdd(acc[r]);
+                    if (lx == 0u) {
+                        data_c[(m_base + r) * pc.N + n] = total;
+                    }
+                } else {
+                    s_part[ly][lx] = acc[r];
+                    memoryBarrierShared();
+                    barrier();
+                    if (lx == 0u) {
+                        float total = 0.0;
+                        for (uint i = 0u; i < 32u; ++i) {
+                            total += s_part[ly][i];
+                        }
+                        data_c[(m_base + r) * pc.N + n] = total;
+                    }
+                    barrier();
+                }
+            }
         }
-        return;
-    }
-    if (subgroupElect()) {
-        s_part[gl_SubgroupID] = sg_sum;
-    }
-    barrier();
-    if (tid == 0u) {
-        float total = 0.0;
-        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
-            total += s_part[s];
-        }
-        data_c[m * pc.N + n] = total;
     }
 }

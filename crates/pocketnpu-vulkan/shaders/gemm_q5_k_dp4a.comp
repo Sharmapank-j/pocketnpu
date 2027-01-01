@@ -1,7 +1,9 @@
 #version 450
 #extension GL_KHR_shader_subgroup_arithmetic : require
 
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+// Coalesced K-warp BN=4 x BM=8 tiled Q5_K DP4A GEMM (128 threads, 4 warps = 4 output rows).
+// All 32 lanes in each warp read consecutive 32-bit words of qs[0..128] (100% coalesced).
+layout(local_size_x = 32, local_size_y = 4, local_size_z = 1) in;
 
 layout(push_constant) uniform PushConstants {
     uint M;
@@ -21,27 +23,31 @@ layout(set = 0, binding = 2) writeonly buffer BufC {
     float data_c[];
 };
 
-shared float s_part[32];
-
-uint load_u8(uint byte_off) {
-    uint word = words_b[byte_off >> 2u];
-    return (word >> ((byte_off & 3u) * 8u)) & 0xFFu;
-}
+shared float s_amax[4][32];
+shared int s_tmp_i[4][32];
+shared float s_da[8];
+shared int s_aq[8][64];
+shared int s_bsum[8][8];
+shared float s_part[4][32];
 
 float load_f16(uint byte_off) {
-    uint lo = load_u8(byte_off);
-    uint hi = load_u8(byte_off + 1u);
-    return unpackHalf2x16(lo | (hi << 8u)).x;
+    uint word = words_b[byte_off >> 2u];
+    uint sh = (byte_off & 2u) * 8u;
+    return unpackHalf2x16((word >> sh) & 0xFFFFu).x;
 }
 
-void get_scale_min_k4(uint j, uint scales_off, out uint sc, out uint mn) {
+void get_scale_min_k4_u32(uint j, uint sc_word_base, out uint sc, out uint mn) {
+    uint w0 = words_b[sc_word_base];
+    uint w1 = words_b[sc_word_base + 1u];
+    uint w2 = words_b[sc_word_base + 2u];
     if (j < 4u) {
-        sc = load_u8(scales_off + j) & 63u;
-        mn = load_u8(scales_off + j + 4u) & 63u;
+        sc = (w0 >> (j * 8u)) & 63u;
+        mn = (w1 >> (j * 8u)) & 63u;
     } else {
-        uint s_j4 = load_u8(scales_off + j + 4u);
-        uint s_jm4 = load_u8(scales_off + j - 4u);
-        uint s_j = load_u8(scales_off + j);
+        uint sh = (j - 4u) * 8u;
+        uint s_j4 = (w2 >> sh) & 0xFFu;
+        uint s_jm4 = (w0 >> sh) & 0xFFu;
+        uint s_j = (w1 >> sh) & 0xFFu;
         sc = (s_j4 & 0x0Fu) | ((s_jm4 >> 6u) << 4u);
         mn = (s_j4 >> 4u) | ((s_j >> 6u) << 4u);
     }
@@ -60,108 +66,142 @@ int pnpu_sdot4(int w_pack, int a_pack) {
 }
 
 void main() {
-    uint n = gl_WorkGroupID.x;
-    uint m = gl_WorkGroupID.y;
-    uint tid = gl_LocalInvocationID.x;
-    if (m >= pc.M || n >= pc.N) {
-        return;
-    }
-
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    uint n = gl_WorkGroupID.x * 4u + ly;
+    uint m_base = gl_WorkGroupID.y * 8u;
     uint blocks_per_row = pc.K / 256u;
     uint row_bytes = blocks_per_row * 176u;
-    float acc = 0.0;
+    bool valid_n = n < pc.N;
 
-    for (uint blk = tid; blk < blocks_per_row; blk += 32u) {
-        uint b_base = n * row_bytes + blk * 176u;
-        float d_w = load_f16(b_base);
-        float dmin_w = load_f16(b_base + 2u);
-        uint scales_off = b_base + 4u;
-        uint qh_off = b_base + 16u;
-        uint qs_off = b_base + 48u;
-        uint a_blk = m * pc.K + blk * 256u;
+    uint chunk = lx >> 3u;     // 0..4
+    uint li = lx & 7u;         // 0..8
+    uint sh1 = 2u * chunk;
+    uint sh2 = sh1 + 1u;
+    uint ca0 = chunk * 16u + li;
+    uint ca1 = ca0 + 8u;
+    uint sc_j0 = 2u * chunk;
+    uint sc_j1 = sc_j0 + 1u;
 
-        float amax = 0.0;
-        for (uint i = 0u; i < 256u; ++i) {
-            amax = max(amax, abs(data_a[a_blk + i]));
-        }
-        float d_a = amax / 127.0;
-        float inv_a = (d_a > 0.0) ? (1.0 / d_a) : 0.0;
+    float acc[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        acc[r] = 0.0;
+    }
 
-        int sumi_sc = 0;
-        int sumi_m = 0;
-        for (uint chunk = 0u; chunk < 4u; ++chunk) {
-            uint sc0, mn0, sc1, mn1;
-            get_scale_min_k4(2u * chunk, scales_off, sc0, mn0);
-            get_scale_min_k4(2u * chunk + 1u, scales_off, sc1, mn1);
-            uint u1 = 1u << (2u * chunk);
-            uint u2 = 2u << (2u * chunk);
-            uint cq = qs_off + chunk * 32u;
-            uint ca0 = a_blk + chunk * 64u;
-            uint ca1 = ca0 + 32u;
-
-            int dot0 = 0;
-            int dot1 = 0;
-            int bsum0 = 0;
-            int bsum1 = 0;
-            for (uint l = 0u; l < 32u; l += 4u) {
-                uint q0 = load_u8(cq + l);
-                uint q1 = load_u8(cq + l + 1u);
-                uint q2 = load_u8(cq + l + 2u);
-                uint q3 = load_u8(cq + l + 3u);
-                uint h0 = load_u8(qh_off + l);
-                uint h1 = load_u8(qh_off + l + 1u);
-                uint h2 = load_u8(qh_off + l + 2u);
-                uint h3 = load_u8(qh_off + l + 3u);
-
-                int w_lo = pack_i8x4(
-                    int((q0 & 0x0Fu) | (((h0 & u1) != 0u) ? 16u : 0u)),
-                    int((q1 & 0x0Fu) | (((h1 & u1) != 0u) ? 16u : 0u)),
-                    int((q2 & 0x0Fu) | (((h2 & u1) != 0u) ? 16u : 0u)),
-                    int((q3 & 0x0Fu) | (((h3 & u1) != 0u) ? 16u : 0u))
-                );
-                int w_hi = pack_i8x4(
-                    int((q0 >> 4u) | (((h0 & u2) != 0u) ? 16u : 0u)),
-                    int((q1 >> 4u) | (((h1 & u2) != 0u) ? 16u : 0u)),
-                    int((q2 >> 4u) | (((h2 & u2) != 0u) ? 16u : 0u)),
-                    int((q3 >> 4u) | (((h3 & u2) != 0u) ? 16u : 0u))
-                );
-
-                int a00 = clamp(int(roundEven(data_a[ca0 + l] * inv_a)), -127, 127);
-                int a01 = clamp(int(roundEven(data_a[ca0 + l + 1u] * inv_a)), -127, 127);
-                int a02 = clamp(int(roundEven(data_a[ca0 + l + 2u] * inv_a)), -127, 127);
-                int a03 = clamp(int(roundEven(data_a[ca0 + l + 3u] * inv_a)), -127, 127);
-                dot0 += pnpu_sdot4(w_lo, pack_i8x4(a00, a01, a02, a03));
-                bsum0 += a00 + a01 + a02 + a03;
-
-                int a10 = clamp(int(roundEven(data_a[ca1 + l] * inv_a)), -127, 127);
-                int a11 = clamp(int(roundEven(data_a[ca1 + l + 1u] * inv_a)), -127, 127);
-                int a12 = clamp(int(roundEven(data_a[ca1 + l + 2u] * inv_a)), -127, 127);
-                int a13 = clamp(int(roundEven(data_a[ca1 + l + 3u] * inv_a)), -127, 127);
-                dot1 += pnpu_sdot4(w_hi, pack_i8x4(a10, a11, a12, a13));
-                bsum1 += a10 + a11 + a12 + a13;
+    for (uint blk = 0u; blk < blocks_per_row; ++blk) {
+        uint blk_k = blk * 256u + lx * 8u;
+        for (uint step = 0u; step < 2u; ++step) {
+            uint r = ly + step * 4u;
+            uint m_idx = m_base + r;
+            float av[8];
+            float lm = 0.0;
+            if (m_idx < pc.M) {
+                uint ab = m_idx * pc.K + blk_k;
+                for (uint i = 0u; i < 8u; ++i) {
+                    float v = data_a[ab + i];
+                    av[i] = v;
+                    lm = max(lm, abs(v));
+                }
+            } else {
+                for (uint i = 0u; i < 8u; ++i) {
+                    av[i] = 0.0;
+                }
             }
-            sumi_sc += int(sc0) * dot0 + int(sc1) * dot1;
-            sumi_m += int(mn0) * bsum0 + int(mn1) * bsum1;
+            s_amax[ly][lx] = lm;
+            memoryBarrierShared();
+            barrier();
+            for (uint s = 16u; s > 0u; s >>= 1u) {
+                if (lx < s) {
+                    s_amax[ly][lx] = max(s_amax[ly][lx], s_amax[ly][lx + s]);
+                }
+                memoryBarrierShared();
+                barrier();
+            }
+            float da = s_amax[ly][0] / 127.0;
+            float inv_a = (da > 0.0) ? (1.0 / da) : 0.0;
+            if (lx == 0u) {
+                s_da[r] = da;
+            }
+            int qv[8];
+            int sub_s = 0;
+            for (uint i = 0u; i < 8u; ++i) {
+                int q = clamp(int(roundEven(av[i] * inv_a)), -127, 127);
+                qv[i] = q;
+                sub_s += q;
+            }
+            s_aq[r][lx * 2u] = pack_i8x4(qv[0], qv[1], qv[2], qv[3]);
+            s_aq[r][lx * 2u + 1u] = pack_i8x4(qv[4], qv[5], qv[6], qv[7]);
+            s_tmp_i[ly][lx] = sub_s;
+            memoryBarrierShared();
+            barrier();
+            if ((lx & 3u) == 0u) {
+                s_bsum[r][lx >> 2u] = s_tmp_i[ly][lx]
+                    + s_tmp_i[ly][lx + 1u]
+                    + s_tmp_i[ly][lx + 2u]
+                    + s_tmp_i[ly][lx + 3u];
+            }
+            memoryBarrierShared();
+            barrier();
         }
-        acc += (d_w * d_a) * float(sumi_sc) - (dmin_w * d_a) * float(sumi_m);
+
+        if (valid_n) {
+            uint b_base = n * row_bytes + blk * 176u;
+            float d_w = load_f16(b_base);
+            float dmin_w = load_f16(b_base + 2u);
+            uint sc_word_base = (b_base + 4u) >> 2u;
+            uint qh_word_base = (b_base + 16u) >> 2u;
+            uint qs_word_base = (b_base + 48u) >> 2u;
+
+            uint sc0, mn0, sc1, mn1;
+            get_scale_min_k4_u32(sc_j0, sc_word_base, sc0, mn0);
+            get_scale_min_k4_u32(sc_j1, sc_word_base, sc1, mn1);
+
+            // Coalesced 128-byte load across all 32 lanes in the warp!
+            uint qw = words_b[qs_word_base + lx];
+            uint hw = words_b[qh_word_base + li];
+            int w_lo = int((qw & 0x0F0F0F0Fu) | (((hw >> sh1) & 0x01010101u) << 4u));
+            int w_hi = int(((qw >> 4u) & 0x0F0F0F0Fu) | (((hw >> sh2) & 0x01010101u) << 4u));
+
+            // Reuse this single decoded weight word across all 8 prompt rows!
+            for (uint r = 0u; r < 8u; ++r) {
+                if ((m_base + r) < pc.M) {
+                    int d0 = pnpu_sdot4(w_lo, s_aq[r][ca0]);
+                    int d1 = pnpu_sdot4(w_hi, s_aq[r][ca1]);
+                    int sumi_sc = int(sc0) * d0 + int(sc1) * d1;
+                    // Only li == 0 adds the per-chunk minimum subtraction (once per chunk).
+                    int sumi_m = (li == 0u)
+                        ? (int(mn0) * s_bsum[r][sc_j0] + int(mn1) * s_bsum[r][sc_j1])
+                        : 0;
+                    acc[r] += (d_w * s_da[r]) * float(sumi_sc) - (dmin_w * s_da[r]) * float(sumi_m);
+                }
+            }
+        }
+        barrier();
     }
 
-    float sg_sum = subgroupAdd(acc);
-    if (gl_NumSubgroups == 1u) {
-        if (tid == 0u) {
-            data_c[m * pc.N + n] = sg_sum;
+    if (valid_n) {
+        // Reduce across lx=0..32 (one subgroup on NVIDIA/AMD, or via s_part when subgroup < 32).
+        for (uint r = 0u; r < 8u; ++r) {
+            if ((m_base + r) < pc.M) {
+                if (gl_SubgroupSize >= 32u) {
+                    float total = subgroupAdd(acc[r]);
+                    if (lx == 0u) {
+                        data_c[(m_base + r) * pc.N + n] = total;
+                    }
+                } else {
+                    s_part[ly][lx] = acc[r];
+                    memoryBarrierShared();
+                    barrier();
+                    if (lx == 0u) {
+                        float total = 0.0;
+                        for (uint i = 0u; i < 32u; ++i) {
+                            total += s_part[ly][i];
+                        }
+                        data_c[(m_base + r) * pc.N + n] = total;
+                    }
+                    barrier();
+                }
+            }
         }
-        return;
-    }
-    if (subgroupElect()) {
-        s_part[gl_SubgroupID] = sg_sum;
-    }
-    barrier();
-    if (tid == 0u) {
-        float total = 0.0;
-        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
-            total += s_part[s];
-        }
-        data_c[m * pc.N + n] = total;
     }
 }

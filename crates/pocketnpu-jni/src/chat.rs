@@ -47,6 +47,10 @@ struct Turn {
     trim_low_memory: bool,
     #[serde(default)]
     enable_thinking: Option<bool>,
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    #[serde(default)]
+    enable_gpu_prefill: Option<bool>,
 }
 
 struct Callbacks {
@@ -264,6 +268,21 @@ unsafe fn generate(
     if let Some(thinking) = turn.enable_thinking {
         session.cfg.enable_thinking = thinking;
     }
+    if let Some(ref eff) = turn.reasoning_effort {
+        match eff.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" => session.cfg.enable_thinking = false,
+            "low" | "medium" | "high" | "xhigh" | "on" | "true" => {
+                session.cfg.enable_thinking = true;
+            }
+            _ => {}
+        }
+    }
+
+    let mut vk_offload = turn
+        .enable_gpu_prefill
+        .unwrap_or(false)
+        .then(|| pocketnpu_vulkan::PrefillOffload::requested(true, &session.plan))
+        .flatten();
 
     let sampling = if turn.tool_plan {
         SamplingParams::greedy()
@@ -274,6 +293,10 @@ unsafe fn generate(
     let _requested_ctx = turn.context_len.unwrap_or(2048).clamp(512, 8192);
     let failed = Cell::new(false);
 
+    let backend_ref = vk_offload
+        .as_mut()
+        .map(|o| o as &mut dyn pocketnpu_core::transformer::PrefillGemmBackend);
+
     let bundle_rep = session
         .generate_turn(
             &turn.messages,
@@ -282,7 +305,7 @@ unsafe fn generate(
             max_tokens,
             &sampling,
             false,
-            None,
+            backend_ref,
             |piece| {
                 if !callbacks.send(callbacks.token, Some(piece)) {
                     failed.set(true);

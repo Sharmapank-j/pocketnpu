@@ -50,6 +50,8 @@ pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO: u32 = 40;
 pub const VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: u32 = 42;
 pub const VK_STRUCTURE_TYPE_MEMORY_BARRIER: u32 = 46;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: u32 = 1_000_059_000;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2: u32 = 1_000_059_006;
+pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT: u32 = 1_000_237_000;
 pub const VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR: u32 =
     1_000_280_000;
 
@@ -60,12 +62,15 @@ pub const VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU: u32 = 3;
 pub const VK_PHYSICAL_DEVICE_TYPE_CPU: u32 = 4;
 
 pub const VK_QUEUE_COMPUTE_BIT: u32 = 0x0000_0002;
+pub const VK_BUFFER_USAGE_TRANSFER_SRC_BIT: u32 = 0x0000_0001;
+pub const VK_BUFFER_USAGE_TRANSFER_DST_BIT: u32 = 0x0000_0002;
 pub const VK_BUFFER_USAGE_STORAGE_BUFFER_BIT: u32 = 0x0000_0020;
 pub const VK_SHARING_MODE_EXCLUSIVE: u32 = 0;
 
 pub const VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
 pub const VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT: u32 = 0x0000_0002;
 pub const VK_MEMORY_PROPERTY_HOST_COHERENT_BIT: u32 = 0x0000_0004;
+pub const VK_MEMORY_PROPERTY_HOST_CACHED_BIT: u32 = 0x0000_0008;
 
 pub const VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: u32 = 7;
 pub const VK_SHADER_STAGE_COMPUTE_BIT: u32 = 0x0000_0020;
@@ -77,8 +82,11 @@ pub const VK_PIPELINE_BIND_POINT_COMPUTE: u32 = 1;
 
 pub const VK_ACCESS_SHADER_READ_BIT: u32 = 0x0000_0020;
 pub const VK_ACCESS_SHADER_WRITE_BIT: u32 = 0x0000_0040;
+pub const VK_ACCESS_TRANSFER_READ_BIT: u32 = 0x0000_0800;
+pub const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 0x0000_1000;
 pub const VK_ACCESS_HOST_READ_BIT: u32 = 0x0000_2000;
 pub const VK_ACCESS_HOST_WRITE_BIT: u32 = 0x0000_4000;
+pub const VK_PIPELINE_STAGE_TRANSFER_BIT: u32 = 0x0000_1000;
 pub const VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT: u32 = 0x0000_0800;
 pub const VK_PIPELINE_STAGE_HOST_BIT: u32 = 0x0000_4000;
 
@@ -285,6 +293,29 @@ pub struct VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR {
     pub s_type: u32,
     pub p_next: *mut c_void,
     pub shader_integer_dot_product: u32,
+}
+
+#[repr(C)]
+pub struct VkPhysicalDeviceMemoryProperties2 {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub memory_properties: VkPhysicalDeviceMemoryProperties,
+}
+
+#[repr(C)]
+pub struct VkPhysicalDeviceMemoryBudgetPropertiesEXT {
+    pub s_type: u32,
+    pub p_next: *mut c_void,
+    pub heap_budget: [u64; 16],
+    pub heap_usage: [u64; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VkBufferCopy {
+    pub src_offset: u64,
+    pub dst_offset: u64,
+    pub size: u64,
 }
 
 #[repr(C)]
@@ -536,6 +567,8 @@ pub type PfnGetPhysicalDeviceQueueFamilyProperties =
     unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
 pub type PfnGetPhysicalDeviceMemoryProperties =
     unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
+pub type PfnGetPhysicalDeviceMemoryProperties2 =
+    unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties2);
 pub type PfnEnumerateDeviceExtensionProperties = unsafe extern "system" fn(
     VkPhysicalDevice,
     *const c_char,
@@ -660,6 +693,8 @@ pub type PfnCmdBindDescriptorSets = unsafe extern "system" fn(
 pub type PfnCmdPushConstants =
     unsafe extern "system" fn(VkCommandBuffer, VkPipelineLayout, u32, u32, u32, *const c_void);
 pub type PfnCmdDispatch = unsafe extern "system" fn(VkCommandBuffer, u32, u32, u32);
+pub type PfnCmdCopyBuffer =
+    unsafe extern "system" fn(VkCommandBuffer, VkBuffer, VkBuffer, u32, *const VkBufferCopy);
 pub type PfnCmdPipelineBarrier = unsafe extern "system" fn(
     VkCommandBuffer,
     u32,
@@ -694,6 +729,7 @@ pub struct InstanceFns {
     pub get_physical_device_properties: PfnGetPhysicalDeviceProperties,
     pub get_physical_device_queue_family_properties: PfnGetPhysicalDeviceQueueFamilyProperties,
     pub get_physical_device_memory_properties: PfnGetPhysicalDeviceMemoryProperties,
+    pub get_physical_device_memory_properties2: Option<PfnGetPhysicalDeviceMemoryProperties2>,
     pub enumerate_device_extension_properties: Option<PfnEnumerateDeviceExtensionProperties>,
     pub get_physical_device_features2: Option<PfnGetPhysicalDeviceFeatures2>,
     pub create_device: PfnCreateDevice,
@@ -735,6 +771,7 @@ pub struct DeviceFns {
     pub cmd_bind_descriptor_sets: PfnCmdBindDescriptorSets,
     pub cmd_push_constants: PfnCmdPushConstants,
     pub cmd_dispatch: PfnCmdDispatch,
+    pub cmd_copy_buffer: PfnCmdCopyBuffer,
     pub cmd_pipeline_barrier: PfnCmdPipelineBarrier,
     pub queue_submit: PfnQueueSubmit,
     pub create_fence: PfnCreateFence,
@@ -847,6 +884,17 @@ impl InstanceFns {
                 c"vkGetPhysicalDeviceMemoryProperties",
                 PfnGetPhysicalDeviceMemoryProperties
             ),
+            get_physical_device_memory_properties2: {
+                let p = get_proc(inst, c"vkGetPhysicalDeviceMemoryProperties2".as_ptr());
+                if p.is_null() {
+                    None
+                } else {
+                    Some(std::mem::transmute::<
+                        *mut c_void,
+                        PfnGetPhysicalDeviceMemoryProperties2,
+                    >(p))
+                }
+            },
             enumerate_device_extension_properties: {
                 let p = get_proc(inst, c"vkEnumerateDeviceExtensionProperties".as_ptr());
                 if p.is_null() {
@@ -947,6 +995,7 @@ impl DeviceFns {
             ),
             cmd_push_constants: dev_sym!(c"vkCmdPushConstants", PfnCmdPushConstants),
             cmd_dispatch: dev_sym!(c"vkCmdDispatch", PfnCmdDispatch),
+            cmd_copy_buffer: dev_sym!(c"vkCmdCopyBuffer", PfnCmdCopyBuffer),
             cmd_pipeline_barrier: dev_sym!(c"vkCmdPipelineBarrier", PfnCmdPipelineBarrier),
             queue_submit: dev_sym!(c"vkQueueSubmit", PfnQueueSubmit),
             create_fence: dev_sym!(c"vkCreateFence", PfnCreateFence),

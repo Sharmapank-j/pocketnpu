@@ -6,7 +6,10 @@
 //! against `pocketnpu-core` CPU kernels, and calibrates per-subgraph CPU-vs-Vulkan crossover.
 
 pub mod ffi;
+pub mod offload;
 pub mod opencl;
+
+pub use offload::PrefillOffload;
 
 use std::collections::HashMap;
 use std::os::raw::{c_char, c_void};
@@ -15,8 +18,9 @@ use std::time::Instant;
 use ffi::*;
 use pocketnpu_core::bench::f32_dot_row;
 use pocketnpu_core::kernels::{
-    compute_parity_stats, quantize_row_to_gguf_q4_k, quantize_row_to_gguf_q5_k,
-    quantize_row_to_gguf_q6_k, quantize_row_to_gguf_q8_0, quantized_gemm,
+    compute_parity_stats, quantize_row_to_gguf_q4_0, quantize_row_to_gguf_q4_k,
+    quantize_row_to_gguf_q5_k, quantize_row_to_gguf_q6_k, quantize_row_to_gguf_q8_0,
+    quantized_gemm,
 };
 use pocketnpu_core::ops::rmsnorm_into;
 use pocketnpu_core::pool::ClusterPool;
@@ -30,9 +34,14 @@ const SPIRV_GEMM_F32: &[u8] = include_bytes!("../shaders/gemm_f32.spv");
 const SPIRV_GEMM_Q8_0: &[u8] = include_bytes!("../shaders/gemm_q8_0.spv");
 const SPIRV_RMSNORM: &[u8] = include_bytes!("../shaders/rmsnorm.spv");
 const SPIRV_GEMV_Q8_0_DP4A: &[u8] = include_bytes!("../shaders/gemv_q8_0_dp4a.spv");
+const SPIRV_GEMM_Q4_0_DP4A: &[u8] = include_bytes!("../shaders/gemm_q4_0_dp4a.spv");
 const SPIRV_GEMM_Q4_K_DP4A: &[u8] = include_bytes!("../shaders/gemm_q4_k_dp4a.spv");
 const SPIRV_GEMM_Q5_K_DP4A: &[u8] = include_bytes!("../shaders/gemm_q5_k_dp4a.spv");
 const SPIRV_GEMM_Q6_K_DP4A: &[u8] = include_bytes!("../shaders/gemm_q6_k_dp4a.spv");
+
+const DP4A_TILE_M: u32 = 8;
+const DP4A_TILE_N: u32 = 32;
+const PIPELINE_COUNT: usize = 8;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -56,6 +65,7 @@ enum PipelineKind {
     GemmQ8_0,
     RmsNorm,
     GemvQ8_0Dp4a,
+    GemmQ4_0Dp4a,
     GemmQ4KDp4a,
     GemmQ5KDp4a,
     GemmQ6KDp4a,
@@ -68,9 +78,10 @@ impl PipelineKind {
             PipelineKind::GemmQ8_0 => 1,
             PipelineKind::RmsNorm => 2,
             PipelineKind::GemvQ8_0Dp4a => 3,
-            PipelineKind::GemmQ4KDp4a => 4,
-            PipelineKind::GemmQ5KDp4a => 5,
-            PipelineKind::GemmQ6KDp4a => 6,
+            PipelineKind::GemmQ4_0Dp4a => 4,
+            PipelineKind::GemmQ4KDp4a => 5,
+            PipelineKind::GemmQ5KDp4a => 6,
+            PipelineKind::GemmQ6KDp4a => 7,
         }
     }
 }
@@ -229,11 +240,19 @@ struct GpuBuffer {
     buffer: VkBuffer,
     memory: VkDeviceMemory,
     byte_len: usize,
+    mapped_ptr: *mut c_void,
 }
+
+// SAFETY: GpuBuffer is exclusively owned by `&mut VulkanContext`.
+unsafe impl Send for GpuBuffer {}
 
 impl Drop for GpuBuffer {
     fn drop(&mut self) {
         unsafe {
+            if !self.mapped_ptr.is_null() && self.memory != VK_NULL_HANDLE {
+                (self.dev_fns.unmap_memory)(self.device, self.memory);
+                self.mapped_ptr = std::ptr::null_mut();
+            }
             if self.buffer != VK_NULL_HANDLE {
                 (self.dev_fns.destroy_buffer)(self.device, self.buffer, std::ptr::null());
             }
@@ -254,6 +273,23 @@ impl GpuBuffer {
             ));
         }
         let tail_end = (data.len() + 4).min(self.byte_len);
+        if !self.mapped_ptr.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    data.as_ptr(),
+                    self.mapped_ptr as *mut u8,
+                    data.len(),
+                );
+                if tail_end > data.len() {
+                    std::ptr::write_bytes(
+                        (self.mapped_ptr as *mut u8).add(data.len()),
+                        0,
+                        tail_end - data.len(),
+                    );
+                }
+            }
+            return Ok(());
+        }
         let mut mapped: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
             (self.dev_fns.map_memory)(self.device, self.memory, 0, tail_end as u64, 0, &mut mapped)
@@ -295,6 +331,16 @@ impl GpuBuffer {
                 "Download {byte_size} bytes exceeds GpuBuffer capacity {}",
                 self.byte_len
             ));
+        }
+        if !self.mapped_ptr.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    self.mapped_ptr as *const u8,
+                    out.as_mut_ptr() as *mut u8,
+                    byte_size,
+                );
+            }
+            return Ok(());
         }
         let mut mapped: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
@@ -338,13 +384,15 @@ pub struct VulkanContext {
     pipe_gemm_q8_0: ComputePipeline,
     pipe_rmsnorm: ComputePipeline,
     pipe_gemv_q8_0_dp4a: Option<ComputePipeline>,
+    pipe_gemm_q4_0_dp4a: Option<ComputePipeline>,
     pipe_gemm_q4_k_dp4a: Option<ComputePipeline>,
     pipe_gemm_q5_k_dp4a: Option<ComputePipeline>,
     pipe_gemm_q6_k_dp4a: Option<ComputePipeline>,
-    desc_sets: [VkDescriptorSet; 7],
-    last_bound: [(VkBuffer, VkBuffer, VkBuffer); 7],
+    desc_sets: [VkDescriptorSet; PIPELINE_COUNT],
+    last_bound: [(VkBuffer, VkBuffer, VkBuffer); PIPELINE_COUNT],
     scratch_a: Option<GpuBuffer>,
     scratch_c: Option<GpuBuffer>,
+    staging_upload: Option<GpuBuffer>,
     weight_cache: LruWeightCache<GpuBuffer>,
     pub device_name: String,
     pub device_type: String,
@@ -358,14 +406,16 @@ impl Drop for VulkanContext {
         // Drop GPU buffers before destroying VkDevice.
         self.scratch_a = None;
         self.scratch_c = None;
+        self.staging_upload = None;
         let _ = self.weight_cache.clear();
-        self.last_bound = [(0, 0, 0); 7];
+        self.last_bound = [(0, 0, 0); PIPELINE_COUNT];
         unsafe {
             for p in [
                 Some(&self.pipe_gemm_f32),
                 Some(&self.pipe_gemm_q8_0),
                 Some(&self.pipe_rmsnorm),
                 self.pipe_gemv_q8_0_dp4a.as_ref(),
+                self.pipe_gemm_q4_0_dp4a.as_ref(),
                 self.pipe_gemm_q4_k_dp4a.as_ref(),
                 self.pipe_gemm_q5_k_dp4a.as_ref(),
                 self.pipe_gemm_q6_k_dp4a.as_ref(),
@@ -536,7 +586,8 @@ impl VulkanContext {
             let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
             unsafe { (inst_fns.get_physical_device_memory_properties)(phys_dev, &mut mem_props) };
 
-            let has_idp_ext = if let Some(enum_ext) = inst_fns.enumerate_device_extension_properties
+            let (has_idp_ext, has_mem_budget_ext) = if let Some(enum_ext) =
+                inst_fns.enumerate_device_extension_properties
             {
                 let mut ext_count = 0u32;
                 let rc = unsafe {
@@ -563,17 +614,55 @@ impl VulkanContext {
                             exts.as_mut_ptr(),
                         )
                     };
-                    rc2 == VK_SUCCESS
-                        && exts[..(ext_count as usize).min(exts.len())]
-                            .iter()
-                            .any(|e| {
+                    if rc2 == VK_SUCCESS {
+                        let slice = &exts[..(ext_count as usize).min(exts.len())];
+                        (
+                            slice.iter().any(|e| {
                                 cstr_bytes(&e.extension_name) == "VK_KHR_shader_integer_dot_product"
-                            })
+                            }),
+                            slice
+                                .iter()
+                                .any(|e| cstr_bytes(&e.extension_name) == "VK_EXT_memory_budget"),
+                        )
+                    } else {
+                        (false, false)
+                    }
                 } else {
-                    false
+                    (false, false)
                 }
             } else {
-                false
+                (false, false)
+            };
+
+            let free_device_local_bytes = if has_mem_budget_ext {
+                if let Some(get_mem2) = inst_fns.get_physical_device_memory_properties2 {
+                    let mut budget = VkPhysicalDeviceMemoryBudgetPropertiesEXT {
+                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT,
+                        p_next: std::ptr::null_mut(),
+                        heap_budget: [0; 16],
+                        heap_usage: [0; 16],
+                    };
+                    let mut props2 = VkPhysicalDeviceMemoryProperties2 {
+                        s_type: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+                        p_next: (&mut budget as *mut VkPhysicalDeviceMemoryBudgetPropertiesEXT)
+                            .cast(),
+                        memory_properties: mem_props,
+                    };
+                    unsafe { get_mem2(phys_dev, &mut props2) };
+                    const VK_MEMORY_HEAP_DEVICE_LOCAL_BIT: u32 = 0x0000_0001;
+                    let hc = (props2.memory_properties.memory_heap_count as usize).min(16);
+                    props2.memory_properties.memory_heaps[..hc]
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, h)| (h.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
+                        .map(|(i, _)| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
+                        .max()
+                        .filter(|&v| v > 0)
+                } else {
+                    None
+                }
+            } else {
+                None
             };
 
             let dp4a_feature_available = if let Some(get_feats2) =
@@ -686,13 +775,13 @@ impl VulkanContext {
 
             let pool_size = VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptor_count: 21,
+                descriptor_count: (PIPELINE_COUNT * 3) as u32,
             };
             let dp_info = VkDescriptorPoolCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                 p_next: std::ptr::null(),
                 flags: 0,
-                max_sets: 7,
+                max_sets: PIPELINE_COUNT as u32,
                 pool_size_count: 1,
                 p_pool_sizes: &pool_size,
             };
@@ -755,6 +844,7 @@ impl VulkanContext {
 
             let (
                 pipe_gemv_q8_0_dp4a,
+                pipe_gemm_q4_0_dp4a,
                 pipe_gemm_q4_k_dp4a,
                 pipe_gemm_q5_k_dp4a,
                 pipe_gemm_q6_k_dp4a,
@@ -764,6 +854,13 @@ impl VulkanContext {
                     device,
                     &dev_fns,
                     SPIRV_GEMV_Q8_0_DP4A,
+                    3,
+                    std::mem::size_of::<GemmPushConstants>() as u32,
+                );
+                let q40 = create_compute_pipeline(
+                    device,
+                    &dev_fns,
+                    SPIRV_GEMM_Q4_0_DP4A,
                     3,
                     std::mem::size_of::<GemmPushConstants>() as u32,
                 );
@@ -788,13 +885,16 @@ impl VulkanContext {
                     3,
                     std::mem::size_of::<GemmPushConstants>() as u32,
                 );
-                match (q8, q4, q5, q6) {
-                    (Ok(p8), Ok(p4), Ok(p5), Ok(p6)) => {
-                        (Some(p8), Some(p4), Some(p5), Some(p6), true)
+                match (q8, q40, q4, q5, q6) {
+                    (Ok(p8), Ok(p40), Ok(p4), Ok(p5), Ok(p6)) => {
+                        (Some(p8), Some(p40), Some(p4), Some(p5), Some(p6), true)
                     }
-                    (r8, r4, r5, r6) => {
+                    (r8, r40, r4, r5, r6) => {
                         unsafe {
-                            for p in [r8.ok(), r4.ok(), r5.ok(), r6.ok()].into_iter().flatten() {
+                            for p in [r8.ok(), r40.ok(), r4.ok(), r5.ok(), r6.ok()]
+                                .into_iter()
+                                .flatten()
+                            {
                                 (dev_fns.destroy_pipeline)(device, p.pipeline, std::ptr::null());
                                 (dev_fns.destroy_pipeline_layout)(
                                     device,
@@ -813,11 +913,11 @@ impl VulkanContext {
                                 );
                             }
                         }
-                        (None, None, None, None, false)
+                        (None, None, None, None, None, false)
                     }
                 }
             } else {
-                (None, None, None, None, false)
+                (None, None, None, None, None, false)
             };
 
             let mut set_layouts = vec![
@@ -827,11 +927,12 @@ impl VulkanContext {
             ];
             if dp4a_active {
                 set_layouts.push(pipe_gemv_q8_0_dp4a.as_ref().unwrap().set_layout);
+                set_layouts.push(pipe_gemm_q4_0_dp4a.as_ref().unwrap().set_layout);
                 set_layouts.push(pipe_gemm_q4_k_dp4a.as_ref().unwrap().set_layout);
                 set_layouts.push(pipe_gemm_q5_k_dp4a.as_ref().unwrap().set_layout);
                 set_layouts.push(pipe_gemm_q6_k_dp4a.as_ref().unwrap().set_layout);
             }
-            let mut desc_sets = [VK_NULL_HANDLE; 7];
+            let mut desc_sets = [VK_NULL_HANDLE; PIPELINE_COUNT];
             let alloc_info = VkDescriptorSetAllocateInfo {
                 s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                 p_next: std::ptr::null(),
@@ -849,6 +950,7 @@ impl VulkanContext {
                         Some(&pipe_gemm_q8_0),
                         Some(&pipe_rmsnorm),
                         pipe_gemv_q8_0_dp4a.as_ref(),
+                        pipe_gemm_q4_0_dp4a.as_ref(),
                         pipe_gemm_q4_k_dp4a.as_ref(),
                         pipe_gemm_q5_k_dp4a.as_ref(),
                         pipe_gemm_q6_k_dp4a.as_ref(),
@@ -878,7 +980,7 @@ impl VulkanContext {
             }
 
             let (cache_max_bytes, cache_max_entries) =
-                compute_weight_cache_limits(&props, &mem_props);
+                compute_weight_cache_limits(&props, &mem_props, free_device_local_bytes);
 
             let major = (props.api_version >> 22) & 0x7f;
             let minor = (props.api_version >> 12) & 0x3ff;
@@ -900,13 +1002,15 @@ impl VulkanContext {
                 pipe_gemm_q8_0,
                 pipe_rmsnorm,
                 pipe_gemv_q8_0_dp4a,
+                pipe_gemm_q4_0_dp4a,
                 pipe_gemm_q4_k_dp4a,
                 pipe_gemm_q5_k_dp4a,
                 pipe_gemm_q6_k_dp4a,
                 desc_sets,
-                last_bound: [(0, 0, 0); 7],
+                last_bound: [(0, 0, 0); PIPELINE_COUNT],
                 scratch_a: None,
                 scratch_c: None,
+                staging_upload: None,
                 weight_cache: LruWeightCache::new(cache_max_bytes, cache_max_entries),
                 device_name: cstr_bytes(&props.device_name),
                 device_type: dt_label.to_string(),
@@ -937,7 +1041,13 @@ impl VulkanContext {
         None
     }
 
-    fn create_storage_buffer(&self, requested_bytes: usize) -> Result<GpuBuffer, String> {
+    fn create_buffer_with_props(
+        &self,
+        requested_bytes: usize,
+        usage: u32,
+        mem_props_list: &[u32],
+        persistent_map: bool,
+    ) -> Result<GpuBuffer, String> {
         // +4 bytes tail safety padding for unaligned 32-bit word reads (`load_i8x4`).
         let byte_len = (requested_bytes + 4).max(16).next_multiple_of(4);
         let buf_info = VkBufferCreateInfo {
@@ -945,7 +1055,7 @@ impl VulkanContext {
             p_next: std::ptr::null(),
             flags: 0,
             size: byte_len as u64,
-            usage: VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            usage,
             sharing_mode: VK_SHARING_MODE_EXCLUSIVE,
             queue_family_index_count: 0,
             p_queue_family_indices: std::ptr::null(),
@@ -961,12 +1071,11 @@ impl VulkanContext {
         let mut reqs: VkMemoryRequirements = unsafe { std::mem::zeroed() };
         unsafe { (self.dev_fns.get_buffer_memory_requirements)(self.device, buffer, &mut reqs) };
 
-        let host_coherent =
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-        let preferred_uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host_coherent;
-
-        let try_alloc = |props: u32| -> Option<VkDeviceMemory> {
-            let mem_idx = self.find_memory_type(reqs.memory_type_bits, props)?;
+        let mut chosen = None;
+        for &props in mem_props_list {
+            let Some(mem_idx) = self.find_memory_type(reqs.memory_type_bits, props) else {
+                continue;
+            };
             let alloc_info = VkMemoryAllocateInfo {
                 s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                 p_next: std::ptr::null(),
@@ -978,20 +1087,15 @@ impl VulkanContext {
                 (self.dev_fns.allocate_memory)(self.device, &alloc_info, std::ptr::null(), &mut mem)
             };
             if rc == VK_SUCCESS {
-                Some(mem)
-            } else {
-                None
+                chosen = Some(mem);
+                break;
             }
-        };
-
-        let memory = match try_alloc(preferred_uma).or_else(|| try_alloc(host_coherent)) {
-            Some(m) => m,
-            None => {
-                unsafe { (self.dev_fns.destroy_buffer)(self.device, buffer, std::ptr::null()) };
-                return Err(format!(
-                    "vkAllocateMemory failed for host-coherent storage buffer ({byte_len} bytes)"
-                ));
-            }
+        }
+        let Some(memory) = chosen else {
+            unsafe { (self.dev_fns.destroy_buffer)(self.device, buffer, std::ptr::null()) };
+            return Err(format!(
+                "vkAllocateMemory failed for storage buffer ({byte_len} bytes)"
+            ));
         };
 
         let rc = unsafe { (self.dev_fns.bind_buffer_memory)(self.device, buffer, memory, 0) };
@@ -1003,13 +1107,187 @@ impl VulkanContext {
             return Err(format!("vkBindBufferMemory failed (rc={rc})"));
         }
 
+        let mut mapped_ptr: *mut c_void = std::ptr::null_mut();
+        if persistent_map {
+            let rc = unsafe {
+                (self.dev_fns.map_memory)(
+                    self.device,
+                    memory,
+                    0,
+                    byte_len as u64,
+                    0,
+                    &mut mapped_ptr,
+                )
+            };
+            if rc != VK_SUCCESS {
+                mapped_ptr = std::ptr::null_mut();
+            }
+        }
+
         Ok(GpuBuffer {
             device: self.device,
             dev_fns: self.dev_fns,
             buffer,
             memory,
             byte_len,
+            mapped_ptr,
         })
+    }
+
+    fn create_storage_buffer(&self, requested_bytes: usize) -> Result<GpuBuffer, String> {
+        let host_coherent =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let preferred_uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host_coherent;
+        self.create_buffer_with_props(
+            requested_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+            &[preferred_uma, host_coherent],
+            false,
+        )
+    }
+
+    fn create_mapped_scratch_buffer(&self, requested_bytes: usize) -> Result<GpuBuffer, String> {
+        let host_coherent =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let preferred_uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host_coherent;
+        self.create_buffer_with_props(
+            requested_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            &[preferred_uma, host_coherent],
+            true,
+        )
+    }
+
+    fn create_mapped_readback_buffer(&self, requested_bytes: usize) -> Result<GpuBuffer, String> {
+        let host_coherent =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let host_cached = host_coherent | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        let preferred_uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host_coherent;
+        // Prefer HOST_CACHED system RAM for CPU readback: reading uncached WC BAR
+        // (DEVICE_LOCAL|HOST_VISIBLE) on discrete GPUs stalls at ~30 MB/s.
+        let order = if self.device_type == "DISCRETE_GPU" {
+            [host_cached, host_coherent, preferred_uma]
+        } else {
+            [host_cached, preferred_uma, host_coherent]
+        };
+        self.create_buffer_with_props(
+            requested_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            &order,
+            true,
+        )
+    }
+
+    fn create_cached_weight_buffer(&mut self, data: &[u8]) -> Result<GpuBuffer, String> {
+        if self.device_type == "DISCRETE_GPU" {
+            let copy_len = (data.len() + 4).max(16).next_multiple_of(4);
+            if self
+                .staging_upload
+                .as_ref()
+                .is_none_or(|b| b.byte_len < copy_len)
+            {
+                let host_coherent =
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                if let Ok(stg) = self.create_buffer_with_props(
+                    data.len(),
+                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                    &[host_coherent],
+                    true,
+                ) {
+                    self.staging_upload = Some(stg);
+                }
+            }
+            if let Some(ref stg) = self.staging_upload {
+                if let Ok(vram) = self.create_buffer_with_props(
+                    data.len(),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    &[VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT],
+                    false,
+                ) {
+                    if stg.upload_bytes(data).is_ok()
+                        && self
+                            .copy_buffer_sync(stg.buffer, vram.buffer, vram.byte_len as u64)
+                            .is_ok()
+                    {
+                        return Ok(vram);
+                    }
+                }
+            }
+        }
+        let buf = self.create_storage_buffer(data.len())?;
+        buf.upload_bytes(data)?;
+        Ok(buf)
+    }
+
+    fn copy_buffer_sync(&mut self, src: VkBuffer, dst: VkBuffer, size: u64) -> Result<(), String> {
+        let begin_info = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: std::ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: std::ptr::null(),
+        };
+        let region = VkBufferCopy {
+            src_offset: 0,
+            dst_offset: 0,
+            size,
+        };
+        let barrier = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: std::ptr::null(),
+            src_access_mask: VK_ACCESS_TRANSFER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+        };
+        unsafe {
+            let rc = (self.dev_fns.reset_command_buffer)(self.command_buffer, 0);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkResetCommandBuffer (copy) failed (rc={rc})"));
+            }
+            let rc = (self.dev_fns.begin_command_buffer)(self.command_buffer, &begin_info);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkBeginCommandBuffer (copy) failed (rc={rc})"));
+            }
+            (self.dev_fns.cmd_copy_buffer)(self.command_buffer, src, dst, 1, &region);
+            (self.dev_fns.cmd_pipeline_barrier)(
+                self.command_buffer,
+                VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0,
+                1,
+                &barrier,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            );
+            let rc = (self.dev_fns.end_command_buffer)(self.command_buffer);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkEndCommandBuffer (copy) failed (rc={rc})"));
+            }
+            let rc = (self.dev_fns.reset_fences)(self.device, 1, &self.fence);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkResetFences (copy) failed (rc={rc})"));
+            }
+            let submit_info = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: std::ptr::null(),
+                p_wait_dst_stage_mask: std::ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &self.command_buffer,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: std::ptr::null(),
+            };
+            let rc = (self.dev_fns.queue_submit)(self.queue, 1, &submit_info, self.fence);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkQueueSubmit (copy) failed (rc={rc})"));
+            }
+            let rc = (self.dev_fns.wait_for_fences)(self.device, 1, &self.fence, 1, u64::MAX);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkWaitForFences (copy) failed (rc={rc})"));
+            }
+        }
+        Ok(())
     }
 
     fn pipeline(&self, kind: PipelineKind) -> &ComputePipeline {
@@ -1021,6 +1299,10 @@ impl VulkanContext {
                 .pipe_gemv_q8_0_dp4a
                 .as_ref()
                 .expect("DP4A Q8_0 pipeline unavailable"),
+            PipelineKind::GemmQ4_0Dp4a => self
+                .pipe_gemm_q4_0_dp4a
+                .as_ref()
+                .expect("DP4A Q4_0 pipeline unavailable"),
             PipelineKind::GemmQ4KDp4a => self
                 .pipe_gemm_q4_k_dp4a
                 .as_ref()
@@ -1247,7 +1529,14 @@ impl VulkanContext {
         buf_nw.upload_f32(norm_w)?;
         buf_wq.upload_bytes(w_q8_0)?;
         let (gemm_kind, gemm_groups) = if self.dp4a_supported {
-            (PipelineKind::GemvQ8_0Dp4a, [n as u32, m as u32, 1])
+            (
+                PipelineKind::GemvQ8_0Dp4a,
+                [
+                    (n as u32).div_ceil(DP4A_TILE_N),
+                    (m as u32).div_ceil(DP4A_TILE_M),
+                    1,
+                ],
+            )
         } else {
             (
                 PipelineKind::GemmQ8_0,
@@ -1284,7 +1573,7 @@ impl VulkanContext {
         buf_out.download_f32(m * n)
     }
 
-    /// Execute a quantized DP4A compute shader (`Q8_0`, `Q4_K`, or `Q5_K`) against `f32` activations.
+    /// Execute a quantized DP4A compute shader (`Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, or `Q6_K`) against `f32` activations.
     pub fn dispatch_gemm_dp4a(
         &mut self,
         quant: QuantType,
@@ -1299,6 +1588,7 @@ impl VulkanContext {
         }
         let kind = match quant {
             QuantType::Q8_0 if k.is_multiple_of(32) => PipelineKind::GemvQ8_0Dp4a,
+            QuantType::Q4_0 if k.is_multiple_of(32) => PipelineKind::GemmQ4_0Dp4a,
             QuantType::Q4_K if k.is_multiple_of(256) => PipelineKind::GemmQ4KDp4a,
             QuantType::Q5_K if k.is_multiple_of(256) => PipelineKind::GemmQ5KDp4a,
             QuantType::Q6_K if k.is_multiple_of(256) => PipelineKind::GemmQ6KDp4a,
@@ -1314,27 +1604,45 @@ impl VulkanContext {
             n: n as u32,
             k: k as u32,
         };
-        self.dispatch_3buf(kind, &buf_a, &buf_b, &buf_c, &push, [n as u32, m as u32, 1])?;
+        let groups = if matches!(
+            kind,
+            PipelineKind::GemmQ4KDp4a | PipelineKind::GemmQ5KDp4a | PipelineKind::GemmQ6KDp4a
+        ) {
+            [(n as u32).div_ceil(4), (m as u32).div_ceil(DP4A_TILE_M), 1]
+        } else {
+            [
+                (n as u32).div_ceil(DP4A_TILE_N),
+                (m as u32).div_ceil(DP4A_TILE_M),
+                1,
+            ]
+        };
+        self.dispatch_3buf(kind, &buf_a, &buf_b, &buf_c, &push, groups)?;
         buf_c.download_f32(m * n)
     }
 
-    /// Live runtime parity self-test verifying `Q8_0`, `Q4_K`, `Q5_K`, and `Q6_K` DP4A kernels against CPU.
+    /// Live runtime parity self-test verifying `Q8_0`, `Q4_0`, `Q4_K`, `Q5_K`, and `Q6_K` DP4A
+    /// `BM=8` tiled kernels against CPU (uses `M=10` to cover both full 8-row and partial tail tiles).
     pub fn verify_dp4a_self_test(&mut self) -> Result<Vec<VulkanParityCheck>, String> {
         if !self.dp4a_supported {
             return Ok(Vec::new());
         }
-        let m = 2usize;
+        let m = 10usize;
         let n = 32usize;
         let k = 512usize;
         let act = deterministic_vec(m * k, 13);
         let w_f32 = deterministic_vec(n * k, 29);
-        let mut checks = Vec::with_capacity(4);
+        let mut checks = Vec::with_capacity(5);
         type Enc = fn(&[f32]) -> Vec<u8>;
         for (name, qt, enc) in [
             (
                 "gemv_q8_0_dp4a",
                 QuantType::Q8_0,
                 quantize_row_to_gguf_q8_0 as Enc,
+            ),
+            (
+                "gemm_q4_0_dp4a",
+                QuantType::Q4_0,
+                quantize_row_to_gguf_q4_0 as Enc,
             ),
             (
                 "gemm_q4_k_dp4a",
@@ -1500,7 +1808,8 @@ impl VulkanContext {
         k: usize,
     ) -> Result<Vec<f32>, String> {
         let mut out = vec![0.0f32; m * n];
-        self.dispatch_resident_gemm_into(kind, a, buf_b.buffer, m, n, k, &mut out)?;
+        self.dispatch_resident_gemm_into(kind, a, buf_b.buffer, m, n, k, &mut out)
+            .map(|_| ())?;
         Ok(out)
     }
 
@@ -1514,7 +1823,7 @@ impl VulkanContext {
         n: usize,
         k: usize,
         out: &mut [f32],
-    ) -> Result<(), String> {
+    ) -> Result<(f64, f64, f64), String> {
         let a_bytes = std::mem::size_of_val(a);
         let c_bytes = m * n * std::mem::size_of::<f32>();
 
@@ -1523,7 +1832,7 @@ impl VulkanContext {
             .as_ref()
             .is_none_or(|b| b.byte_len < a_bytes + 4)
         {
-            let next_a = self.create_storage_buffer(a_bytes)?;
+            let next_a = self.create_mapped_scratch_buffer(a_bytes)?;
             if let Some(old) = self.scratch_a.replace(next_a) {
                 self.invalidate_buffer_handle(old.buffer);
             }
@@ -1533,18 +1842,20 @@ impl VulkanContext {
             .as_ref()
             .is_none_or(|b| b.byte_len < c_bytes + 4)
         {
-            let next_c = self.create_storage_buffer(c_bytes)?;
+            let next_c = self.create_mapped_readback_buffer(c_bytes)?;
             if let Some(old) = self.scratch_c.replace(next_c) {
                 self.invalidate_buffer_handle(old.buffer);
             }
         }
 
+        let t0 = Instant::now();
         let buf_a_handle = {
             let buf_a = self.scratch_a.as_ref().unwrap();
             buf_a.upload_f32(a)?;
             buf_a.buffer
         };
         let buf_c_handle = self.scratch_c.as_ref().unwrap().buffer;
+        let t1 = Instant::now();
 
         let push = GemmPushConstants {
             m: m as u32,
@@ -1552,10 +1863,14 @@ impl VulkanContext {
             k: k as u32,
         };
         let groups = match kind {
-            PipelineKind::GemvQ8_0Dp4a
-            | PipelineKind::GemmQ4KDp4a
-            | PipelineKind::GemmQ5KDp4a
-            | PipelineKind::GemmQ6KDp4a => [n as u32, m as u32, 1],
+            PipelineKind::GemmQ4KDp4a | PipelineKind::GemmQ5KDp4a | PipelineKind::GemmQ6KDp4a => {
+                [(n as u32).div_ceil(4), (m as u32).div_ceil(DP4A_TILE_M), 1]
+            }
+            PipelineKind::GemvQ8_0Dp4a | PipelineKind::GemmQ4_0Dp4a => [
+                (n as u32).div_ceil(DP4A_TILE_N),
+                (m as u32).div_ceil(DP4A_TILE_M),
+                1,
+            ],
             _ => [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
         };
         self.dispatch_3buf_handles(
@@ -1566,10 +1881,17 @@ impl VulkanContext {
             &push,
             groups,
         )?;
+        let t2 = Instant::now();
         self.scratch_c
             .as_ref()
             .unwrap()
-            .download_into(&mut out[..m * n])
+            .download_into(&mut out[..m * n])?;
+        let t3 = Instant::now();
+        Ok((
+            (t1 - t0).as_secs_f64() * 1000.0,
+            (t2 - t1).as_secs_f64() * 1000.0,
+            (t3 - t2).as_secs_f64() * 1000.0,
+        ))
     }
 
     fn invalidate_buffer_handle(&mut self, handle: VkBuffer) {
@@ -1737,6 +2059,7 @@ impl VulkanContext {
 fn compute_weight_cache_limits(
     props: &VkPhysicalDeviceProperties,
     mem_props: &VkPhysicalDeviceMemoryProperties,
+    free_device_local_bytes: Option<u64>,
 ) -> (usize, usize) {
     let max_allocs = props.limits.max_memory_allocation_count as usize;
     let max_entries = if max_allocs > 0 {
@@ -1753,10 +2076,15 @@ fn compute_weight_cache_limits(
         .map(|h| h.size)
         .max()
         .unwrap_or(0);
+    let effective_heap_bytes = free_device_local_bytes.unwrap_or(device_local_heap_bytes);
 
     let default_mib = match props.device_type {
-        VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => 512usize,
-        VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => 256usize,
+        VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU => {
+            ((effective_heap_bytes / 2) / (1024 * 1024)).clamp(512, 2048) as usize
+        }
+        VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU => {
+            ((effective_heap_bytes / 4) / (1024 * 1024)).clamp(128, 512) as usize
+        }
         _ => 256usize,
     };
     let configured_mib = std::env::var("POCKETNPU_VK_CACHE_MIB")
@@ -1765,13 +2093,13 @@ fn compute_weight_cache_limits(
         .filter(|&m| m >= 16)
         .unwrap_or(default_mib);
     let mut max_bytes = configured_mib.saturating_mul(1024 * 1024);
-    if device_local_heap_bytes > 0 {
+    if effective_heap_bytes > 0 {
         let divisor = if props.device_type == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU {
             2u64
         } else {
             4u64
         };
-        let heap_cap = ((device_local_heap_bytes / divisor) as usize).max(64 * 1024 * 1024);
+        let heap_cap = ((effective_heap_bytes / divisor) as usize).max(64 * 1024 * 1024);
         max_bytes = max_bytes.min(heap_cap);
     }
     (max_bytes, max_entries)
@@ -1800,6 +2128,11 @@ pub struct VulkanPrefillBackend {
     pub ctx: VulkanContext,
     pub min_m: usize,
     pub dispatches: usize,
+    pub weight_upload_ms: f64,
+    pub dispatch_ms: f64,
+    pub a_upload_ms: f64,
+    pub gpu_exec_ms: f64,
+    pub c_download_ms: f64,
 }
 
 impl VulkanPrefillBackend {
@@ -1808,6 +2141,11 @@ impl VulkanPrefillBackend {
             ctx: VulkanContext::new()?,
             min_m: min_m.max(2),
             dispatches: 0,
+            weight_upload_ms: 0.0,
+            dispatch_ms: 0.0,
+            a_upload_ms: 0.0,
+            gpu_exec_ms: 0.0,
+            c_download_ms: 0.0,
         })
     }
 
@@ -1837,6 +2175,9 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
                 PipelineKind::GemvQ8_0Dp4a
             }
             QuantType::Q8_0 if cols.is_multiple_of(32) => PipelineKind::GemmQ8_0,
+            QuantType::Q4_0 if cols.is_multiple_of(32) && self.ctx.dp4a_supported => {
+                PipelineKind::GemmQ4_0Dp4a
+            }
             QuantType::Q4_K if cols.is_multiple_of(256) && self.ctx.dp4a_supported => {
                 PipelineKind::GemmQ4KDp4a
             }
@@ -1853,6 +2194,7 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
             PipelineKind::GemmQ8_0 | PipelineKind::GemvQ8_0Dp4a => {
                 rows.checked_mul(cols / 32)?.checked_mul(34)?
             }
+            PipelineKind::GemmQ4_0Dp4a => rows.checked_mul(cols / 32)?.checked_mul(18)?,
             PipelineKind::GemmQ4KDp4a => rows.checked_mul(cols / 256)?.checked_mul(144)?,
             PipelineKind::GemmQ5KDp4a => rows.checked_mul(cols / 256)?.checked_mul(176)?,
             PipelineKind::GemmQ6KDp4a => rows.checked_mul(cols / 256)?.checked_mul(210)?,
@@ -1874,8 +2216,9 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
         let buf_b_handle = if let Some(cached) = self.ctx.weight_cache.get(&key) {
             cached.buffer
         } else {
-            let buf = self.ctx.create_storage_buffer(weights_raw.len()).ok()?;
-            buf.upload_bytes(weights_raw).ok()?;
+            let t_up = Instant::now();
+            let buf = self.ctx.create_cached_weight_buffer(weights_raw).ok()?;
+            self.weight_upload_ms += t_up.elapsed().as_secs_f64() * 1000.0;
             let handle = buf.buffer;
             let evicted = self.ctx.weight_cache.insert(key, weights_raw.len(), buf);
             for gone in evicted {
@@ -1884,7 +2227,9 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
             }
             handle
         };
-        self.ctx
+        let t_d = Instant::now();
+        let (a_ms, g_ms, c_ms) = self
+            .ctx
             .dispatch_resident_gemm_into(
                 kind,
                 &act_f32_m[..m_rows * cols],
@@ -1895,6 +2240,10 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
                 out_m,
             )
             .ok()?;
+        self.dispatch_ms += t_d.elapsed().as_secs_f64() * 1000.0;
+        self.a_upload_ms += a_ms;
+        self.gpu_exec_ms += g_ms;
+        self.c_download_ms += c_ms;
         self.dispatches += 1;
         Some(())
     }
@@ -2394,6 +2743,7 @@ mod tests {
             ("gemm_q8_0", SPIRV_GEMM_Q8_0),
             ("rmsnorm", SPIRV_RMSNORM),
             ("gemv_q8_0_dp4a", SPIRV_GEMV_Q8_0_DP4A),
+            ("gemm_q4_0_dp4a", SPIRV_GEMM_Q4_0_DP4A),
             ("gemm_q4_k_dp4a", SPIRV_GEMM_Q4_K_DP4A),
             ("gemm_q5_k_dp4a", SPIRV_GEMM_Q5_K_DP4A),
             ("gemm_q6_k_dp4a", SPIRV_GEMM_Q6_K_DP4A),
@@ -2412,7 +2762,7 @@ mod tests {
         };
         if ctx.dp4a_supported {
             let checks = ctx.verify_dp4a_self_test().unwrap();
-            assert_eq!(checks.len(), 4);
+            assert_eq!(checks.len(), 5);
             for c in &checks {
                 eprintln!(
                     "DP4A parity {}: cos={:.6} max_err={:.6} pass={}",
