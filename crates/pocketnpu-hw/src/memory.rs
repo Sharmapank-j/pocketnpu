@@ -127,10 +127,9 @@ fn probe_memory_windows() -> MemoryProfile {
 fn probe_memory_unix_fallback() -> MemoryProfile {
     #[cfg(target_os = "macos")]
     {
-        use std::ffi::CStr;
         let mut total_bytes: u64 = 0;
         let mut size = std::mem::size_of::<u64>();
-        let name = CStr::from_bytes_with_nul(b"hw.memsize\0").unwrap();
+        let name = c"hw.memsize";
         let rc = unsafe {
             libc::sysctlbyname(
                 name.as_ptr(),
