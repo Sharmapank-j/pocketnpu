@@ -89,6 +89,16 @@ def main():
         "pocketnpu.py": ROOT / "python/pocketnpu.py",
         "README.md": ROOT / "docs/WINDOWS-SDK.md",
     }))
+    for suffix, rel_path in [
+        ("linux-x64-cli", ROOT / "target/x86_64-unknown-linux-musl/release/pocketnpu"),
+        ("linux-arm64-cli", ROOT / "target/aarch64-unknown-linux-gnu/release/pocketnpu"),
+        ("macos-arm64-cli", ROOT / "target/aarch64-apple-darwin/release/pocketnpu"),
+    ]:
+        if rel_path.is_file():
+            assets.append(bundle(suffix, {
+                rel_path.name: rel_path,
+                "README.md": ROOT / "docs/CLI.md",
+            }))
     for file in (apk, aar):
         file.with_name(file.name + ".sha256").write_text(checksum(file), encoding="ascii", newline="\n")
     notice = DIST / "NOTICE.txt"

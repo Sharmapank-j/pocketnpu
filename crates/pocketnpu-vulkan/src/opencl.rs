@@ -117,6 +117,8 @@ fn load_opencl_fns() -> Result<OpenClFns, String> {
     unsafe {
         let candidates: &[&CStr] = if cfg!(target_os = "android") {
             &[c"libOpenCL.so", c"/vendor/lib64/libOpenCL.so"]
+        } else if cfg!(target_os = "macos") {
+            &[c"/System/Library/Frameworks/OpenCL.framework/OpenCL"]
         } else {
             &[c"libOpenCL.so.1", c"libOpenCL.so"]
         };

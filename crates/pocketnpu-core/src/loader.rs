@@ -198,7 +198,7 @@ impl MappingBacking {
         false
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn advise_willneed_all(&self) {
         let Self::Mmap { ptr, len } = *self;
         if len > 0 {
@@ -367,7 +367,7 @@ impl MappedGgufFile {
                     std::hint::black_box(page[0]);
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if (file_len / 1024) <= (mem.safe_model_budget_kib / 4).max(1) {
                 backing.advise_willneed_all();
             }

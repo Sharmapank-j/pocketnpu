@@ -805,6 +805,12 @@ pub fn load_vk_get_instance_proc_addr() -> Result<PfnGetInstanceProcAddr, String
     {
         let candidates: &[&CStr] = if cfg!(target_os = "android") {
             &[c"libvulkan.so"]
+        } else if cfg!(target_os = "macos") {
+            &[
+                c"libMoltenVK.dylib",
+                c"libvulkan.1.dylib",
+                c"libvulkan.dylib",
+            ]
         } else {
             &[c"libvulkan.so.1", c"libvulkan.so"]
         };

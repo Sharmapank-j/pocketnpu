@@ -325,12 +325,24 @@ fn probe_opencl(public_libs: &[String]) -> (LibraryProbe, Option<String>, Option
     use std::ffi::{CStr, CString};
     use std::os::raw::{c_char, c_int, c_void};
 
-    let lib_name = "libOpenCL.so";
-    let in_public = public_libs.iter().any(|l| l == lib_name);
-    let mut handle = cached_dlopen(lib_name);
-    if handle.is_null() && !cfg!(target_os = "android") {
-        handle = cached_dlopen("libOpenCL.so.1");
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &["/System/Library/Frameworks/OpenCL.framework/OpenCL"]
+    } else if cfg!(target_os = "android") {
+        &["libOpenCL.so", "/vendor/lib64/libOpenCL.so"]
+    } else {
+        &["libOpenCL.so", "libOpenCL.so.1"]
+    };
+    let mut lib_name = candidates[0];
+    let mut handle = std::ptr::null_mut();
+    for &cand in candidates {
+        let h = cached_dlopen(cand);
+        if !h.is_null() {
+            lib_name = cand;
+            handle = h;
+            break;
+        }
     }
+    let in_public = public_libs.iter().any(|l| l == lib_name);
 
     if handle.is_null() {
         return (
@@ -619,14 +631,24 @@ fn probe_vulkan(
     use std::ffi::CString;
     use std::os::raw::c_void;
 
-    let lib_name = if cfg!(target_os = "android") {
-        "libvulkan.so"
+    let candidates: &[&str] = if cfg!(target_os = "android") {
+        &["libvulkan.so"]
+    } else if cfg!(target_os = "macos") {
+        &["libMoltenVK.dylib", "libvulkan.1.dylib", "libvulkan.dylib"]
     } else {
-        "libvulkan.so.1"
+        &["libvulkan.so.1", "libvulkan.so"]
     };
+    let mut lib_name = candidates[0];
+    let mut handle = std::ptr::null_mut();
+    for &cand in candidates {
+        let h = cached_dlopen(cand);
+        if !h.is_null() {
+            lib_name = cand;
+            handle = h;
+            break;
+        }
+    }
     let in_public = cfg!(target_os = "android") || public_libs.iter().any(|l| l == lib_name);
-
-    let handle = cached_dlopen(lib_name);
     if handle.is_null() {
         return (
             LibraryProbe {
