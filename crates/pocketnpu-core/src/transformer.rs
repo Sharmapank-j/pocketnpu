@@ -35,6 +35,15 @@ mod precise;
 
 const DEFAULT_GGUF_ALIGNMENT: usize = 32;
 
+/// Descriptor for one projection sharing an activation matrix inside a batched GEMM group.
+#[derive(Clone, Copy)]
+pub struct GemmProjection<'a> {
+    pub quant: QuantType,
+    pub weights_raw: &'a [u8],
+    pub rows: usize,
+    pub cols: usize,
+}
+
 /// Optional hardware-accelerated GEMM backend (e.g. Vulkan compute) for `M > 1` prefill.
 pub trait PrefillGemmBackend {
     /// Attempt to compute `out_m[M, N] = act_f32_m[M, K] * W^T[N, K]`.
@@ -50,6 +59,32 @@ pub trait PrefillGemmBackend {
         m_rows: usize,
         out_m: &mut [f32],
     ) -> Option<()>;
+
+    /// Attempt to compute 1..=3 projections sharing `act_f32_m[M, K]` in a single backend launch.
+    /// Defaults to calling `try_gemm` sequentially for backward compatibility.
+    fn try_gemm_group(
+        &mut self,
+        projections: &[GemmProjection<'_>],
+        act_f32_m: &[f32],
+        m_rows: usize,
+        outs: &mut [&mut [f32]],
+    ) -> Option<()> {
+        if projections.len() != outs.len() {
+            return None;
+        }
+        for (p, out) in projections.iter().zip(outs.iter_mut()) {
+            self.try_gemm(
+                p.quant,
+                p.weights_raw,
+                p.rows,
+                p.cols,
+                act_f32_m,
+                m_rows,
+                out,
+            )?;
+        }
+        Some(())
+    }
 }
 
 /// Errors raised while binding GGUF tensors or running Transformer forward passes.
@@ -406,10 +441,24 @@ fn forward_pair_or_triple<B: PrefillGemmBackend + ?Sized>(
     // the whole group via its regular CPU path, including precise Q8 math.
     if m_rows > 1 && (1..=3).contains(&weights.len()) && weights.len() == outs.len() {
         if let Some(gpu) = backend {
-            if weights.iter().zip(outs.iter_mut()).all(|(w, out)| {
-                gpu.try_gemm(w.quant, w.raw_bytes, w.rows, w.cols, act_m, m_rows, out)
-                    .is_some()
-            }) {
+            let mut projs = [GemmProjection {
+                quant: QuantType::F32,
+                weights_raw: &[],
+                rows: 0,
+                cols: 0,
+            }; 3];
+            for (i, w) in weights.iter().enumerate() {
+                projs[i] = GemmProjection {
+                    quant: w.quant,
+                    weights_raw: w.raw_bytes,
+                    rows: w.rows,
+                    cols: w.cols,
+                };
+            }
+            if gpu
+                .try_gemm_group(&projs[..weights.len()], act_m, m_rows, outs)
+                .is_some()
+            {
                 return Ok(());
             }
         }

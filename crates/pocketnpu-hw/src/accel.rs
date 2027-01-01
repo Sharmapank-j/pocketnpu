@@ -37,6 +37,8 @@ pub struct VulkanDeviceInfo {
     pub max_compute_workgroup_invocations: u32,
     pub subgroup_size: u32,
     pub float16_int8_support: bool,
+    pub device_local_bytes: u64,
+    pub device_type: Option<String>,
 }
 
 /// Combined GPU/DSP/NPU runtime discovery profile.
@@ -1081,6 +1083,50 @@ where
         let mut subgroup_size = 0u32;
         let mut float16_int8_support = false;
 
+        #[repr(C)]
+        struct VkMemoryType {
+            property_flags: u32,
+            heap_index: u32,
+        }
+        #[repr(C)]
+        struct VkMemoryHeap {
+            size: u64,
+            flags: u32,
+        }
+        #[repr(C)]
+        struct VkPhysicalDeviceMemoryProperties {
+            memory_type_count: u32,
+            memory_types: [VkMemoryType; 32],
+            memory_heap_count: u32,
+            memory_heaps: [VkMemoryHeap; 16],
+        }
+        type GetMemPropsFn =
+            unsafe extern "system" fn(*mut c_void, *mut VkPhysicalDeviceMemoryProperties);
+        let mut device_local_bytes = 0u64;
+        let p_mem_props = sym("vkGetPhysicalDeviceMemoryProperties");
+        if !p_mem_props.is_null() {
+            let get_mem_props: GetMemPropsFn = std::mem::transmute(p_mem_props);
+            let mut mem_props: VkPhysicalDeviceMemoryProperties = std::mem::zeroed();
+            get_mem_props(phys, &mut mem_props);
+            let hc = (mem_props.memory_heap_count as usize).min(16);
+            device_local_bytes = mem_props.memory_heaps[..hc]
+                .iter()
+                .filter(|h| (h.flags & 0x1) != 0)
+                .map(|h| h.size)
+                .max()
+                .unwrap_or(0);
+        }
+        let device_type = Some(
+            match props.device_type {
+                2 => "DISCRETE_GPU",
+                1 => "INTEGRATED_GPU",
+                3 => "VIRTUAL_GPU",
+                4 => "CPU",
+                _ => "OTHER",
+            }
+            .to_string(),
+        );
+
         // Vulkan 1.1+ exposes subgroup properties and 16-bit/8-bit shader features via Properties2/Features2.
         if req_api >= ((1 << 22) | (1 << 12)) && (api_version.0, api_version.1) >= (1, 1) {
             let p_props2 = sym("vkGetPhysicalDeviceProperties2");
@@ -1130,6 +1176,8 @@ where
             max_compute_workgroup_invocations: props.limits.max_compute_work_group_invocations,
             subgroup_size,
             float16_int8_support,
+            device_local_bytes,
+            device_type,
         })
     }
 }

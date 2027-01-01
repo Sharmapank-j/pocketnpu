@@ -1443,6 +1443,8 @@ mod tests {
             max_compute_workgroup_invocations: 256,
             subgroup_size: 32,
             float16_int8_support: false,
+            device_local_bytes: 0,
+            device_type: Some("DISCRETE_GPU".into()),
         });
         assert!(ClusterExecutionPlan::from_hardware(&hw).recommend_gpu_prefill);
         hw.thermal.ndk_thermal_status = Some(AndroidThermalStatus::Moderate);

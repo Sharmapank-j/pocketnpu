@@ -316,7 +316,17 @@ impl BundleInferenceSession {
                 let routed_mib = ((total_bytes / (1024 * 1024)) as usize)
                     .saturating_sub(trunk_mib)
                     .saturating_sub(ple_mib);
-                let (vram_total_mib, vram_free_mib) = (0usize, 0usize);
+                let (vram_total_mib, vram_free_mib) = hw
+                    .accel
+                    .vulkan_device
+                    .as_ref()
+                    .filter(|v| v.prefill_eligible && v.device_local_bytes > 0)
+                    .map(|v| {
+                        let total = (v.device_local_bytes / (1024 * 1024)) as usize;
+                        let free = if total > 1024 { total - 512 } else { total / 2 };
+                        (total, free)
+                    })
+                    .unwrap_or((0usize, 0usize));
                 if let Ok(tier_plan) = crate::distributed::plan_hybrid_moe_tiers(
                     crate::distributed::HybridMoeTierRequest {
                         vram_total_mib,

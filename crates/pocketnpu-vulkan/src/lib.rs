@@ -26,7 +26,7 @@ use pocketnpu_core::ops::rmsnorm_into;
 use pocketnpu_core::pool::ClusterPool;
 use pocketnpu_core::quant::QuantType;
 use pocketnpu_core::scheduler::ClusterExecutionPlan;
-use pocketnpu_core::transformer::PrefillGemmBackend;
+use pocketnpu_core::transformer::{GemmProjection, PrefillGemmBackend};
 use pocketnpu_hw::HardwareProfile;
 use serde::Serialize;
 
@@ -38,10 +38,46 @@ const SPIRV_GEMM_Q4_0_DP4A: &[u8] = include_bytes!("../shaders/gemm_q4_0_dp4a.sp
 const SPIRV_GEMM_Q4_K_DP4A: &[u8] = include_bytes!("../shaders/gemm_q4_k_dp4a.spv");
 const SPIRV_GEMM_Q5_K_DP4A: &[u8] = include_bytes!("../shaders/gemm_q5_k_dp4a.spv");
 const SPIRV_GEMM_Q6_K_DP4A: &[u8] = include_bytes!("../shaders/gemm_q6_k_dp4a.spv");
+const SPIRV_QUANT_A_Q8_K: &[u8] = include_bytes!("../shaders/quant_a_q8_k.spv");
 
 const DP4A_TILE_M: u32 = 8;
 const DP4A_TILE_N: u32 = 32;
-const PIPELINE_COUNT: usize = 8;
+const K_QUANT_TILE_M: u32 = 16;
+const K_QUANT_AQ_UINTS_PER_BLOCK: usize = 76;
+const PIPELINE_COUNT: usize = 9;
+const MAX_GROUP_SLOTS: usize = 3;
+
+/// GPU weight cache retention strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CachePolicy {
+    /// Pin weights up to VRAM budget and stream overflow through one reusable buffer slot.
+    /// Prevents 0%-hit cyclic thrashing on chunked prefill and multi-turn dense/hybrid runs.
+    PinFirst,
+    /// Evict least-recently-used individual tensors when budget is exceeded.
+    Lru,
+}
+
+impl CachePolicy {
+    pub fn from_env() -> Self {
+        match std::env::var("POCKETNPU_VK_CACHE_POLICY")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("lru") => Self::Lru,
+            _ => Self::PinFirst,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PinFirst => "pin",
+            Self::Lru => "lru",
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -69,6 +105,7 @@ enum PipelineKind {
     GemmQ4KDp4a,
     GemmQ5KDp4a,
     GemmQ6KDp4a,
+    QuantAQ8K,
 }
 
 impl PipelineKind {
@@ -82,7 +119,15 @@ impl PipelineKind {
             PipelineKind::GemmQ4KDp4a => 5,
             PipelineKind::GemmQ5KDp4a => 6,
             PipelineKind::GemmQ6KDp4a => 7,
+            PipelineKind::QuantAQ8K => 8,
         }
+    }
+
+    const fn uses_prequant_q8_k(self) -> bool {
+        matches!(
+            self,
+            PipelineKind::GemmQ4KDp4a | PipelineKind::GemmQ5KDp4a | PipelineKind::GemmQ6KDp4a
+        )
     }
 }
 
@@ -154,6 +199,41 @@ impl<V> LruWeightCache<V> {
 
     fn fits_single(&self, byte_len: usize) -> bool {
         byte_len <= self.max_bytes
+    }
+
+    fn can_insert_without_eviction(&self, byte_len: usize, reserve_bytes: usize) -> bool {
+        self.entries.len() < self.max_entries
+            && self
+                .total_bytes
+                .saturating_add(byte_len)
+                .saturating_add(reserve_bytes)
+                <= self.max_bytes
+    }
+
+    fn evict_to_fit_reserve<F>(&mut self, reserve_bytes: usize, mut is_protected: F) -> Vec<V>
+    where
+        F: FnMut(&V) -> bool,
+    {
+        let mut evicted = Vec::new();
+        while !self.entries.is_empty()
+            && self.total_bytes.saturating_add(reserve_bytes) > self.max_bytes
+        {
+            // Drop the newest (tail) entry so the earliest pinned prefix stays resident.
+            let Some((&victim_key, _)) = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| !is_protected(&entry.value))
+                .max_by_key(|(_, entry)| entry.last_used)
+            else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&victim_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.byte_len);
+                self.evictions += 1;
+                evicted.push(removed.value);
+            }
+        }
+        evicted
     }
 
     #[cfg(test)]
@@ -325,17 +405,24 @@ impl GpuBuffer {
     }
 
     fn download_into(&self, out: &mut [f32]) -> Result<(), String> {
+        self.download_from_offset(0, out)
+    }
+
+    fn download_from_offset(&self, offset_bytes: usize, out: &mut [f32]) -> Result<(), String> {
         let byte_size = std::mem::size_of_val(out);
-        if byte_size > self.byte_len {
+        let end = offset_bytes
+            .checked_add(byte_size)
+            .ok_or_else(|| "Download offset overflow".to_string())?;
+        if end > self.byte_len {
             return Err(format!(
-                "Download {byte_size} bytes exceeds GpuBuffer capacity {}",
+                "Download [{offset_bytes}..{end}) exceeds GpuBuffer capacity {}",
                 self.byte_len
             ));
         }
         if !self.mapped_ptr.is_null() {
             unsafe {
                 std::ptr::copy_nonoverlapping(
-                    self.mapped_ptr as *const u8,
+                    (self.mapped_ptr as *const u8).add(offset_bytes),
                     out.as_mut_ptr() as *mut u8,
                     byte_size,
                 );
@@ -344,21 +431,14 @@ impl GpuBuffer {
         }
         let mut mapped: *mut c_void = std::ptr::null_mut();
         let rc = unsafe {
-            (self.dev_fns.map_memory)(
-                self.device,
-                self.memory,
-                0,
-                byte_size as u64,
-                0,
-                &mut mapped,
-            )
+            (self.dev_fns.map_memory)(self.device, self.memory, 0, end as u64, 0, &mut mapped)
         };
         if rc != VK_SUCCESS || mapped.is_null() {
             return Err(format!("vkMapMemory (download) failed with VkResult {rc}"));
         }
         unsafe {
             std::ptr::copy_nonoverlapping(
-                mapped as *const u8,
+                (mapped as *const u8).add(offset_bytes),
                 out.as_mut_ptr() as *mut u8,
                 byte_size,
             );
@@ -367,6 +447,8 @@ impl GpuBuffer {
         Ok(())
     }
 }
+
+type DescriptorBindingKey = (VkBuffer, u64, VkBuffer, VkBuffer, u64);
 
 /// Live Vulkan 1.1 compute device context with precompiled SPIR-V pipelines.
 pub struct VulkanContext {
@@ -388,12 +470,19 @@ pub struct VulkanContext {
     pipe_gemm_q4_k_dp4a: Option<ComputePipeline>,
     pipe_gemm_q5_k_dp4a: Option<ComputePipeline>,
     pipe_gemm_q6_k_dp4a: Option<ComputePipeline>,
-    desc_sets: [VkDescriptorSet; PIPELINE_COUNT],
-    last_bound: [(VkBuffer, VkBuffer, VkBuffer); PIPELINE_COUNT],
+    pipe_quant_a_q8_k: Option<ComputePipeline>,
+    desc_sets: [[VkDescriptorSet; MAX_GROUP_SLOTS]; PIPELINE_COUNT],
+    last_bound: [[DescriptorBindingKey; MAX_GROUP_SLOTS]; PIPELINE_COUNT],
     scratch_a: Option<GpuBuffer>,
+    scratch_aq: Option<GpuBuffer>,
     scratch_c: Option<GpuBuffer>,
     staging_upload: Option<GpuBuffer>,
+    stream_slot: Option<GpuBuffer>,
     weight_cache: LruWeightCache<GpuBuffer>,
+    min_ssbo_align: usize,
+    cache_policy: CachePolicy,
+    stream_misses: usize,
+    stream_allocs: usize,
     pub device_name: String,
     pub device_type: String,
     pub api_version: String,
@@ -405,10 +494,12 @@ impl Drop for VulkanContext {
     fn drop(&mut self) {
         // Drop GPU buffers before destroying VkDevice.
         self.scratch_a = None;
+        self.scratch_aq = None;
         self.scratch_c = None;
         self.staging_upload = None;
+        self.stream_slot = None;
         let _ = self.weight_cache.clear();
-        self.last_bound = [(0, 0, 0); PIPELINE_COUNT];
+        self.last_bound = [[(0, 0, 0, 0, 0); MAX_GROUP_SLOTS]; PIPELINE_COUNT];
         unsafe {
             for p in [
                 Some(&self.pipe_gemm_f32),
@@ -419,6 +510,7 @@ impl Drop for VulkanContext {
                 self.pipe_gemm_q4_k_dp4a.as_ref(),
                 self.pipe_gemm_q5_k_dp4a.as_ref(),
                 self.pipe_gemm_q6_k_dp4a.as_ref(),
+                self.pipe_quant_a_q8_k.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -775,13 +867,13 @@ impl VulkanContext {
 
             let pool_size = VkDescriptorPoolSize {
                 descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                descriptor_count: (PIPELINE_COUNT * 3) as u32,
+                descriptor_count: (PIPELINE_COUNT * MAX_GROUP_SLOTS * 3) as u32,
             };
             let dp_info = VkDescriptorPoolCreateInfo {
                 s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                 p_next: std::ptr::null(),
                 flags: 0,
-                max_sets: PIPELINE_COUNT as u32,
+                max_sets: (PIPELINE_COUNT * MAX_GROUP_SLOTS) as u32,
                 pool_size_count: 1,
                 p_pool_sizes: &pool_size,
             };
@@ -848,6 +940,7 @@ impl VulkanContext {
                 pipe_gemm_q4_k_dp4a,
                 pipe_gemm_q5_k_dp4a,
                 pipe_gemm_q6_k_dp4a,
+                pipe_quant_a_q8_k,
                 dp4a_active,
             ) = if dp4a_supported {
                 let q8 = create_compute_pipeline(
@@ -885,13 +978,26 @@ impl VulkanContext {
                     3,
                     std::mem::size_of::<GemmPushConstants>() as u32,
                 );
-                match (q8, q40, q4, q5, q6) {
-                    (Ok(p8), Ok(p40), Ok(p4), Ok(p5), Ok(p6)) => {
-                        (Some(p8), Some(p40), Some(p4), Some(p5), Some(p6), true)
-                    }
-                    (r8, r40, r4, r5, r6) => {
+                let qa = create_compute_pipeline(
+                    device,
+                    &dev_fns,
+                    SPIRV_QUANT_A_Q8_K,
+                    2,
+                    std::mem::size_of::<GemmPushConstants>() as u32,
+                );
+                match (q8, q40, q4, q5, q6, qa) {
+                    (Ok(p8), Ok(p40), Ok(p4), Ok(p5), Ok(p6), Ok(pa)) => (
+                        Some(p8),
+                        Some(p40),
+                        Some(p4),
+                        Some(p5),
+                        Some(p6),
+                        Some(pa),
+                        true,
+                    ),
+                    (r8, r40, r4, r5, r6, ra) => {
                         unsafe {
-                            for p in [r8.ok(), r40.ok(), r4.ok(), r5.ok(), r6.ok()]
+                            for p in [r8.ok(), r40.ok(), r4.ok(), r5.ok(), r6.ok(), ra.ok()]
                                 .into_iter()
                                 .flatten()
                             {
@@ -913,26 +1019,33 @@ impl VulkanContext {
                                 );
                             }
                         }
-                        (None, None, None, None, None, false)
+                        (None, None, None, None, None, None, false)
                     }
                 }
             } else {
-                (None, None, None, None, None, false)
+                (None, None, None, None, None, None, false)
             };
 
-            let mut set_layouts = vec![
-                pipe_gemm_f32.set_layout,
-                pipe_gemm_q8_0.set_layout,
-                pipe_rmsnorm.set_layout,
+            let mut pipe_layouts: Vec<(usize, VkDescriptorSetLayout)> = vec![
+                (0, pipe_gemm_f32.set_layout),
+                (1, pipe_gemm_q8_0.set_layout),
+                (2, pipe_rmsnorm.set_layout),
             ];
             if dp4a_active {
-                set_layouts.push(pipe_gemv_q8_0_dp4a.as_ref().unwrap().set_layout);
-                set_layouts.push(pipe_gemm_q4_0_dp4a.as_ref().unwrap().set_layout);
-                set_layouts.push(pipe_gemm_q4_k_dp4a.as_ref().unwrap().set_layout);
-                set_layouts.push(pipe_gemm_q5_k_dp4a.as_ref().unwrap().set_layout);
-                set_layouts.push(pipe_gemm_q6_k_dp4a.as_ref().unwrap().set_layout);
+                pipe_layouts.push((3, pipe_gemv_q8_0_dp4a.as_ref().unwrap().set_layout));
+                pipe_layouts.push((4, pipe_gemm_q4_0_dp4a.as_ref().unwrap().set_layout));
+                pipe_layouts.push((5, pipe_gemm_q4_k_dp4a.as_ref().unwrap().set_layout));
+                pipe_layouts.push((6, pipe_gemm_q5_k_dp4a.as_ref().unwrap().set_layout));
+                pipe_layouts.push((7, pipe_gemm_q6_k_dp4a.as_ref().unwrap().set_layout));
+                pipe_layouts.push((8, pipe_quant_a_q8_k.as_ref().unwrap().set_layout));
             }
-            let mut desc_sets = [VK_NULL_HANDLE; PIPELINE_COUNT];
+            let mut set_layouts = Vec::with_capacity(pipe_layouts.len() * MAX_GROUP_SLOTS);
+            for &(_, layout) in &pipe_layouts {
+                for _ in 0..MAX_GROUP_SLOTS {
+                    set_layouts.push(layout);
+                }
+            }
+            let mut flat_sets = vec![VK_NULL_HANDLE; set_layouts.len()];
             let alloc_info = VkDescriptorSetAllocateInfo {
                 s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                 p_next: std::ptr::null(),
@@ -941,7 +1054,7 @@ impl VulkanContext {
                 p_set_layouts: set_layouts.as_ptr(),
             };
             let rc = unsafe {
-                (dev_fns.allocate_descriptor_sets)(device, &alloc_info, desc_sets.as_mut_ptr())
+                (dev_fns.allocate_descriptor_sets)(device, &alloc_info, flat_sets.as_mut_ptr())
             };
             if rc != VK_SUCCESS {
                 unsafe {
@@ -954,6 +1067,7 @@ impl VulkanContext {
                         pipe_gemm_q4_k_dp4a.as_ref(),
                         pipe_gemm_q5_k_dp4a.as_ref(),
                         pipe_gemm_q6_k_dp4a.as_ref(),
+                        pipe_quant_a_q8_k.as_ref(),
                     ]
                     .into_iter()
                     .flatten()
@@ -978,9 +1092,18 @@ impl VulkanContext {
                 }
                 return Err(format!("vkAllocateDescriptorSets failed (rc={rc})"));
             }
+            let mut desc_sets = [[VK_NULL_HANDLE; MAX_GROUP_SLOTS]; PIPELINE_COUNT];
+            for (pos, &(pipe_idx, _)) in pipe_layouts.iter().enumerate() {
+                for slot in 0..MAX_GROUP_SLOTS {
+                    desc_sets[pipe_idx][slot] = flat_sets[pos * MAX_GROUP_SLOTS + slot];
+                }
+            }
 
             let (cache_max_bytes, cache_max_entries) =
                 compute_weight_cache_limits(&props, &mem_props, free_device_local_bytes);
+            let min_ssbo_align =
+                (props.limits.min_storage_buffer_offset_alignment as usize).max(16);
+            let cache_policy = CachePolicy::from_env();
 
             let major = (props.api_version >> 22) & 0x7f;
             let minor = (props.api_version >> 12) & 0x3ff;
@@ -1006,12 +1129,19 @@ impl VulkanContext {
                 pipe_gemm_q4_k_dp4a,
                 pipe_gemm_q5_k_dp4a,
                 pipe_gemm_q6_k_dp4a,
+                pipe_quant_a_q8_k,
                 desc_sets,
-                last_bound: [(0, 0, 0); PIPELINE_COUNT],
+                last_bound: [[(0, 0, 0, 0, 0); MAX_GROUP_SLOTS]; PIPELINE_COUNT],
                 scratch_a: None,
+                scratch_aq: None,
                 scratch_c: None,
                 staging_upload: None,
+                stream_slot: None,
                 weight_cache: LruWeightCache::new(cache_max_bytes, cache_max_entries),
+                min_ssbo_align,
+                cache_policy,
+                stream_misses: 0,
+                stream_allocs: 0,
                 device_name: cstr_bytes(&props.device_name),
                 device_type: dt_label.to_string(),
                 api_version: format!("{major}.{minor}.{patch}"),
@@ -1178,25 +1308,124 @@ impl VulkanContext {
         )
     }
 
-    fn create_cached_weight_buffer(&mut self, data: &[u8]) -> Result<GpuBuffer, String> {
-        if self.device_type == "DISCRETE_GPU" {
-            let copy_len = (data.len() + 4).max(16).next_multiple_of(4);
-            if self
-                .staging_upload
-                .as_ref()
-                .is_none_or(|b| b.byte_len < copy_len)
-            {
-                let host_coherent =
-                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-                if let Ok(stg) = self.create_buffer_with_props(
-                    data.len(),
-                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                    &[host_coherent],
-                    true,
-                ) {
-                    self.staging_upload = Some(stg);
-                }
+    fn create_device_local_scratch_buffer(
+        &self,
+        requested_bytes: usize,
+    ) -> Result<GpuBuffer, String> {
+        let host_coherent =
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        let preferred_uma = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | host_coherent;
+        let order = if self.device_type == "DISCRETE_GPU" {
+            [
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                preferred_uma,
+                host_coherent,
+            ]
+        } else {
+            [
+                preferred_uma,
+                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+                host_coherent,
+            ]
+        };
+        self.create_buffer_with_props(
+            requested_bytes,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            &order,
+            false,
+        )
+    }
+
+    fn ensure_staging_upload(&mut self, data_len: usize) -> Result<(), String> {
+        let copy_len = (data_len + 4).max(16).next_multiple_of(4);
+        if self
+            .staging_upload
+            .as_ref()
+            .is_none_or(|b| b.byte_len < copy_len)
+        {
+            let host_coherent =
+                VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            let stg = self.create_buffer_with_props(
+                data_len,
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                &[host_coherent],
+                true,
+            )?;
+            self.staging_upload = Some(stg);
+        }
+        Ok(())
+    }
+
+    fn upload_into_stream_slot(
+        &mut self,
+        data: &[u8],
+        protected: &[VkBuffer],
+    ) -> Result<VkBuffer, String> {
+        let copy_len = (data.len() + 4).max(16).next_multiple_of(4);
+        let need_grow = self
+            .stream_slot
+            .as_ref()
+            .is_none_or(|b| b.byte_len < copy_len);
+        if need_grow {
+            let displaced = self
+                .weight_cache
+                .evict_to_fit_reserve(copy_len, |buf| protected.contains(&buf.buffer));
+            for gone in displaced {
+                self.invalidate_buffer_handle(gone.buffer);
+                drop(gone);
             }
+            if let Some(old) = self.stream_slot.take() {
+                self.invalidate_buffer_handle(old.buffer);
+                drop(old);
+            }
+            let buf = if self.device_type == "DISCRETE_GPU" {
+                self.create_buffer_with_props(
+                    data.len(),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    &[VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT],
+                    false,
+                )
+                .or_else(|_| self.create_storage_buffer(data.len()))?
+            } else {
+                self.create_buffer_with_props(
+                    data.len(),
+                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                    &[
+                        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+                            | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                    ],
+                    true,
+                )?
+            };
+            self.stream_allocs += 1;
+            self.stream_slot = Some(buf);
+        }
+
+        let slot_mapped = self
+            .stream_slot
+            .as_ref()
+            .is_some_and(|b| !b.mapped_ptr.is_null());
+        if slot_mapped {
+            let slot = self.stream_slot.as_ref().unwrap();
+            slot.upload_bytes(data)?;
+            return Ok(slot.buffer);
+        }
+        self.ensure_staging_upload(data.len())?;
+        let stg_handle = {
+            let stg = self.staging_upload.as_ref().unwrap();
+            stg.upload_bytes(data)?;
+            stg.buffer
+        };
+        let dst_handle = self.stream_slot.as_ref().unwrap().buffer;
+        let dst_len = (data.len() + 4).max(16).next_multiple_of(4) as u64;
+        self.copy_buffer_sync(stg_handle, dst_handle, dst_len)?;
+        Ok(dst_handle)
+    }
+
+    fn create_cached_weight_buffer(&mut self, data: &[u8]) -> Result<GpuBuffer, String> {
+        if self.device_type == "DISCRETE_GPU" && self.ensure_staging_upload(data.len()).is_ok() {
             if let Some(ref stg) = self.staging_upload {
                 if let Ok(vram) = self.create_buffer_with_props(
                     data.len(),
@@ -1315,7 +1544,70 @@ impl VulkanContext {
                 .pipe_gemm_q6_k_dp4a
                 .as_ref()
                 .expect("DP4A Q6_K pipeline unavailable"),
+            PipelineKind::QuantAQ8K => self
+                .pipe_quant_a_q8_k
+                .as_ref()
+                .expect("QuantAQ8K pipeline unavailable"),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_slot(
+        &mut self,
+        kind: PipelineKind,
+        slot: usize,
+        b0: VkBuffer,
+        b0_off: u64,
+        b1: VkBuffer,
+        b2: Option<(VkBuffer, u64)>,
+    ) {
+        let pipe_idx = kind.index();
+        let set = self.desc_sets[pipe_idx][slot];
+        let (b2_handle, b2_off) = b2.unwrap_or((0, 0));
+        let key = (b0, b0_off, b1, b2_handle, b2_off);
+        if self.last_bound[pipe_idx][slot] == key {
+            return;
+        }
+        let buf_infos = [
+            VkDescriptorBufferInfo {
+                buffer: b0,
+                offset: b0_off,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: b1,
+                offset: 0,
+                range: VK_WHOLE_SIZE,
+            },
+            VkDescriptorBufferInfo {
+                buffer: b2_handle,
+                offset: b2_off,
+                range: VK_WHOLE_SIZE,
+            },
+        ];
+        let count = if b2.is_some() { 3 } else { 2 };
+        let writes: [VkWriteDescriptorSet; 3] = std::array::from_fn(|i| VkWriteDescriptorSet {
+            s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            p_next: std::ptr::null(),
+            dst_set: set,
+            dst_binding: i as u32,
+            dst_array_element: 0,
+            descriptor_count: 1,
+            descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            p_image_info: std::ptr::null(),
+            p_buffer_info: &buf_infos[i],
+            p_texel_buffer_view: std::ptr::null(),
+        });
+        unsafe {
+            (self.dev_fns.update_descriptor_sets)(
+                self.device,
+                count,
+                writes.as_ptr(),
+                0,
+                std::ptr::null(),
+            );
+        }
+        self.last_bound[pipe_idx][slot] = key;
     }
 
     fn dispatch_sequence(&mut self, ops: &[ChainedDispatch]) -> Result<(), String> {
@@ -1323,50 +1615,7 @@ impl VulkanContext {
             return Ok(());
         }
         for op in ops {
-            let pipe_idx = op.kind.index();
-            let set = self.desc_sets[pipe_idx];
-            if self.last_bound[pipe_idx] != (op.b0, op.b1, op.b2) {
-                let buf_infos = [
-                    VkDescriptorBufferInfo {
-                        buffer: op.b0,
-                        offset: 0,
-                        range: VK_WHOLE_SIZE,
-                    },
-                    VkDescriptorBufferInfo {
-                        buffer: op.b1,
-                        offset: 0,
-                        range: VK_WHOLE_SIZE,
-                    },
-                    VkDescriptorBufferInfo {
-                        buffer: op.b2,
-                        offset: 0,
-                        range: VK_WHOLE_SIZE,
-                    },
-                ];
-                let writes: [VkWriteDescriptorSet; 3] =
-                    std::array::from_fn(|i| VkWriteDescriptorSet {
-                        s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                        p_next: std::ptr::null(),
-                        dst_set: set,
-                        dst_binding: i as u32,
-                        dst_array_element: 0,
-                        descriptor_count: 1,
-                        descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                        p_image_info: std::ptr::null(),
-                        p_buffer_info: &buf_infos[i],
-                        p_texel_buffer_view: std::ptr::null(),
-                    });
-                unsafe {
-                    (self.dev_fns.update_descriptor_sets)(
-                        self.device,
-                        writes.len() as u32,
-                        writes.as_ptr(),
-                        0,
-                        std::ptr::null(),
-                    );
-                }
-                self.last_bound[pipe_idx] = (op.b0, op.b1, op.b2);
-            }
+            self.bind_slot(op.kind, 0, op.b0, 0, op.b1, Some((op.b2, 0)));
         }
 
         let begin_info = VkCommandBufferBeginInfo {
@@ -1413,7 +1662,7 @@ impl VulkanContext {
                     );
                 }
                 let pipe = self.pipeline(op.kind);
-                let set = self.desc_sets[op.kind.index()];
+                let set = self.desc_sets[op.kind.index()][0];
                 (self.dev_fns.cmd_bind_pipeline)(
                     self.command_buffer,
                     VK_PIPELINE_BIND_POINT_COMPUTE,
@@ -1604,18 +1853,34 @@ impl VulkanContext {
             n: n as u32,
             k: k as u32,
         };
-        let groups = if matches!(
-            kind,
-            PipelineKind::GemmQ4KDp4a | PipelineKind::GemmQ5KDp4a | PipelineKind::GemmQ6KDp4a
-        ) {
-            [(n as u32).div_ceil(4), (m as u32).div_ceil(DP4A_TILE_M), 1]
-        } else {
-            [
-                (n as u32).div_ceil(DP4A_TILE_N),
-                (m as u32).div_ceil(DP4A_TILE_M),
+        if kind.uses_prequant_q8_k() {
+            let aq_bytes = m * (k / 256) * K_QUANT_AQ_UINTS_PER_BLOCK * 4;
+            let buf_aq = self.create_device_local_scratch_buffer(aq_bytes)?;
+            let quant_groups = [(k / 256) as u32, m as u32, 1];
+            let gemm_groups = [
+                (n as u32).div_ceil(4),
+                (m as u32).div_ceil(K_QUANT_TILE_M),
                 1,
-            ]
-        };
+            ];
+            self.dispatch_quant_and_gemms(
+                Some((buf_a.buffer, buf_aq.buffer, quant_groups)),
+                &[(
+                    kind,
+                    buf_aq.buffer,
+                    buf_b.buffer,
+                    buf_c.buffer,
+                    0,
+                    push,
+                    gemm_groups,
+                )],
+            )?;
+            return buf_c.download_f32(m * n);
+        }
+        let groups = [
+            (n as u32).div_ceil(DP4A_TILE_N),
+            (m as u32).div_ceil(DP4A_TILE_M),
+            1,
+        ];
         self.dispatch_3buf(kind, &buf_a, &buf_b, &buf_c, &push, groups)?;
         buf_c.download_f32(m * n)
     }
@@ -1824,8 +2089,49 @@ impl VulkanContext {
         k: usize,
         out: &mut [f32],
     ) -> Result<(f64, f64, f64), String> {
+        let mut outs = [&mut out[..m * n]];
+        self.dispatch_group_resident_gemms_into(&[kind], a, &[buf_b_handle], m, &[n], k, &mut outs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_group_resident_gemms_into(
+        &mut self,
+        kinds: &[PipelineKind],
+        a: &[f32],
+        buf_b_handles: &[VkBuffer],
+        m: usize,
+        n_list: &[usize],
+        k: usize,
+        outs: &mut [&mut [f32]],
+    ) -> Result<(f64, f64, f64), String> {
+        let count = kinds.len();
+        if count == 0
+            || count > MAX_GROUP_SLOTS
+            || buf_b_handles.len() != count
+            || n_list.len() != count
+            || outs.len() != count
+        {
+            return Err("Invalid dispatch_group_resident_gemms_into group length".to_string());
+        }
+
         let a_bytes = std::mem::size_of_val(a);
-        let c_bytes = m * n * std::mem::size_of::<f32>();
+        let align = self.min_ssbo_align.max(16);
+        let mut c_offsets = [0usize; MAX_GROUP_SLOTS];
+        let mut c_total = 0usize;
+        for (slot, &n) in n_list.iter().enumerate() {
+            let aligned_off = c_total.next_multiple_of(align);
+            c_offsets[slot] = aligned_off;
+            c_total = aligned_off
+                .checked_add(m * n * std::mem::size_of::<f32>())
+                .ok_or_else(|| "scratch_c size overflow".to_string())?;
+        }
+
+        let needs_aq = kinds.iter().any(|kind| kind.uses_prequant_q8_k());
+        if needs_aq && !k.is_multiple_of(256) {
+            return Err(format!(
+                "K={k} must be a multiple of 256 for Q8_K pre-quant"
+            ));
+        }
 
         if self
             .scratch_a
@@ -1837,12 +2143,25 @@ impl VulkanContext {
                 self.invalidate_buffer_handle(old.buffer);
             }
         }
+        if needs_aq {
+            let aq_bytes = m * (k / 256) * K_QUANT_AQ_UINTS_PER_BLOCK * std::mem::size_of::<u32>();
+            if self
+                .scratch_aq
+                .as_ref()
+                .is_none_or(|b| b.byte_len < aq_bytes + 4)
+            {
+                let next_aq = self.create_device_local_scratch_buffer(aq_bytes)?;
+                if let Some(old) = self.scratch_aq.replace(next_aq) {
+                    self.invalidate_buffer_handle(old.buffer);
+                }
+            }
+        }
         if self
             .scratch_c
             .as_ref()
-            .is_none_or(|b| b.byte_len < c_bytes + 4)
+            .is_none_or(|b| b.byte_len < c_total + 4)
         {
-            let next_c = self.create_mapped_readback_buffer(c_bytes)?;
+            let next_c = self.create_mapped_readback_buffer(c_total)?;
             if let Some(old) = self.scratch_c.replace(next_c) {
                 self.invalidate_buffer_handle(old.buffer);
             }
@@ -1854,38 +2173,60 @@ impl VulkanContext {
             buf_a.upload_f32(a)?;
             buf_a.buffer
         };
+        let buf_aq_handle = needs_aq.then(|| self.scratch_aq.as_ref().unwrap().buffer);
         let buf_c_handle = self.scratch_c.as_ref().unwrap().buffer;
         let t1 = Instant::now();
 
-        let push = GemmPushConstants {
-            m: m as u32,
-            n: n as u32,
-            k: k as u32,
-        };
-        let groups = match kind {
-            PipelineKind::GemmQ4KDp4a | PipelineKind::GemmQ5KDp4a | PipelineKind::GemmQ6KDp4a => {
-                [(n as u32).div_ceil(4), (m as u32).div_ceil(DP4A_TILE_M), 1]
-            }
-            PipelineKind::GemvQ8_0Dp4a | PipelineKind::GemmQ4_0Dp4a => [
-                (n as u32).div_ceil(DP4A_TILE_N),
-                (m as u32).div_ceil(DP4A_TILE_M),
-                1,
-            ],
-            _ => [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1],
-        };
-        self.dispatch_3buf_handles(
-            kind,
-            buf_a_handle,
-            buf_b_handle,
-            buf_c_handle,
-            &push,
-            groups,
-        )?;
+        let quant_op = buf_aq_handle.map(|aq| (buf_a_handle, aq, [(k / 256) as u32, m as u32, 1]));
+        let mut gemms = Vec::with_capacity(count);
+        for slot in 0..count {
+            let kind = kinds[slot];
+            let n = n_list[slot];
+            let b0 = if kind.uses_prequant_q8_k() {
+                buf_aq_handle.unwrap()
+            } else {
+                buf_a_handle
+            };
+            let push = GemmPushConstants {
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+            };
+            let groups = if kind.uses_prequant_q8_k() {
+                [
+                    (n as u32).div_ceil(4),
+                    (m as u32).div_ceil(K_QUANT_TILE_M),
+                    1,
+                ]
+            } else if matches!(
+                kind,
+                PipelineKind::GemvQ8_0Dp4a | PipelineKind::GemmQ4_0Dp4a
+            ) {
+                [
+                    (n as u32).div_ceil(DP4A_TILE_N),
+                    (m as u32).div_ceil(DP4A_TILE_M),
+                    1,
+                ]
+            } else {
+                [(n as u32).div_ceil(16), (m as u32).div_ceil(16), 1]
+            };
+            gemms.push((
+                kind,
+                b0,
+                buf_b_handles[slot],
+                buf_c_handle,
+                c_offsets[slot] as u64,
+                push,
+                groups,
+            ));
+        }
+
+        self.dispatch_quant_and_gemms(quant_op, &gemms)?;
         let t2 = Instant::now();
-        self.scratch_c
-            .as_ref()
-            .unwrap()
-            .download_into(&mut out[..m * n])?;
+        let buf_c = self.scratch_c.as_ref().unwrap();
+        for (slot, out) in outs.iter_mut().enumerate() {
+            buf_c.download_from_offset(c_offsets[slot], &mut out[..m * n_list[slot]])?;
+        }
         let t3 = Instant::now();
         Ok((
             (t1 - t0).as_secs_f64() * 1000.0,
@@ -1894,13 +2235,188 @@ impl VulkanContext {
         ))
     }
 
+    #[allow(clippy::type_complexity)]
+    fn dispatch_quant_and_gemms(
+        &mut self,
+        quant_op: Option<(VkBuffer, VkBuffer, [u32; 3])>,
+        gemms: &[(
+            PipelineKind,
+            VkBuffer,
+            VkBuffer,
+            VkBuffer,
+            u64,
+            GemmPushConstants,
+            [u32; 3],
+        )],
+    ) -> Result<(), String> {
+        if let Some((buf_a, buf_aq, _)) = quant_op {
+            self.bind_slot(PipelineKind::QuantAQ8K, 0, buf_a, 0, buf_aq, None);
+        }
+        for (slot, &(kind, b0, b1, b2, b2_off, _, _)) in gemms.iter().enumerate() {
+            self.bind_slot(kind, slot, b0, 0, b1, Some((b2, b2_off)));
+        }
+
+        let begin_info = VkCommandBufferBeginInfo {
+            s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+            p_next: std::ptr::null(),
+            flags: VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+            p_inheritance_info: std::ptr::null(),
+        };
+        let gpu_barrier = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: std::ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
+        };
+        let host_barrier = VkMemoryBarrier {
+            s_type: VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            p_next: std::ptr::null(),
+            src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+            dst_access_mask: VK_ACCESS_HOST_READ_BIT,
+        };
+
+        unsafe {
+            let rc = (self.dev_fns.reset_command_buffer)(self.command_buffer, 0);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkResetCommandBuffer failed (rc={rc})"));
+            }
+            let rc = (self.dev_fns.begin_command_buffer)(self.command_buffer, &begin_info);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkBeginCommandBuffer failed (rc={rc})"));
+            }
+            if let Some((_, _, q_groups)) = quant_op {
+                let first = &gemms[0].5;
+                let pipe = self.pipeline(PipelineKind::QuantAQ8K);
+                let set = self.desc_sets[PipelineKind::QuantAQ8K.index()][0];
+                let q_push = GemmPushConstants {
+                    m: first.m,
+                    n: 0,
+                    k: first.k,
+                };
+                (self.dev_fns.cmd_bind_pipeline)(
+                    self.command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe.pipeline,
+                );
+                (self.dev_fns.cmd_bind_descriptor_sets)(
+                    self.command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe.pipeline_layout,
+                    0,
+                    1,
+                    &set,
+                    0,
+                    std::ptr::null(),
+                );
+                (self.dev_fns.cmd_push_constants)(
+                    self.command_buffer,
+                    pipe.pipeline_layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    std::mem::size_of::<GemmPushConstants>() as u32,
+                    &q_push as *const GemmPushConstants as *const c_void,
+                );
+                (self.dev_fns.cmd_dispatch)(
+                    self.command_buffer,
+                    q_groups[0],
+                    q_groups[1],
+                    q_groups[2],
+                );
+                (self.dev_fns.cmd_pipeline_barrier)(
+                    self.command_buffer,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    0,
+                    1,
+                    &gpu_barrier,
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                );
+            }
+            // Sibling projections share read-only inputs and write disjoint scratch_c ranges,
+            // so no barrier is needed between them (enables SM overlap across Q/K/V and Gate/Up).
+            for (slot, &(kind, _, _, _, _, ref push, groups)) in gemms.iter().enumerate() {
+                let pipe = self.pipeline(kind);
+                let set = self.desc_sets[kind.index()][slot];
+                (self.dev_fns.cmd_bind_pipeline)(
+                    self.command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe.pipeline,
+                );
+                (self.dev_fns.cmd_bind_descriptor_sets)(
+                    self.command_buffer,
+                    VK_PIPELINE_BIND_POINT_COMPUTE,
+                    pipe.pipeline_layout,
+                    0,
+                    1,
+                    &set,
+                    0,
+                    std::ptr::null(),
+                );
+                (self.dev_fns.cmd_push_constants)(
+                    self.command_buffer,
+                    pipe.pipeline_layout,
+                    VK_SHADER_STAGE_COMPUTE_BIT,
+                    0,
+                    std::mem::size_of::<GemmPushConstants>() as u32,
+                    push as *const GemmPushConstants as *const c_void,
+                );
+                (self.dev_fns.cmd_dispatch)(self.command_buffer, groups[0], groups[1], groups[2]);
+            }
+            (self.dev_fns.cmd_pipeline_barrier)(
+                self.command_buffer,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_HOST_BIT,
+                0,
+                1,
+                &host_barrier,
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+            );
+            let rc = (self.dev_fns.end_command_buffer)(self.command_buffer);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkEndCommandBuffer failed (rc={rc})"));
+            }
+            let rc = (self.dev_fns.reset_fences)(self.device, 1, &self.fence);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkResetFences failed (rc={rc})"));
+            }
+            let submit_info = VkSubmitInfo {
+                s_type: VK_STRUCTURE_TYPE_SUBMIT_INFO,
+                p_next: std::ptr::null(),
+                wait_semaphore_count: 0,
+                p_wait_semaphores: std::ptr::null(),
+                p_wait_dst_stage_mask: std::ptr::null(),
+                command_buffer_count: 1,
+                p_command_buffers: &self.command_buffer,
+                signal_semaphore_count: 0,
+                p_signal_semaphores: std::ptr::null(),
+            };
+            let rc = (self.dev_fns.queue_submit)(self.queue, 1, &submit_info, self.fence);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkQueueSubmit failed (rc={rc})"));
+            }
+            let rc = (self.dev_fns.wait_for_fences)(self.device, 1, &self.fence, 1, u64::MAX);
+            if rc != VK_SUCCESS {
+                return Err(format!("vkWaitForFences failed (rc={rc})"));
+            }
+        }
+        Ok(())
+    }
+
     fn invalidate_buffer_handle(&mut self, handle: VkBuffer) {
         if handle == VK_NULL_HANDLE {
             return;
         }
-        for entry in &mut self.last_bound {
-            if entry.0 == handle || entry.1 == handle || entry.2 == handle {
-                *entry = (0, 0, 0);
+        for row in &mut self.last_bound {
+            for entry in row {
+                if entry.0 == handle || entry.2 == handle || entry.3 == handle {
+                    *entry = (0, 0, 0, 0, 0);
+                }
             }
         }
     }
@@ -1914,53 +2430,11 @@ impl VulkanContext {
         push: &P,
         groups: [u32; 3],
     ) -> Result<(), String> {
+        self.bind_slot(kind, 0, b0, 0, b1, Some((b2, 0)));
         let pipe = self.pipeline(kind);
         let pipe_handle = pipe.pipeline;
         let pipe_layout = pipe.pipeline_layout;
-        let pipe_idx = kind.index();
-        let set = self.desc_sets[pipe_idx];
-
-        if self.last_bound[pipe_idx] != (b0, b1, b2) {
-            let buf_infos = [
-                VkDescriptorBufferInfo {
-                    buffer: b0,
-                    offset: 0,
-                    range: VK_WHOLE_SIZE,
-                },
-                VkDescriptorBufferInfo {
-                    buffer: b1,
-                    offset: 0,
-                    range: VK_WHOLE_SIZE,
-                },
-                VkDescriptorBufferInfo {
-                    buffer: b2,
-                    offset: 0,
-                    range: VK_WHOLE_SIZE,
-                },
-            ];
-            let writes: [VkWriteDescriptorSet; 3] = std::array::from_fn(|i| VkWriteDescriptorSet {
-                s_type: VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                p_next: std::ptr::null(),
-                dst_set: set,
-                dst_binding: i as u32,
-                dst_array_element: 0,
-                descriptor_count: 1,
-                descriptor_type: VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                p_image_info: std::ptr::null(),
-                p_buffer_info: &buf_infos[i],
-                p_texel_buffer_view: std::ptr::null(),
-            });
-            unsafe {
-                (self.dev_fns.update_descriptor_sets)(
-                    self.device,
-                    writes.len() as u32,
-                    writes.as_ptr(),
-                    0,
-                    std::ptr::null(),
-                );
-            }
-            self.last_bound[pipe_idx] = (b0, b1, b2);
-        }
+        let set = self.desc_sets[kind.index()][0];
 
         let begin_info = VkCommandBufferBeginInfo {
             s_type: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -2128,6 +2602,7 @@ pub struct VulkanPrefillBackend {
     pub ctx: VulkanContext,
     pub min_m: usize,
     pub dispatches: usize,
+    pub batched_groups: usize,
     pub weight_upload_ms: f64,
     pub dispatch_ms: f64,
     pub a_upload_ms: f64,
@@ -2141,6 +2616,7 @@ impl VulkanPrefillBackend {
             ctx: VulkanContext::new()?,
             min_m: min_m.max(2),
             dispatches: 0,
+            batched_groups: 0,
             weight_upload_ms: 0.0,
             dispatch_ms: 0.0,
             a_upload_ms: 0.0,
@@ -2154,22 +2630,24 @@ impl VulkanPrefillBackend {
         let c = &self.ctx.weight_cache;
         (c.total_bytes, c.max_bytes, c.evictions, c.hits, c.misses)
     }
-}
 
-impl PrefillGemmBackend for VulkanPrefillBackend {
-    fn try_gemm(
-        &mut self,
+    /// Returns `(cache_policy, stream_misses, stream_allocs, batched_groups)`.
+    pub fn offload_stats(&self) -> (CachePolicy, usize, usize, usize) {
+        (
+            self.ctx.cache_policy,
+            self.ctx.stream_misses,
+            self.ctx.stream_allocs,
+            self.batched_groups,
+        )
+    }
+
+    fn resolve_kind_and_bytes(
+        &self,
         quant: QuantType,
         weights_raw: &[u8],
         rows: usize,
         cols: usize,
-        act_f32_m: &[f32],
-        m_rows: usize,
-        out_m: &mut [f32],
-    ) -> Option<()> {
-        if m_rows < self.min_m || rows == 0 || cols == 0 {
-            return None;
-        }
+    ) -> Option<PipelineKind> {
         let kind = match quant {
             QuantType::Q8_0 if cols.is_multiple_of(32) && self.ctx.dp4a_supported => {
                 PipelineKind::GemvQ8_0Dp4a
@@ -2199,23 +2677,37 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
             PipelineKind::GemmQ5KDp4a => rows.checked_mul(cols / 256)?.checked_mul(176)?,
             PipelineKind::GemmQ6KDp4a => rows.checked_mul(cols / 256)?.checked_mul(210)?,
             PipelineKind::GemmF32 => rows.checked_mul(cols)?.checked_mul(4)?,
-            PipelineKind::RmsNorm => return None,
+            PipelineKind::RmsNorm | PipelineKind::QuantAQ8K => return None,
         };
-        if weights_raw.len() != expected_bytes
-            || act_f32_m.len() < m_rows.checked_mul(cols)?
-            || out_m.len() < m_rows.checked_mul(rows)?
-            || !self.ctx.weight_cache.fits_single(weights_raw.len())
-        {
-            return None;
-        }
+        (weights_raw.len() == expected_bytes
+            && self.ctx.weight_cache.fits_single(weights_raw.len()))
+        .then_some(kind)
+    }
+
+    fn resolve_weight_buffer(
+        &mut self,
+        weights_raw: &[u8],
+        allow_stream_slot: bool,
+        protected: &[VkBuffer],
+    ) -> Option<(VkBuffer, bool)> {
         let key = (
             weights_raw.as_ptr() as usize,
             weights_raw.len(),
             weight_signature(weights_raw),
         );
-        let buf_b_handle = if let Some(cached) = self.ctx.weight_cache.get(&key) {
-            cached.buffer
-        } else {
+        if let Some(cached) = self.ctx.weight_cache.get(&key) {
+            return Some((cached.buffer, false));
+        }
+
+        let stream_reserved = self.ctx.stream_slot.as_ref().map_or(0, |b| b.byte_len);
+        let can_pin = match self.ctx.cache_policy {
+            CachePolicy::Lru => true,
+            CachePolicy::PinFirst => self
+                .ctx
+                .weight_cache
+                .can_insert_without_eviction(weights_raw.len(), stream_reserved),
+        };
+        if can_pin {
             let t_up = Instant::now();
             let buf = self.ctx.create_cached_weight_buffer(weights_raw).ok()?;
             self.weight_upload_ms += t_up.elapsed().as_secs_f64() * 1000.0;
@@ -2225,8 +2717,42 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
                 self.ctx.invalidate_buffer_handle(gone.buffer);
                 drop(gone);
             }
-            handle
-        };
+            return Some((handle, false));
+        }
+        if !allow_stream_slot {
+            return None;
+        }
+        let t_up = Instant::now();
+        let handle = self
+            .ctx
+            .upload_into_stream_slot(weights_raw, protected)
+            .ok()?;
+        self.weight_upload_ms += t_up.elapsed().as_secs_f64() * 1000.0;
+        self.ctx.weight_cache.misses += 1;
+        self.ctx.stream_misses += 1;
+        Some((handle, true))
+    }
+}
+
+impl PrefillGemmBackend for VulkanPrefillBackend {
+    fn try_gemm(
+        &mut self,
+        quant: QuantType,
+        weights_raw: &[u8],
+        rows: usize,
+        cols: usize,
+        act_f32_m: &[f32],
+        m_rows: usize,
+        out_m: &mut [f32],
+    ) -> Option<()> {
+        if m_rows < self.min_m || rows == 0 || cols == 0 {
+            return None;
+        }
+        let kind = self.resolve_kind_and_bytes(quant, weights_raw, rows, cols)?;
+        if act_f32_m.len() < m_rows.checked_mul(cols)? || out_m.len() < m_rows.checked_mul(rows)? {
+            return None;
+        }
+        let (buf_b_handle, _) = self.resolve_weight_buffer(weights_raw, true, &[])?;
         let t_d = Instant::now();
         let (a_ms, g_ms, c_ms) = self
             .ctx
@@ -2245,6 +2771,112 @@ impl PrefillGemmBackend for VulkanPrefillBackend {
         self.gpu_exec_ms += g_ms;
         self.c_download_ms += c_ms;
         self.dispatches += 1;
+        Some(())
+    }
+
+    fn try_gemm_group(
+        &mut self,
+        projections: &[GemmProjection<'_>],
+        act_f32_m: &[f32],
+        m_rows: usize,
+        outs: &mut [&mut [f32]],
+    ) -> Option<()> {
+        let count = projections.len();
+        if count == 0 || count > MAX_GROUP_SLOTS || count != outs.len() || m_rows < self.min_m {
+            return None;
+        }
+        let cols = projections[0].cols;
+        if cols == 0 || act_f32_m.len() < m_rows.checked_mul(cols)? {
+            return None;
+        }
+        let mut kinds = [PipelineKind::GemmF32; MAX_GROUP_SLOTS];
+        let mut n_list = [0usize; MAX_GROUP_SLOTS];
+        for (i, p) in projections.iter().enumerate() {
+            if p.rows == 0 || p.cols != cols || outs[i].len() < m_rows.checked_mul(p.rows)? {
+                return None;
+            }
+            kinds[i] = self.resolve_kind_and_bytes(p.quant, p.weights_raw, p.rows, p.cols)?;
+            n_list[i] = p.rows;
+        }
+
+        // Pin as many projections as fit; allow at most one stream-slot projection per batched
+        // command buffer (if >= 2 miss and overflow pinned VRAM, execute sequentially instead).
+        let mut handles = [VK_NULL_HANDLE; MAX_GROUP_SLOTS];
+        let mut used_stream_slot = false;
+        let mut resolved_count = 0usize;
+        for (i, p) in projections.iter().enumerate() {
+            let allow_stream = !used_stream_slot;
+            if let Some((h, streamed)) =
+                self.resolve_weight_buffer(p.weights_raw, allow_stream, &handles[..resolved_count])
+            {
+                handles[i] = h;
+                if streamed {
+                    used_stream_slot = true;
+                }
+                resolved_count += 1;
+            } else {
+                // Flush the already-resolved prefix (which holds the streamed matrix) so we never
+                // upload it twice, then run the remaining overflow projection(s) sequentially.
+                if resolved_count > 0 {
+                    let t_d = Instant::now();
+                    let (a_ms, g_ms, c_ms) = self
+                        .ctx
+                        .dispatch_group_resident_gemms_into(
+                            &kinds[..resolved_count],
+                            &act_f32_m[..m_rows * cols],
+                            &handles[..resolved_count],
+                            m_rows,
+                            &n_list[..resolved_count],
+                            cols,
+                            &mut outs[..resolved_count],
+                        )
+                        .ok()?;
+                    self.dispatch_ms += t_d.elapsed().as_secs_f64() * 1000.0;
+                    self.a_upload_ms += a_ms;
+                    self.gpu_exec_ms += g_ms;
+                    self.c_download_ms += c_ms;
+                    self.dispatches += resolved_count;
+                    if resolved_count > 1 {
+                        self.batched_groups += 1;
+                    }
+                }
+                for j in resolved_count..count {
+                    let pj = projections[j];
+                    self.try_gemm(
+                        pj.quant,
+                        pj.weights_raw,
+                        pj.rows,
+                        pj.cols,
+                        act_f32_m,
+                        m_rows,
+                        outs[j],
+                    )?;
+                }
+                return Some(());
+            }
+        }
+
+        let t_d = Instant::now();
+        let (a_ms, g_ms, c_ms) = self
+            .ctx
+            .dispatch_group_resident_gemms_into(
+                &kinds[..count],
+                &act_f32_m[..m_rows * cols],
+                &handles[..count],
+                m_rows,
+                &n_list[..count],
+                cols,
+                outs,
+            )
+            .ok()?;
+        self.dispatch_ms += t_d.elapsed().as_secs_f64() * 1000.0;
+        self.a_upload_ms += a_ms;
+        self.gpu_exec_ms += g_ms;
+        self.c_download_ms += c_ms;
+        self.dispatches += count;
+        if count > 1 {
+            self.batched_groups += 1;
+        }
         Some(())
     }
 }
@@ -3013,5 +3645,120 @@ mod tests {
             stats.cosine_similarity >= 0.9999,
             "LRU re-upload Q8_0 parity failed: {stats:?}"
         );
+    }
+
+    #[test]
+    fn pin_first_cache_preserves_prefix_under_cyclic_overflow() {
+        let mut cache = LruWeightCache::new(100, 10);
+        assert!(cache.can_insert_without_eviction(40, 0));
+        assert!(cache.insert((1, 40, 1), 40, "l0").is_empty());
+        assert!(cache.insert((2, 40, 2), 40, "l1").is_empty());
+        assert!(!cache.can_insert_without_eviction(40, 0));
+        let evicted = cache.evict_to_fit_reserve(30, |&v| v == "l0");
+        assert_eq!(evicted, vec!["l1"]);
+        assert!(cache.contains(&(1, 40, 1)));
+        assert_eq!(cache.total_bytes, 40);
+    }
+
+    #[test]
+    fn vulkan_batched_group_dp4a_and_pin_stream_slot_match_cpu() {
+        let Ok(mut backend) = VulkanPrefillBackend::new(8) else {
+            return;
+        };
+        if !backend.ctx.dp4a_supported {
+            return;
+        }
+        let m = 18usize;
+        let k = 256usize;
+        let n_list = [32usize, 16, 48];
+        let act = deterministic_vec(m * k, 41);
+        let q4_w: Vec<u8> = (0..n_list[0])
+            .flat_map(|r| quantize_row_to_gguf_q4_k(&deterministic_vec(k, 100 + r)))
+            .collect();
+        let q5_w: Vec<u8> = (0..n_list[1])
+            .flat_map(|r| quantize_row_to_gguf_q5_k(&deterministic_vec(k, 200 + r)))
+            .collect();
+        let q6_w: Vec<u8> = (0..n_list[2])
+            .flat_map(|r| quantize_row_to_gguf_q6_k(&deterministic_vec(k, 300 + r)))
+            .collect();
+        let projs = [
+            GemmProjection {
+                quant: QuantType::Q4_K,
+                weights_raw: &q4_w,
+                rows: n_list[0],
+                cols: k,
+            },
+            GemmProjection {
+                quant: QuantType::Q5_K,
+                weights_raw: &q5_w,
+                rows: n_list[1],
+                cols: k,
+            },
+            GemmProjection {
+                quant: QuantType::Q6_K,
+                weights_raw: &q6_w,
+                rows: n_list[2],
+                cols: k,
+            },
+        ];
+        let mut o0 = vec![0.0f32; m * n_list[0]];
+        let mut o1 = vec![0.0f32; m * n_list[1]];
+        let mut o2 = vec![0.0f32; m * n_list[2]];
+        assert!(backend
+            .try_gemm_group(&projs, &act, m, &mut [&mut o0, &mut o1, &mut o2])
+            .is_some());
+        assert_eq!(backend.batched_groups, 1);
+        assert_eq!(backend.dispatches, 3);
+
+        for (p, gpu_out) in projs.iter().zip([&o0, &o1, &o2]) {
+            let mut cpu_ref = vec![0.0f32; m * p.rows];
+            quantized_gemm(
+                p.quant,
+                p.weights_raw,
+                p.rows,
+                p.cols,
+                &act,
+                m,
+                &mut cpu_ref,
+                None,
+                None,
+            )
+            .unwrap();
+            let stats = compute_parity_stats(&cpu_ref, gpu_out);
+            assert!(
+                stats.cosine_similarity >= 0.9999 && stats.max_abs_err <= 5e-2,
+                "Batched group {:?} parity failed: {stats:?}",
+                p.quant
+            );
+        }
+
+        // Force PinFirst overflow so q6_w streams via stream_slot while q4_w stays pinned.
+        backend.ctx.cache_policy = CachePolicy::PinFirst;
+        backend.ctx.weight_cache.max_bytes = q4_w.len() + q6_w.len() + 128;
+        let _ = backend.ctx.weight_cache.clear();
+        backend.ctx.stream_slot = None;
+        backend.ctx.stream_misses = 0;
+        backend.ctx.stream_allocs = 0;
+        assert!(backend
+            .try_gemm(QuantType::Q4_K, &q4_w, n_list[0], k, &act, m, &mut o0)
+            .is_some());
+        assert!(backend
+            .try_gemm(QuantType::Q5_K, &q5_w, n_list[1], k, &act, m, &mut o1)
+            .is_some());
+        assert!(backend
+            .try_gemm(QuantType::Q6_K, &q6_w, n_list[2], k, &act, m, &mut o2)
+            .is_some());
+        // Calling Q6_K again must reuse stream_slot (zero extra allocations), while Q4_K hits pinned cache.
+        let hits_before = backend.ctx.weight_cache.hits;
+        let allocs_after_first_stream = backend.ctx.stream_allocs;
+        assert!(backend
+            .try_gemm(QuantType::Q4_K, &q4_w, n_list[0], k, &act, m, &mut o0)
+            .is_some());
+        assert!(backend
+            .try_gemm(QuantType::Q6_K, &q6_w, n_list[2], k, &act, m, &mut o2)
+            .is_some());
+        assert!(backend.ctx.weight_cache.hits > hits_before);
+        assert_eq!(backend.ctx.stream_allocs, allocs_after_first_stream);
+        assert!(backend.ctx.stream_misses >= 2);
     }
 }

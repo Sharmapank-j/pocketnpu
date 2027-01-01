@@ -88,6 +88,7 @@ def main() -> int:
     exe = ".exe" if os.name == "nt" else ""
     shader_dir = Path(__file__).resolve().parent
     names = [
+        "quant_a_q8_k",
         "gemv_q8_0_dp4a",
         "gemm_q4_0_dp4a",
         "gemm_q4_k_dp4a",
@@ -104,6 +105,18 @@ def main() -> int:
             patched_asm = tmp / f"{name}.patched.spvasm"
             patched_spv = tmp / f"{name}.patched.spv"
             out_spv = shader_dir / f"{name}.spv"
+
+            if "pnpu_sdot4" not in src.read_text(encoding="utf-8"):
+                subprocess.run(
+                    [str(st / f"glslc{exe}"), "--target-env=vulkan1.1", "-O", str(src), "-o", str(out_spv)],
+                    check=True,
+                )
+                subprocess.run(
+                    [str(st / f"spirv-val{exe}"), "--target-env", "vulkan1.1", str(out_spv)],
+                    check=True,
+                )
+                print(f"OK {name}.spv ({out_spv.stat().st_size} bytes)")
+                continue
 
             subprocess.run(
                 [str(st / f"glslc{exe}"), "--target-env=vulkan1.1", "-O0", str(src), "-o", str(raw_spv)],

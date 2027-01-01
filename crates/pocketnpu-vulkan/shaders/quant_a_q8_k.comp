@@ -1,0 +1,93 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// One-pass Q8_K activation pre-quantizer for K-quant DP4A GEMMs.
+// Layout per (m, blk) superblock (76 uints = 304 bytes, 16-byte aligned):
+//   [0]     = floatBitsToUint(d_a) where d_a = amax / 127.0
+//   [1..9]  = bsum[0..8] (sum of 32 int8 elements per sub-block)
+//   [9..73] = qs[0..64]  (packed int8x4 quantized activations)
+//   [73..76]= padding
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform PushConstants {
+    uint M;
+    uint N;
+    uint K;
+} pc;
+
+layout(set = 0, binding = 0) readonly buffer BufA {
+    float data_a[];
+};
+
+layout(set = 0, binding = 1) writeonly buffer BufAQ {
+    uint aq_words[];
+};
+
+shared float s_amax[32];
+shared int s_tmp[32];
+
+uint pack_i8x4_u(int q0, int q1, int q2, int q3) {
+    return uint((q0 & 0xFF) | ((q1 & 0xFF) << 8) | ((q2 & 0xFF) << 16) | ((q3 & 0xFF) << 24));
+}
+
+void main() {
+    uint lx = gl_LocalInvocationID.x;
+    uint blk = gl_WorkGroupID.x;
+    uint m_idx = gl_WorkGroupID.y;
+    uint blocks_per_row = pc.K / 256u;
+    if (m_idx >= pc.M || blk >= blocks_per_row) {
+        return;
+    }
+
+    uint ab = m_idx * pc.K + blk * 256u + lx * 8u;
+    float av[8];
+    float lm = 0.0;
+    for (uint i = 0u; i < 8u; ++i) {
+        float v = data_a[ab + i];
+        av[i] = v;
+        lm = max(lm, abs(v));
+    }
+
+    float amax;
+    if (gl_SubgroupSize >= 32u) {
+        amax = subgroupMax(lm);
+    } else {
+        s_amax[lx] = lm;
+        memoryBarrierShared();
+        barrier();
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (lx < s) {
+                s_amax[lx] = max(s_amax[lx], s_amax[lx + s]);
+            }
+            memoryBarrierShared();
+            barrier();
+        }
+        amax = s_amax[0];
+    }
+
+    float da = amax / 127.0;
+    float inv_a = (da > 0.0) ? (1.0 / da) : 0.0;
+    int qv[8];
+    int sub_s = 0;
+    for (uint i = 0u; i < 8u; ++i) {
+        int q = clamp(int(roundEven(av[i] * inv_a)), -127, 127);
+        qv[i] = q;
+        sub_s += q;
+    }
+
+    uint out_base = (m_idx * blocks_per_row + blk) * 76u;
+    if (lx == 0u) {
+        aq_words[out_base] = floatBitsToUint(da);
+    }
+    aq_words[out_base + 9u + lx * 2u] = pack_i8x4_u(qv[0], qv[1], qv[2], qv[3]);
+    aq_words[out_base + 9u + lx * 2u + 1u] = pack_i8x4_u(qv[4], qv[5], qv[6], qv[7]);
+
+    s_tmp[lx] = sub_s;
+    memoryBarrierShared();
+    barrier();
+    if ((lx & 3u) == 0u) {
+        aq_words[out_base + 1u + (lx >> 2u)] = uint(
+            s_tmp[lx] + s_tmp[lx + 1u] + s_tmp[lx + 2u] + s_tmp[lx + 3u]
+        );
+    }
+}
