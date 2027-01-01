@@ -1810,6 +1810,12 @@ impl VulkanPrefillBackend {
             dispatches: 0,
         })
     }
+
+    /// Returns `(cached_bytes, max_cache_bytes, evictions, hits, misses)`.
+    pub fn cache_stats(&self) -> (usize, usize, usize, usize, usize) {
+        let c = &self.ctx.weight_cache;
+        (c.total_bytes, c.max_bytes, c.evictions, c.hits, c.misses)
+    }
 }
 
 impl PrefillGemmBackend for VulkanPrefillBackend {

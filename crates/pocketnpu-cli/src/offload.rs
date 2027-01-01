@@ -12,6 +12,27 @@ pub(super) struct PrefillOffload {
     gpu: Option<Box<VulkanPrefillBackend>>,
     disabled: bool,
     checked_q8: bool,
+    checked_k: bool,
+}
+
+impl Drop for PrefillOffload {
+    fn drop(&mut self) {
+        if let Some(gpu) = &self.gpu {
+            if gpu.dispatches > 0 {
+                let (used, cap, evictions, hits, misses) = gpu.cache_stats();
+                eprintln!(
+                    "Vulkan summary ({}): dispatches={} cache={:.1}/{:.1} MiB hits={} misses={} evictions={}",
+                    gpu.ctx.device_name,
+                    gpu.dispatches,
+                    used as f64 / (1024.0 * 1024.0),
+                    cap as f64 / (1024.0 * 1024.0),
+                    hits,
+                    misses,
+                    evictions
+                );
+            }
+        }
+    }
 }
 
 fn too_slow(cpu: Duration, gpu: Duration) -> bool {
@@ -47,7 +68,14 @@ impl PrefillGemmBackend for PrefillOffload {
             || m < 8
             || rows == 0
             || cols == 0
-            || !matches!(quant, QuantType::F32 | QuantType::Q8_0)
+            || !matches!(
+                quant,
+                QuantType::F32
+                    | QuantType::Q8_0
+                    | QuantType::Q4_K
+                    | QuantType::Q5_K
+                    | QuantType::Q6_K
+            )
         {
             return None;
         }
@@ -62,11 +90,18 @@ impl PrefillGemmBackend for PrefillOffload {
             }
         }
         let gpu = self.gpu.as_mut()?;
-        if quant != QuantType::Q8_0 || self.checked_q8 {
+        let is_k = matches!(quant, QuantType::Q4_K | QuantType::Q5_K | QuantType::Q6_K);
+        if is_k && !gpu.ctx.dp4a_supported {
+            return None;
+        }
+        let force_vk = std::env::var_os("POCKETNPU_VK_FORCE").is_some_and(|v| v == "1");
+        let needs_check = !force_vk
+            && ((quant == QuantType::Q8_0 && !self.checked_q8) || (is_k && !self.checked_k));
+        if !needs_check {
             return gpu.try_gemm(quant, weights, rows, cols, input, m, out);
         }
 
-        // Time a real projection once per session. The serial CPU sample is
+        // Time a real projection once per session/family. The serial CPU sample is
         // conservative and uses the existing destination, never a second pool.
         // Its approximate output is never returned. A rejection recomputes the
         // full group with the original model precision and inference pool.
@@ -76,14 +111,21 @@ impl PrefillGemmBackend for PrefillOffload {
         let start = Instant::now();
         let result = gpu.try_gemm(quant, weights, rows, cols, input, m, out);
         let elapsed = start.elapsed();
-        self.checked_q8 = true;
+        if is_k {
+            self.checked_k = true;
+        } else {
+            self.checked_q8 = true;
+        }
         if result.is_none() || too_slow(cpu, elapsed) {
             self.disabled = true;
             self.gpu = None;
-            eprintln!("Q8_0 prefill selected CPU after Vulkan trial (CPU {cpu:?}, Vulkan {elapsed:?}, completed={}).",result.is_some());
+            eprintln!(
+                "{quant:?} prefill selected CPU after Vulkan trial (CPU {cpu:?}, Vulkan {elapsed:?}, completed={}).",
+                result.is_some()
+            );
             return None;
         }
-        eprintln!("Q8_0 prefill selected Vulkan (CPU {cpu:?}, Vulkan {elapsed:?}).");
+        eprintln!("{quant:?} prefill selected Vulkan (CPU {cpu:?}, Vulkan {elapsed:?}).");
         result
     }
 }
@@ -97,7 +139,7 @@ mod tests {
         let mut backend = PrefillOffload::default();
         let mut out = [42.0; 8];
         assert!(backend
-            .try_gemm(QuantType::Q5_K, &[], 1, 256, &[], 8, &mut out)
+            .try_gemm(QuantType::Q2_K, &[], 1, 256, &[], 8, &mut out)
             .is_none());
         assert!(backend
             .try_gemm(QuantType::Q8_0, &[], 1, 32, &[], 7, &mut out)
