@@ -1652,7 +1652,23 @@ fn probe_mincore_pages(ptr: *mut libc::c_void, len: usize, page_size: usize) -> 
         let byte_offset = page_offset * page_size;
         let chunk_bytes = (len - byte_offset).min(pages_in_chunk * page_size);
         let chunk_ptr = unsafe { ptr.cast::<u8>().add(byte_offset).cast::<libc::c_void>() };
-        let rc = unsafe { libc::mincore(chunk_ptr, chunk_bytes, vec.as_mut_ptr()) };
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        let vec_ptr = vec.as_mut_ptr().cast::<libc::c_char>();
+        #[cfg(not(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        let vec_ptr = vec.as_mut_ptr();
+        let rc = unsafe { libc::mincore(chunk_ptr, chunk_bytes, vec_ptr) };
         if rc != 0 {
             return (false, 0);
         }
