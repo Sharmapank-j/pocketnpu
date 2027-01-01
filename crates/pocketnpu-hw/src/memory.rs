@@ -53,7 +53,6 @@ pub fn probe_memory() -> MemoryProfile {
     }
     #[cfg(all(not(any(target_os = "linux", target_os = "android")), not(windows)))]
     {
-        let _ = fs::metadata("/");
         probe_memory_unix_fallback()
     }
 }
