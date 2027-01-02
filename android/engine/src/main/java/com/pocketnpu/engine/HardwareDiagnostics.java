@@ -143,13 +143,25 @@ public final class HardwareDiagnostics {
             boolean vk = accel.optBoolean("vulkan_available", false);
             JSONObject vkDev = accel.optJSONObject("vulkan_device");
             String vkName = vkDev == null ? "" : vkDev.optString("device_name", "");
+            String vkType = vkDev == null ? "" : vkDev.optString("device_type", "");
+            long vkVramMiB = vkDev == null ? 0L : vkDev.optLong("device_local_bytes", 0L) / (1024L * 1024L);
+            boolean vkEligible = vkDev != null && vkDev.optBoolean("prefill_eligible", false);
             boolean qnnDsp = accel.optBoolean("qnn_dsp_loadable", false);
             boolean qnnHtp = accel.optBoolean("qnn_htp_loadable", false);
             boolean npu = qnnDsp || qnnHtp;
 
-            String gpuReason = vk
-                ? (vkName + " · Compute disabled when CPU NEON/DotProd is faster/safer on SM6375-class SoCs")
-                : "Vulkan compute unavailable";
+            String gpuReason;
+            if (!vk) {
+                gpuReason = "Vulkan compute unavailable";
+            } else {
+                StringBuilder gs = new StringBuilder(vkName.isEmpty() ? "Vulkan device" : vkName);
+                if (!vkType.isEmpty()) gs.append(" [").append(vkType).append("]");
+                if (vkVramMiB > 0) gs.append(" · ").append(vkVramMiB).append(" MiB local");
+                gs.append(vkEligible
+                    ? " · Prefill-eligible (CPU used when faster/safer)"
+                    : " · Prefill offload gated off (verify via Vulkan bench)");
+                gpuReason = gs.toString();
+            }
             String npuReason = npu
                 ? "Qualcomm QNN runtime accessible"
                 : "Unsupported / inaccessible without vendor QNN/HTP HAL libraries";

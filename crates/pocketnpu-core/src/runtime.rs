@@ -286,24 +286,36 @@ impl BundleInferenceSession {
 
         if primary_meta.is_hybrid_moe_arch() {
             let primary_tier = bundle.primary().provider.capabilities().kind;
-            if primary_tier == crate::storage_provider::StorageTier::ExternalRemovable {
-                return Err(RuntimeError::InvalidRequest(
-                    crate::distributed::plan_hybrid_moe_tiers(
-                        crate::distributed::HybridMoeTierRequest {
-                            vram_total_mib: 0,
-                            vram_free_mib: 0,
-                            host_ram_free_mib: (hw.memory.available_kib / 1024) as usize,
-                            dense_trunk_mib: 0,
-                            attention_and_router_mib: 0,
-                            kv_cache_mib: 0,
-                            shared_experts_mib: 0,
-                            routed_experts_mib: 0,
-                            ple_table_mib: 0,
-                            cold_backing_tier: primary_tier,
-                        },
-                    )
-                    .unwrap_err(),
-                ));
+            let removable_comp = bundle
+                .shard_indices
+                .iter()
+                .copied()
+                .chain(bundle.ple_idx)
+                .map(|idx| &bundle.components[idx])
+                .find(|c| {
+                    c.provider.capabilities().kind
+                        == crate::storage_provider::StorageTier::ExternalRemovable
+                });
+            if let Some(bad) = removable_comp {
+                let err = crate::distributed::plan_hybrid_moe_tiers(
+                    crate::distributed::HybridMoeTierRequest {
+                        vram_total_mib: 0,
+                        vram_free_mib: 0,
+                        host_ram_free_mib: (hw.memory.available_kib / 1024) as usize,
+                        dense_trunk_mib: 0,
+                        attention_and_router_mib: 0,
+                        kv_cache_mib: 0,
+                        shared_experts_mib: 0,
+                        routed_experts_mib: 0,
+                        ple_table_mib: 0,
+                        cold_backing_tier: crate::storage_provider::StorageTier::ExternalRemovable,
+                    },
+                )
+                .unwrap_err();
+                return Err(RuntimeError::InvalidRequest(format!(
+                    "{err} (offending component: '{}')",
+                    bad.source_id
+                )));
             }
             let mut expert_budget_bytes = schedule.expert_cache_budget_bytes;
             if primary_tier == crate::storage_provider::StorageTier::InternalFlash {

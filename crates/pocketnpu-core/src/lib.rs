@@ -17,6 +17,7 @@ pub mod hybrid_moe;
 pub mod hyper_conn;
 pub mod kernels;
 pub mod kernels_iq;
+pub mod kernels_iq23;
 pub mod kernels_x86;
 pub mod kv_cache;
 pub mod linear_attn;

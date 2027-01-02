@@ -578,6 +578,9 @@ pub fn dequantize_row_to_f32(
         QuantType::Q8_K => dequant_q8_k(raw, numel, out),
         QuantType::IQ4_NL => crate::kernels_iq::dequant_iq4_nl(raw, numel, out),
         QuantType::IQ4_XS => crate::kernels_iq::dequant_iq4_xs(raw, numel, out),
+        QuantType::IQ2_XS => crate::kernels_iq23::dequant_iq2_xs(raw, numel, out),
+        QuantType::IQ2_S => crate::kernels_iq23::dequant_iq2_s(raw, numel, out),
+        QuantType::IQ3_XXS => crate::kernels_iq23::dequant_iq3_xxs(raw, numel, out),
         other => return Err(KernelError::UnsupportedQuant(other)),
     }
     Ok(())
@@ -5164,7 +5167,10 @@ fn quantized_gemm_batch_inner(
             | QuantType::Q4_K
             | QuantType::Q5_K
             | QuantType::Q6_K
-            | QuantType::IQ4_XS => needs_q8_k = true,
+            | QuantType::IQ4_XS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ3_XXS => needs_q8_k = true,
             other => {
                 needs_f32 = true;
                 if other != QuantType::F32 {
@@ -5937,6 +5943,9 @@ fn quantized_gemm_batch_inner(
                     | QuantType::Q6_K
                     | QuantType::IQ4_NL
                     | QuantType::IQ4_XS
+                    | QuantType::IQ2_XS
+                    | QuantType::IQ2_S
+                    | QuantType::IQ3_XXS
             );
             if m_rows == 1
                 && fast_quant
@@ -6043,6 +6052,30 @@ fn quantized_gemm_batch_inner(
                         &q8_k_slice[..stride_q8_k],
                         cols,
                     ),
+                    QuantType::IQ2_XS => crate::kernels_iq23::vec_dot4_iq2_xs_q8_k(
+                        w_row,
+                        w_row1,
+                        w_row2,
+                        w_row3,
+                        &q8_k_slice[..stride_q8_k],
+                        cols,
+                    ),
+                    QuantType::IQ2_S => crate::kernels_iq23::vec_dot4_iq2_s_q8_k(
+                        w_row,
+                        w_row1,
+                        w_row2,
+                        w_row3,
+                        &q8_k_slice[..stride_q8_k],
+                        cols,
+                    ),
+                    QuantType::IQ3_XXS => crate::kernels_iq23::vec_dot4_iq3_xxs_q8_k(
+                        w_row,
+                        w_row1,
+                        w_row2,
+                        w_row3,
+                        &q8_k_slice[..stride_q8_k],
+                        cols,
+                    ),
                     _ => unreachable!(),
                 };
                 for (k, &v) in vals.iter().enumerate() {
@@ -6109,6 +6142,24 @@ fn quantized_gemm_batch_inner(
                         vec_dot2_q6_k_q8_k(w_row, w_row1, &q8_k_slice[..stride_q8_k], cols)
                     }
                     QuantType::IQ4_XS => crate::kernels_iq::vec_dot2_iq4_xs_q8_k(
+                        w_row,
+                        w_row1,
+                        &q8_k_slice[..stride_q8_k],
+                        cols,
+                    ),
+                    QuantType::IQ2_XS => crate::kernels_iq23::vec_dot2_iq2_xs_q8_k(
+                        w_row,
+                        w_row1,
+                        &q8_k_slice[..stride_q8_k],
+                        cols,
+                    ),
+                    QuantType::IQ2_S => crate::kernels_iq23::vec_dot2_iq2_s_q8_k(
+                        w_row,
+                        w_row1,
+                        &q8_k_slice[..stride_q8_k],
+                        cols,
+                    ),
+                    QuantType::IQ3_XXS => crate::kernels_iq23::vec_dot2_iq3_xxs_q8_k(
                         w_row,
                         w_row1,
                         &q8_k_slice[..stride_q8_k],
@@ -6232,7 +6283,10 @@ fn quantized_gemm_batch_inner(
                 | QuantType::Q4_K
                 | QuantType::Q5_K
                 | QuantType::Q6_K
-                | QuantType::IQ4_XS => {
+                | QuantType::IQ4_XS
+                | QuantType::IQ2_XS
+                | QuantType::IQ2_S
+                | QuantType::IQ3_XXS => {
                     let mut m = 0usize;
                     while m + 8 <= m_rows {
                         let acts = [
@@ -6257,6 +6311,15 @@ fn quantized_gemm_batch_inner(
                             QuantType::Q6_K => vec_dot_q6_k_q8_k_m8(w_row, acts, cols),
                             QuantType::IQ4_XS => {
                                 crate::kernels_iq::vec_dot_iq4_xs_q8_k_m8(w_row, acts, cols)
+                            }
+                            QuantType::IQ2_XS => {
+                                crate::kernels_iq23::vec_dot_iq2_xs_q8_k_m8(w_row, acts, cols)
+                            }
+                            QuantType::IQ2_S => {
+                                crate::kernels_iq23::vec_dot_iq2_s_q8_k_m8(w_row, acts, cols)
+                            }
+                            QuantType::IQ3_XXS => {
+                                crate::kernels_iq23::vec_dot_iq3_xxs_q8_k_m8(w_row, acts, cols)
                             }
                             _ => unreachable!(),
                         };
@@ -6283,6 +6346,15 @@ fn quantized_gemm_batch_inner(
                             QuantType::IQ4_XS => crate::kernels_iq::vec_dot_iq4_xs_q8_k_m4(
                                 w_row, a0, a1, a2, a3, cols,
                             ),
+                            QuantType::IQ2_XS => crate::kernels_iq23::vec_dot_iq2_xs_q8_k_m4(
+                                w_row, a0, a1, a2, a3, cols,
+                            ),
+                            QuantType::IQ2_S => crate::kernels_iq23::vec_dot_iq2_s_q8_k_m4(
+                                w_row, a0, a1, a2, a3, cols,
+                            ),
+                            QuantType::IQ3_XXS => crate::kernels_iq23::vec_dot_iq3_xxs_q8_k_m4(
+                                w_row, a0, a1, a2, a3, cols,
+                            ),
                             _ => unreachable!(),
                         };
                         for (k, &v) in vals.iter().enumerate() {
@@ -6305,6 +6377,15 @@ fn quantized_gemm_batch_inner(
                             QuantType::Q6_K => vec_dot_q6_k_q8_k_m2(w_row, a0, a1, cols),
                             QuantType::IQ4_XS => {
                                 crate::kernels_iq::vec_dot_iq4_xs_q8_k_m2(w_row, a0, a1, cols)
+                            }
+                            QuantType::IQ2_XS => {
+                                crate::kernels_iq23::vec_dot_iq2_xs_q8_k_m2(w_row, a0, a1, cols)
+                            }
+                            QuantType::IQ2_S => {
+                                crate::kernels_iq23::vec_dot_iq2_s_q8_k_m2(w_row, a0, a1, cols)
+                            }
+                            QuantType::IQ3_XXS => {
+                                crate::kernels_iq23::vec_dot_iq3_xxs_q8_k_m2(w_row, a0, a1, cols)
                             }
                             _ => unreachable!(),
                         };
@@ -6332,6 +6413,15 @@ fn quantized_gemm_batch_inner(
                             QuantType::Q6_K => vec_dot_q6_k_q8_k(w_row, a_row, cols),
                             QuantType::IQ4_XS => {
                                 crate::kernels_iq::vec_dot_iq4_xs_q8_k(w_row, a_row, cols)
+                            }
+                            QuantType::IQ2_XS => {
+                                crate::kernels_iq23::vec_dot_iq2_xs_q8_k(w_row, a_row, cols)
+                            }
+                            QuantType::IQ2_S => {
+                                crate::kernels_iq23::vec_dot_iq2_s_q8_k(w_row, a_row, cols)
+                            }
+                            QuantType::IQ3_XXS => {
+                                crate::kernels_iq23::vec_dot_iq3_xxs_q8_k(w_row, a_row, cols)
                             }
                             _ => unreachable!(),
                         };

@@ -420,9 +420,23 @@ final class EngineScreen {
         EngineTurnResult res = activity.engine().lastTurnResult();
         BundleInspectResult ins = activity.engine().activeInspect();
         if (ins != null && !ins.hasError()) {
+            String primaryTier = "";
+            boolean anyUnfit = false;
+            for (BundleInspectResult.ComponentInfo ci : ins.components) {
+                if ("main_primary".equalsIgnoreCase(ci.role) && primaryTier.isEmpty()) {
+                    primaryTier = ci.storageKind;
+                }
+                if (!ci.suitableForLiveWeights && !ci.lazyOptional) anyUnfit = true;
+            }
+            if (primaryTier.isEmpty() && !ins.components.isEmpty()) {
+                primaryTier = ins.components.get(0).storageKind;
+            }
+            String tierBadge = primaryTier.isEmpty() ? ""
+                : (" · Storage: " + primaryTier + (anyUnfit ? " (not for live streaming)" : ""));
             infBackend.setText("Model: " + ins.modelName + " (" + ins.primaryArch + ") · Mode: " + ins.memoryMode
+                + tierBadge
                 + " · CPU: " + ins.prefillThreads + "P/" + ins.decodeThreads + "D/" + ins.ioThreads + " IO"
-                + (ins.allowGpu ? " · GPU allowed" : " (GPU off)"));
+                + (ins.allowGpu ? " · GPU offload allowed" : " · GPU off"));
         } else {
             infBackend.setText("Backend: Idle · Load a bundle in Models");
         }

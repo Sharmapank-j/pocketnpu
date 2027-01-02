@@ -957,9 +957,45 @@ fn read_file_exact_at(file: &File, file_len: u64, offset: u64, dst: &mut [u8]) -
     }
 }
 
+fn normalize_mount_path(path: &str, case_insensitive: bool) -> String {
+    let stripped = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let mut s = stripped.replace('\\', "/");
+    if case_insensitive {
+        s.make_ascii_lowercase();
+    }
+    s
+}
+
+fn best_matching_storage_target(
+    path_str: &str,
+    targets: Vec<pocketnpu_hw::storage::StorageTarget>,
+    case_insensitive: bool,
+) -> Option<pocketnpu_hw::storage::StorageTarget> {
+    let norm_path = normalize_mount_path(path_str, case_insensitive);
+    targets
+        .into_iter()
+        .filter_map(|t| {
+            let norm_mount = normalize_mount_path(&t.mount_point, case_insensitive);
+            if norm_mount.is_empty() {
+                return None;
+            }
+            let matches = if norm_path == norm_mount {
+                true
+            } else if norm_mount.ends_with('/') {
+                norm_path.starts_with(&norm_mount)
+            } else {
+                norm_path.starts_with(&norm_mount)
+                    && norm_path.as_bytes().get(norm_mount.len()) == Some(&b'/')
+            };
+            matches.then_some((norm_mount.len(), t))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, t)| t)
+}
+
 fn classify_local_path(path_str: &str, total_bytes: u64) -> StorageCapabilities {
     let targets = probe_storage_with_extra_paths(&[path_str]);
-    let best = targets.into_iter().max_by_key(|t| t.mount_point.len());
+    let best = best_matching_storage_target(path_str, targets, cfg!(windows));
 
     if let Some(t) = best {
         let fs_lc = t.filesystem.to_ascii_lowercase();
@@ -1538,5 +1574,62 @@ mod tests {
         let mut mid = [0u8; 32];
         r.read_exact(&mut mid).unwrap();
         assert_eq!(&mid, &data[500..532]);
+    }
+
+    #[test]
+    fn matches_exact_drive_and_mount_prefix_not_first_equal_length() {
+        use pocketnpu_hw::storage::StorageTarget;
+        let targets = vec![
+            StorageTarget {
+                path: "C:\\".into(),
+                filesystem: "ntfs/fixed".into(),
+                total_kib: 100,
+                available_kib: 50,
+                mount_point: "C:\\".into(),
+                is_removable_hint: false,
+            },
+            StorageTarget {
+                path: "D:\\".into(),
+                filesystem: "removable".into(),
+                total_kib: 100,
+                available_kib: 50,
+                mount_point: "D:\\".into(),
+                is_removable_hint: true,
+            },
+        ];
+        let hit = best_matching_storage_target(r"\\?\d:\QWEN 4\model.gguf", targets.clone(), true)
+            .expect("must match D:\\");
+        assert_eq!(hit.mount_point, "D:\\");
+        assert!(hit.is_removable_hint);
+
+        let unix_targets = vec![
+            StorageTarget {
+                path: "/".into(),
+                filesystem: "ext4".into(),
+                total_kib: 100,
+                available_kib: 50,
+                mount_point: "/".into(),
+                is_removable_hint: false,
+            },
+            StorageTarget {
+                path: "/mnt/media_rw/usb".into(),
+                filesystem: "exfat".into(),
+                total_kib: 100,
+                available_kib: 50,
+                mount_point: "/mnt/media_rw/usb".into(),
+                is_removable_hint: true,
+            },
+        ];
+        let u = best_matching_storage_target(
+            "/mnt/media_rw/usb/qwen4.gguf",
+            unix_targets.clone(),
+            false,
+        )
+        .expect("must match usb mount");
+        assert_eq!(u.mount_point, "/mnt/media_rw/usb");
+        let no_false_prefix =
+            best_matching_storage_target("/mnt/media_rw/usb2/qwen4.gguf", unix_targets, false)
+                .expect("must fall back to /");
+        assert_eq!(no_false_prefix.mount_point, "/");
     }
 }
